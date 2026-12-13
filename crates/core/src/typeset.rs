@@ -84,6 +84,9 @@ pub struct TLine {
     /// text / below it.
     pub rule_above: Option<(i16, i16)>,
     pub rule_below: Option<(i16, i16)>,
+    /// An image fills this line: its left edge (relative to the column) and
+    /// width; its height is the line's.
+    pub image: Option<(i16, u16)>,
 }
 
 impl TLine {
@@ -165,8 +168,14 @@ fn resolve(b: &Block, body: u16, width: i32) -> Resolved {
     }
 }
 
-/// Lay out a whole chapter.
+/// Lay out a whole chapter, with a placeholder for every image.
 pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
+    typeset_with_images(ch, faces, g, |_| None)
+}
+
+/// Lay out a whole chapter. `image_size` gives the size to show an image at
+/// (by its path in the book); images it has no size for get a placeholder.
+pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Vec<TLine> {
     // About one line per 60 bytes of text.
     let mut out = Vec::with_capacity(ch.blocks.iter().map(|b| b.text.len() / 60 + 1).sum());
     let mut scratch = Scratch::default();
@@ -253,7 +262,26 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
                 }
             }
             Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, body, g.width, leading(body) / 2)),
-            Kind::Image(_) => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, body, g.width, leading(body) / 2)),
+            Kind::Image(path) => match image_size(path) {
+                Some((w, h)) => {
+                    let w = (w as i32).min(g.width);
+                    out.push(TLine {
+                        block: bi,
+                        px: body,
+                        ascent: 0,
+                        height: h as i32,
+                        gap_before: if first { 0 } else { leading(body) / 2 },
+                        page_break_before: false,
+                        keep_with_next: false,
+                        pieces: Vec::new(),
+                        frame: None,
+                        rule_above: None,
+                        rule_below: None,
+                        image: Some((((g.width - w) / 2) as i16, w as u16)),
+                    });
+                }
+                None => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, body, g.width, leading(body) / 2)),
+            },
         }
         if b.css.break_before
             && let Some(l) = out.get_mut(start)
@@ -319,6 +347,7 @@ fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces
         frame: None,
         rule_above: None,
         rule_below: None,
+        image: None,
     }
 }
 
@@ -417,7 +446,7 @@ fn set_block<'t>(
         }
         if sc.frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
-            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None });
+            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None, image: None });
             continue;
         }
         sc.items.clear();
@@ -463,7 +492,7 @@ fn set_block<'t>(
             if br.hyphen {
                 pieces.push(Piece { x: x as i16, source: Source::Fixed("-"), style: last_style });
             }
-            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None });
+            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
         }
     }
 }

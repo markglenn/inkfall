@@ -1,20 +1,23 @@
 //! Reading an EPUB: one chapter document laid out at a time, pages turned
 //! across document boundaries, and where we are in the book.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::ops::Range;
 
 use embedded_graphics::{
     prelude::*,
     text::{Baseline, Text},
 };
-use inkfall_epub::{Book, Chapter, Source};
+use inkfall_epub::{Book, Chapter, Source, content::Kind};
 
 use crate::{
     display::Framebuffer,
     display::DARK,
-    typeset::{Faces, Geometry, TLine, paginate, span_px, typeset},
+    image::{Bitmap, Gray},
+    typeset::{Faces, Geometry, TLine, paginate, span_px, typeset_with_images},
 };
+#[cfg(test)]
+use crate::typeset::typeset;
 
 /// A place in the book that survives re-layout: document and block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +42,9 @@ struct Doc {
     chapter: Chapter,
     lines: Vec<TLine>,
     pages: Vec<Range<usize>>,
+    /// Images ready to draw, by block: only those on the pages showing now
+    /// or next (decoding is slow and a chapter's images can be large).
+    images: BTreeMap<usize, Bitmap>,
 }
 
 impl Doc {
@@ -86,8 +92,51 @@ pub fn hyphenates<F>(book: &Book<F>) -> bool {
 /// Pages in document `spine` as the reader would show them (0 if it has nothing to show).
 pub fn count_pages<F: Source>(book: &mut Book<F>, spine: usize, faces: &impl Faces, pbox: PageBox) -> u32 {
     let ch = book.chapter(spine).unwrap_or_default();
-    let lines = typeset(&ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate: hyphenates(book) });
+    let lines = lay_out(book, &ch, faces, pbox, hyphenates(book));
     if lines.is_empty() { 0 } else { paginate(&lines, pbox.height).len() as u32 }
+}
+
+/// Typeset a chapter, sizing its images to fit the page (never enlarged).
+fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
+    // Image sizes come from the files' headers (JPEG only, for now).
+    let mut sizes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+    for b in &ch.blocks {
+        if let Kind::Image(path) = &b.kind
+            && !sizes.contains_key(path.as_str())
+            && let Some(size) = book.read(path).ok().and_then(|bytes| Gray::jpeg_size(&bytes))
+        {
+            sizes.insert(path, fit(size, pbox));
+        }
+    }
+    typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate }, |p| sizes.get(p).copied())
+}
+
+/// The size an image of `(w, h)` pixels is shown at: shrunk to fit the page.
+fn fit((w, h): (u32, u32), pbox: PageBox) -> (u32, u32) {
+    let (mw, mh) = (pbox.width.max(1) as u64, pbox.height.max(1) as u64);
+    let (w, h) = (w as u64, h as u64);
+    if w <= mw && h <= mh {
+        (w as u32, h as u32)
+    } else if w * mh > h * mw {
+        (mw as u32, (h * mw / w).max(1) as u32)
+    } else {
+        ((w * mh / h).max(1) as u32, mh as u32)
+    }
+}
+
+/// Decode the images on page `page` of `doc` that aren't decoded yet.
+fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
+    let Some(range) = doc.pages.get(page).cloned() else { return };
+    for l in &doc.lines[range] {
+        let Some((_, w)) = l.image else { continue };
+        if doc.images.contains_key(&l.block) {
+            continue;
+        }
+        let Kind::Image(path) = &doc.chapter.blocks[l.block].kind else { continue };
+        let bm = book.read(path).ok().and_then(|bytes| Gray::from_jpeg(&bytes)).map(|g| g.resize(w as u32, l.height.max(1) as u32).dither());
+        // An image that won't decode is left blank (its space stays).
+        doc.images.insert(l.block, bm.unwrap_or_else(|| Bitmap::new(0, 0)));
+    }
 }
 
 impl<F: Source> EpubReader<F> {
@@ -96,12 +145,13 @@ impl<F: Source> EpubReader<F> {
         let sizes = book.spine_sizes();
         let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
         let hyphenate = hyphenates(&book);
-        let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0] };
+        let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() };
         let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, chapters, pbox, hyphenate, counts: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
         // The last page starting at or before the saved block.
         r.page = r.doc.pages.iter().rposition(|p| r.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        r.prepare_images();
         r
     }
 
@@ -112,9 +162,26 @@ impl<F: Source> EpubReader<F> {
     /// Lay out document `spine`. Unreadable documents become empty pages.
     fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
         let chapter = self.book.chapter(spine).unwrap_or_default();
-        let lines = typeset(&chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate });
+        let lines = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
         let pages = paginate(&lines, self.pbox.height);
-        Doc { spine, chapter, lines, pages }
+        Doc { spine, chapter, lines, pages, images: BTreeMap::new() }
+    }
+
+    /// Decode the images of the page showing and the one after it (so it
+    /// can be drawn ahead), and drop the rest.
+    fn prepare_images(&mut self) {
+        let (page, pages) = (self.page, self.doc.pages.clone());
+        let keep = |b: &usize, l: &[TLine]| [page, page + 1].iter().any(|&p| pages.get(p).is_some_and(|r| l[r.clone()].iter().any(|l| l.block == *b)));
+        let lines = core::mem::take(&mut self.doc.lines);
+        self.doc.images.retain(|b, _| keep(b, &lines));
+        self.doc.lines = lines;
+        decode_images(&mut self.book, &mut self.doc, page);
+        decode_images(&mut self.book, &mut self.doc, page + 1);
+        if page + 1 >= self.doc.pages.len()
+            && let Some(d) = self.ahead.as_mut()
+        {
+            decode_images(&mut self.book, d, 0);
+        }
     }
 
     /// Make `spine` the current document (using the one laid out ahead if it
@@ -142,6 +209,7 @@ impl<F: Source> EpubReader<F> {
             let d = self.layout(s, faces);
             if !d.lines.is_empty() {
                 self.ahead = Some(d);
+                self.prepare_images();
                 return;
             }
         }
@@ -150,6 +218,12 @@ impl<F: Source> EpubReader<F> {
     /// Next page, moving into the next document at the end of this one.
     /// Returns false at the end of the book.
     pub fn next(&mut self, faces: &impl Faces) -> bool {
+        let moved = self.step_next(faces);
+        self.prepare_images();
+        moved
+    }
+
+    fn step_next(&mut self, faces: &impl Faces) -> bool {
         if self.page + 1 < self.doc.pages.len() {
             self.page += 1;
             return true;
@@ -180,6 +254,12 @@ impl<F: Source> EpubReader<F> {
 
     /// Previous page, moving to the end of the previous document.
     pub fn prev(&mut self, faces: &impl Faces) -> bool {
+        let moved = self.step_prev(faces);
+        self.prepare_images();
+        moved
+    }
+
+    fn step_prev(&mut self, faces: &impl Faces) -> bool {
         if self.page > 0 {
             self.page -= 1;
             return true;
@@ -319,6 +399,9 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
             y += l.gap_before;
         }
         let baseline = y + l.ascent;
+        if let (Some((x, _)), Some(bm)) = (l.image, doc.images.get(&l.block)) {
+            bm.draw(fb, Point::new(pbox.left + x as i32, y));
+        }
         let fill = |fb: &mut Framebuffer, x: i32, y0: i32, w: u32, h: u32| {
             let _ = embedded_graphics::primitives::Rectangle::new(Point::new(x, y0), Size::new(w, h))
                 .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
@@ -424,6 +507,42 @@ mod tests {
             assert_eq!(r.page_number(), Some((n, total)));
             assert_eq!(r.page_in_document().1 as u32, counts[r.position().spine], "cached count = live layout");
         }
+    }
+
+    /// Images (JPEG) are shown, decoded at their laid-out size, with no
+    /// placeholders: the Rails book opens on its cover and has figures.
+    #[test]
+    fn shows_images() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let Ok(bytes) = std::fs::read(format!("{dir}/agile-web-development-with-rails_p1_0.epub")) else { return };
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), &f, PBOX);
+        let (mut shown, mut turns) = (0, 0);
+        loop {
+            let (doc, range) = (&r.doc, r.doc.pages[r.page].clone());
+            for l in &doc.lines[range] {
+                // Only JPEG is decoded so far: other formats keep the placeholder.
+                let jpeg = matches!(&doc.chapter.blocks[l.block].kind, Kind::Image(p) if p.ends_with(".jpg"));
+                assert!(!jpeg || l.image.is_some(), "placeholder for a JPEG at {:?}", r.key());
+                if let Some((x, w)) = l.image {
+                    let bm = &doc.images[&l.block];
+                    assert_eq!((bm.width, bm.height), (w as u32, l.height as u32));
+                    assert!(x >= 0 && x as i32 + w as i32 <= PBOX.width && l.height <= PBOX.height);
+                    if shown == 0 {
+                        assert_eq!(turns, 0, "the cover comes first");
+                        let mut fb = Framebuffer::new();
+                        r.render(&mut fb, &f);
+                        assert!(fb.as_bytes().iter().filter(|b| **b != 0xFF).count() > 1000, "the cover is drawn");
+                    }
+                    shown += 1;
+                }
+            }
+            if !r.next(&f) || turns > 400 {
+                break;
+            }
+            turns += 1;
+        }
+        assert!(shown > 5, "{shown} images in the first 400 pages");
     }
 
     #[test]

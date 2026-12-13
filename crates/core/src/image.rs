@@ -46,6 +46,14 @@ impl Gray {
         (pixels.len() == (width * height) as usize).then_some(Self { width, height, pixels })
     }
 
+    /// Width and height from a JPEG's headers, without decoding it.
+    pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+        let mut dec = JpegDecoder::new(bytes);
+        dec.decode_headers().ok()?;
+        let (w, h) = dec.dimensions()?;
+        (w > 0 && h > 0 && w <= MAX_DECODE && h <= MAX_DECODE).then_some((w as u32, h as u32))
+    }
+
     /// Scale to fit inside `max_w` x `max_h`, keeping the aspect ratio. Each
     /// output pixel averages the source pixels it covers, so fine detail turns
     /// into the right gray instead of aliasing.
