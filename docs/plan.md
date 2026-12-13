@@ -64,8 +64,9 @@ position-related.
 - Use it for exact page numbers ("161 of 384 pages"), exact percent, instant
   resume, and fast chapter turns (lay out only the needed document from its start).
 - Cache dithered covers and thumbnails too (no JPEG decode at boot).
-- Build in the background on first open; until it's ready, fall back to the
-  current size-based estimates.
+- Build in the background on first open (on core 1 on the device; see
+  "Concurrency on the device"); until it's ready, fall back to the current
+  size-based estimates.
 - **Done when:** reopening a book shows the right page with no relayout; the
   detail page and footer show exact page counts; the library starts without decoding covers.
 
@@ -79,7 +80,8 @@ Do this before hardware bring-up; the device is much slower.
 
 - Blit glyph rows straight into the framebuffer planes instead of drawing
   pixel by pixel through embedded-graphics; rotate once, per glyph row.
-- Draw the next page ahead of time, while the panel refreshes.
+- Draw the next page ahead of time, while the panel refreshes (async on core 0).
+- Fewer allocations in the layout path (less heap-lock contention between cores).
 - Measure in the simulator with a release build and per-frame timings.
 - **Done when:** page draw is several times faster in the simulator, with identical output (test compares framebuffers).
 
@@ -99,7 +101,9 @@ Do this before hardware bring-up; the device is much slower.
 - Hyphenation for the plain-text reader; more languages (pattern files only).
 
 ### 7. Firmware bring-up (QEMU where possible)
-- PSRAM as the main heap.
+- PSRAM as the main heap; hot data (glyphs of the size in use) in internal SRAM.
+- Task layout: embassy tasks on core 0 (UI, display, input, SD); a background
+  worker on core 1 with a job channel.
 - Display: SPI driver, controller detection (SSD1677 / UC8179 / UC8279 via
   VER 0x70), full and fast refresh, then the grayscale pass using the gray plane.
 - Buttons, GT911 touch, SDMMC card with the GPIO5 power sequence, battery gauge.
@@ -129,6 +133,32 @@ Do this before hardware bring-up; the device is much slower.
 - **Layout:** whole-paragraph line breaking (TeX-like, squared slack plus
   hyphen penalty), 1 em maximum word gap, Liang hyphenation for English.
 - **Generated or third-party files stay out of git:** books, `.ifnt`, `fonts-src/`, backups.
+
+## Concurrency on the device
+
+Estimates from the chip's specs and how embassy works; nothing measured on
+hardware yet (QEMU doesn't model timing).
+
+- **Where time goes:** mostly waiting. A fast panel refresh is ~300-500 ms on
+  the BUSY pin, a full one 1-2 s, and SD reads take milliseconds. CPU work per
+  page should be tens of ms on the device.
+- **Core 0, async tasks (embassy):** UI, input, display and SD access.
+  Cooperative and nearly free. Overlaps the waiting: draw page N+1 and read the
+  card while the panel shows page N.
+- **Core 1, background worker** fed through a message channel: building the
+  layout cache, decoding covers, typesetting the next chapter ahead. Keeps
+  button presses responsive and roughly doubles background throughput.
+- **Rules:**
+  - One task owns the SD card; other tasks ask it through a channel.
+  - Share only `Sync` data between cores. Bitmap fonts can be shared; the
+    outline-font cache uses `RefCell`, so it can't.
+  - Keep hot data, such as the glyphs for the size in use (~40 KB), in internal
+    SRAM. Both cores share the PSRAM cache bandwidth.
+  - Cut allocations in the layout path: the heap lock gets contended when both
+    cores allocate.
+  - Let core 1 idle (sleep) when it has no work, to save power.
+- **Design consequence:** the layout cache (step 2) is a job that runs
+  elsewhere and reports progress, not something the UI waits for.
 
 ## Open questions
 
