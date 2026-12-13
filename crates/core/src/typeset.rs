@@ -4,19 +4,24 @@
 //! justified or centred), so drawing a page is just drawing its pieces. A word
 //! can mix styles ("*Pequod*'s"); each style run is a separate piece.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::ops::Range;
 
 use inkfall_epub::content::{Block, Chapter, Kind, Style};
 
 use crate::{
     font::Font,
-    text::{Item, break_items, words},
+    hyphen::Hyphenator,
+    text::{Item, Join, break_items, words},
 };
 
-/// Picks the font for a text style (falling back when a style is missing).
+/// What typesetting needs from the outside: the font for a text style
+/// (falling back when a style is missing) and, optionally, a hyphenator.
 pub trait Faces {
     fn face(&self, style: Style) -> &Font;
+    fn hyphenator(&self) -> Option<&Hyphenator> {
+        None
+    }
 }
 
 /// Where a piece's text comes from.
@@ -68,11 +73,15 @@ pub struct Geometry {
     pub width: i32,
     /// Body text size.
     pub px: u16,
+    /// Hyphenate justified text (when the book's language has patterns).
+    pub hyphenate: bool,
 }
 
-/// Most extra space a justified gap may get, in spaces (so a gap is at most
-/// `1 + MAX_STRETCH` spaces wide).
-pub const MAX_STRETCH: i32 = 2;
+/// Widest word gap justification may make, as a fraction of the font size
+/// (1 em, as in print). Lines that would need more are set ragged.
+pub fn max_gap(px: u16) -> i32 {
+    px as i32
+}
 
 fn leading(px: u16) -> i32 {
     px as i32 * 145 / 100
@@ -88,6 +97,9 @@ enum Align {
 /// Lay out a whole chapter.
 pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
     let mut out = Vec::new();
+    // Break points per distinct word: most words repeat many times in a chapter.
+    let mut cache: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let cache = &mut cache;
     let mut prev: Option<&Kind> = None;
     for (bi, b) in ch.blocks.iter().enumerate() {
         let body = g.px;
@@ -102,7 +114,7 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
                     _ => body,
                 };
                 let start = out.len();
-                set_block(&mut out, bi, b, faces, px, g.width, 0, 0, Align::Center);
+                set_block(&mut out, cache, bi, b, faces, g, px, g.width, 0, 0, Align::Center);
                 if let Some(l) = out.get_mut(start) {
                     l.gap_before = if first { 0 } else { leading(body) };
                     l.page_break_before = *level <= 2 && !matches!(prev, Some(Kind::Heading(_)));
@@ -118,18 +130,18 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
             Kind::Para => {
                 // No indent on the first paragraph after a heading, break or quote.
                 let indent = if matches!(prev, Some(Kind::Para)) { em * 3 / 2 } else { 0 };
-                set_block(&mut out, bi, b, faces, body, g.width, indent, 0, Align::Justify);
+                set_block(&mut out, cache, bi, b, faces, g, body, g.width, indent, 0, Align::Justify);
             }
             Kind::Quote => {
                 let start = out.len();
-                set_block(&mut out, bi, b, faces, body, g.width - 2 * em, 0, em, Align::Justify);
+                set_block(&mut out, cache, bi, b, faces, g, body, g.width - 2 * em, 0, em, Align::Justify);
                 if !matches!(prev, Some(Kind::Quote))
                     && let Some(l) = out.get_mut(start)
                 {
                     l.gap_before = leading(body) / 2;
                 }
             }
-            Kind::Pre => set_block(&mut out, bi, b, faces, body, g.width, 0, 0, Align::Left),
+            Kind::Pre => set_block(&mut out, cache, bi, b, faces, g, body, g.width, 0, 0, Align::Left),
             Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, body, g.width, leading(body) / 2)),
             Kind::Image(_) => out.push(fixed_line(bi, "[illustration]", Style { italic: true, bold: false }, faces, body, g.width, leading(body) / 2)),
         }
@@ -153,65 +165,143 @@ fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces
     }
 }
 
-/// A word: its pieces (byte range, style, width) and total width.
-struct Word {
+/// Part of a word between break opportunities: its style runs (byte range,
+/// style, width), total width, and what joins it to the next fragment.
+struct Frag {
     pieces: Vec<(Range<usize>, Style, i32)>,
     width: i32,
+    join: Join,
 }
 
 /// Set one block's text into lines and append them. `\n` forces a break.
 #[allow(clippy::too_many_arguments)]
-fn set_block(out: &mut Vec<TLine>, bi: usize, b: &Block, faces: &impl Faces, px: u16, width: i32, indent: i32, margin: i32, align: Align) {
+fn set_block<'t>(
+    out: &mut Vec<TLine>,
+    cache: &mut BTreeMap<&'t str, Vec<usize>>,
+    bi: usize,
+    b: &'t Block,
+    faces: &impl Faces,
+    g: &Geometry,
+    px: u16,
+    width: i32,
+    indent: i32,
+    margin: i32,
+    align: Align,
+) {
     let regular = faces.face(Style::default());
     let space = regular.measure(" ", px);
     let ascent = regular.vertical_metrics(px).0;
+    let hyph = if g.hyphenate && align == Align::Justify { faces.hyphenator() } else { None };
     let mut offset = 0;
     let segments: Vec<&str> = b.text.split('\n').collect();
     for (si, seg) in segments.iter().enumerate() {
         let base = offset;
         offset += seg.len() + 1;
-        let ws: Vec<Word> = words(seg).map(|(start, w)| word(b, base + start..base + start + w.len(), faces, px)).collect();
-        if ws.is_empty() {
+        let mut frags: Vec<Frag> = Vec::new();
+        for (start, w) in words(seg) {
+            let breaks: &[usize] = match hyph {
+                Some(h) if !w.contains('\u{ad}') => cache.entry(w).or_insert_with(|| h.breaks(w)),
+                _ => &[],
+            };
+            fragments(b, base + start, w, faces, px, breaks, &mut frags);
+        }
+        if frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
             out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new() });
             continue;
         }
-        let items: Vec<Item> = ws.iter().map(|w| Item { width: w.width, break_before: false, hard_after: false }).collect();
+        let items: Vec<Item> = frags.iter().map(|f| Item { width: f.width, break_before: false, hard_after: false, join: f.join }).collect();
         let first_indent = if si == 0 { indent } else { 0 };
-        let lines = break_items(&items, space, width - first_indent, width);
-        for (li, (r, justify)) in lines.iter().enumerate() {
+        for (li, br) in break_items(&items, space, width - first_indent, width).iter().enumerate() {
             let x0 = margin + if li == 0 { first_indent } else { 0 };
             let avail = width - if li == 0 { first_indent } else { 0 };
-            let line = &ws[r.clone()];
-            let natural: i32 = line.iter().map(|w| w.width).sum();
-            let gaps = line.len() as i32 - 1;
-            let extra = avail - natural - space * gaps;
+            let line = &frags[br.items.clone()];
+            let last = line.last().expect("lines are never empty");
+            let last_style = last.pieces.last().map_or(Style::default(), |p| p.1);
+            let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", px) } else { 0 };
+            // Spaces inside the line: after every fragment that ends a word, but the last.
+            let gaps = line[..line.len() - 1].iter().filter(|f| f.join == Join::Space).count() as i32;
+            let natural: i32 = line.iter().map(|f| f.width).sum::<i32>() + space * gaps + hyphen_w;
+            let extra = avail - natural;
             let (start_x, stretch) = match align {
-                // Gaps over 3 spaces look broken (a long word or URL couldn't
-                // fit); leave such lines ragged, as printed books do.
-                Align::Justify if *justify && gaps > 0 && extra <= MAX_STRETCH * space * gaps => (x0, extra.max(0)),
+                // Gaps over 1 em look broken (a long word or URL couldn't fit);
+                // leave such lines ragged, as printed books do.
+                Align::Justify if br.justify && gaps > 0 && space * gaps + extra <= max_gap(px) * gaps => (x0, extra.max(0)),
                 Align::Center => (x0 + extra.max(0) / 2, 0),
                 _ => (x0, 0),
             };
             let mut pieces = Vec::new();
             let mut x = start_x;
-            for (i, w) in line.iter().enumerate() {
-                let mut px_x = x;
-                for (range, style, pw) in &w.pieces {
-                    pieces.push(Piece { x: px_x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
-                    px_x += pw;
+            let mut gap_i = 0;
+            for (k, f) in line.iter().enumerate() {
+                for (range, style, pw) in &f.pieces {
+                    pieces.push(Piece { x: x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
+                    x += pw;
                 }
-                // Spread the stretch over the gaps without rounding drift.
-                let share = if gaps > 0 { stretch * (i as i32 + 1) / gaps - stretch * i as i32 / gaps } else { 0 };
-                x += w.width + space + share;
+                if k + 1 < line.len() && f.join == Join::Space {
+                    // Spread the stretch over the gaps without rounding drift.
+                    let share = stretch * (gap_i + 1) / gaps.max(1) - stretch * gap_i / gaps.max(1);
+                    x += space + share;
+                    gap_i += 1;
+                }
+            }
+            if br.hyphen {
+                pieces.push(Piece { x: x as i16, source: Source::Fixed("-"), style: last_style });
             }
             out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces });
         }
     }
 }
 
-/// Split one word into its style runs and measure them.
-fn word(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Word {
+/// Split the word at `start` (byte offset in the block) into fragments at its
+/// break opportunities: hyphenation points, soft hyphens (which are never
+/// drawn) and after dashes already in the text. The last fragment joins the
+/// next word with a space.
+fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[usize], out: &mut Vec<Frag>) {
+    const SHY: char = '\u{ad}';
+    // Most words have nowhere to break: measure them whole.
+    if breaks.is_empty() && !word.contains(['\u{ad}', '-', '—', '–']) {
+        out.push(measure_range(b, start..start + word.len(), faces, px));
+        return;
+    }
+    // (cut offset in the word, bytes to skip there, join before the cut)
+    let mut cuts: Vec<(usize, usize, Join)> = Vec::new();
+    if word.contains(SHY) {
+        for (i, _) in word.match_indices(SHY) {
+            cuts.push((i, SHY.len_utf8(), Join::Hyphen(0)));
+        }
+    } else {
+        cuts.extend(breaks.iter().map(|&i| (i, 0, Join::Hyphen(0))));
+    }
+    for (i, d) in word.match_indices(['-', '—', '–']) {
+        let after = i + d.len();
+        if i > 0 && after < word.len() {
+            cuts.push((after, 0, Join::Dash));
+        }
+    }
+    cuts.sort_unstable_by_key(|c| c.0);
+    cuts.dedup_by_key(|c| c.0);
+
+    let mut from = 0;
+    for (at, skip, join) in cuts.into_iter().chain(core::iter::once((word.len(), 0, Join::Space))) {
+        if at > from {
+            let mut f = measure_range(b, start + from..start + at, faces, px);
+            f.join = match join {
+                Join::Hyphen(_) => Join::Hyphen(faces.face(f.pieces.last().map_or(Style::default(), |p| p.1)).measure("-", px)),
+                j => j,
+            };
+            out.push(f);
+        }
+        from = at + skip;
+    }
+    // A soft hyphen at the very end would leave the word joined to nothing.
+    if let Some(f) = out.last_mut() {
+        f.join = Join::Space;
+    }
+}
+
+/// Split a byte range into its style runs and measure them.
+fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Frag {
     let mut pieces = Vec::new();
     for (i, span) in b.spans.iter().enumerate() {
         let end = b.spans.get(i + 1).map_or(b.text.len(), |n| n.start);
@@ -222,7 +312,7 @@ fn word(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Word {
         }
     }
     let width = pieces.iter().map(|p| p.2).sum();
-    Word { pieces, width }
+    Frag { pieces, width, join: Join::Space }
 }
 
 /// Split lines into pages of at most `height` pixels: each page is a range of
@@ -265,6 +355,21 @@ mod tests {
         }
     }
 
+    struct Hyph(Font, crate::hyphen::Hyphenator);
+    impl Faces for Hyph {
+        fn face(&self, _: Style) -> &Font {
+            &self.0
+        }
+        fn hyphenator(&self) -> Option<&crate::hyphen::Hyphenator> {
+            Some(&self.1)
+        }
+    }
+
+    /// Each line's text, with a trailing "-" where it was hyphenated.
+    fn texts(lines: &[TLine], ch: &Chapter) -> alloc::vec::Vec<alloc::string::String> {
+        lines.iter().map(|l| l.pieces.iter().map(|p| l.text(p, ch)).collect::<alloc::vec::Vec<_>>().join("|")).collect()
+    }
+
     /// Parse a snippet; XML needs one root element, so wrap it in a body.
     fn chapter(html: &str) -> Chapter {
         Chapter::parse(&alloc::format!("<body>{html}</body>"), "")
@@ -278,7 +383,7 @@ mod tests {
     fn justifies_to_the_column_and_styles_pieces() {
         let f = faces();
         let ch = chapter(&alloc::format!("<p>{}<i>whale</i>, the end.</p>", "word ".repeat(40)));
-        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20 });
+        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20, hyphenate: false });
         assert!(lines.len() > 2);
         // A justified middle line ends at the right edge (within rounding).
         let mid = &lines[1];
@@ -295,7 +400,7 @@ mod tests {
     fn headings_center_break_pages_and_skip_indent() {
         let f = faces();
         let ch = chapter("<p>Before.</p><p>Second para.</p><h2>CHAPTER 2</h2><p>After.</p><hr/><p>Scene.</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
         let first_x = |block: usize| lines.iter().find(|l| l.block == block).unwrap().pieces[0].x;
         assert_eq!(first_x(0), 0, "first paragraph: no indent");
         assert_eq!(first_x(1), 30, "following paragraph: 1.5em indent");
@@ -311,7 +416,7 @@ mod tests {
     fn pages_fill_and_keep_headings_with_text() {
         let f = faces();
         let html = alloc::format!("{}<h3>Section</h3><p>Text after the heading.</p>", "<p>Line.</p>".repeat(20));
-        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20 });
+        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20, hyphenate: false });
         let h = lines[0].height;
         // Room for exactly 21 lines: the heading would be last on page 1, so it moves.
         let pages = paginate(&lines, h * 21 + 5);
@@ -326,7 +431,7 @@ mod tests {
         // "and formats:" then a word too long to join them: justifying would
         // leave a huge gap, so the line is set ragged instead.
         let ch = chapter("<p>Other information and formats: www.gutenberg.org/ebooks/2701/extra/long/path</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
         let space = f.0.measure(" ", 20);
         let first = &lines[0];
         let gaps: Vec<i32> = first.pieces.windows(2).map(|w| w[1].x as i32 - w[0].x as i32 - f.0.measure(first.text(&w[0], &ch), 20)).collect();
@@ -334,12 +439,45 @@ mod tests {
     }
 
     #[test]
+    fn hyphenates_justified_text() {
+        let f = Hyph(Font::from_bytes(TEST_FONT).unwrap(), crate::hyphen::Hyphenator::english());
+        let html = "<p>The circumnavigation of extraordinary oceans demonstrated unquestionable determination, \
+                    notwithstanding considerable uncertainty regarding navigational responsibilities.</p>";
+        let ch = chapter(html);
+        let on = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: true });
+        let t = texts(&on, &ch);
+        let hyphenated: alloc::vec::Vec<_> = t.iter().filter(|l| l.ends_with("|-")).collect();
+        assert!(!hyphenated.is_empty(), "{t:#?}");
+        // Every line except the last fills the column: hyphenation evens the spacing.
+        let off = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: false });
+        assert!(texts(&off, &ch).iter().all(|l| !l.ends_with("|-")), "no hyphens when off");
+        // Headings are never hyphenated (they are centred, not justified).
+        let h = chapter("<h1>Circumnavigational responsibilities</h1>");
+        let ht = texts(&typeset(&h, &f, &Geometry { width: 200, px: 20, hyphenate: true }), &h);
+        assert!(ht.iter().all(|l| !l.ends_with("|-")), "{ht:?}");
+    }
+
+    #[test]
+    fn soft_hyphens_and_dashes_break_without_drawing_extra() {
+        let f = faces();
+        let ch = chapter("<p>aaaa bbbb cccc whale\u{ad}bone sperm-whale ddd&#8212;eee</p>");
+        // Narrow enough that every break opportunity is needed.
+        let lines = typeset(&ch, &f, &Geometry { width: 60, px: 20, hyphenate: false });
+        let t = texts(&lines, &ch).join(" / ");
+        assert!(!t.contains('\u{ad}'), "soft hyphens are never drawn: {t}");
+        assert!(t.contains("whale|-"), "a soft hyphen breaks with a visible hyphen: {t}");
+        assert!(t.contains("sperm-") && !t.contains("sperm-|-"), "an existing hyphen breaks without another: {t}");
+    }
+
+    #[test]
     fn line_breaks_and_quotes() {
         let f = faces();
         let ch = chapter("<blockquote><p>one<br/>two</p></blockquote>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].pieces[0].x, 20, "quotes are inset by 1em");
         assert_eq!(lines[1].text(&lines[1].pieces[0], &ch), "two");
     }
 }
+
+

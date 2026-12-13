@@ -44,12 +44,13 @@ impl Layout {
             return;
         }
 
-        let items: Vec<Item> = tokens.iter().map(|t| Item { width: t.width, break_before: t.break_before, hard_after: t.hard_after }).collect();
-        for (r, justify) in break_items(&items, self.space, self.width - self.indent, self.width) {
+        let items: Vec<Item> =
+            tokens.iter().map(|t| Item { width: t.width, break_before: t.break_before, hard_after: t.hard_after, join: Join::Space }).collect();
+        for b in break_items(&items, self.space, self.width - self.indent, self.width) {
             out.push(Line {
-                range: base + tokens[r.start].start..base + tokens[r.end - 1].end,
-                indent: r.start == 0,
-                justify,
+                range: base + tokens[b.items.start].start..base + tokens[b.items.end - 1].end,
+                indent: b.items.start == 0,
+                justify: b.justify,
             });
         }
     }
@@ -96,7 +97,7 @@ impl Layout {
     }
 }
 
-/// A word to set: its width and whether it must start or end a line.
+/// A piece of text to set: a word, or part of one between hyphenation points.
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
     pub width: i32,
@@ -104,18 +105,42 @@ pub struct Item {
     pub break_before: bool,
     /// Always ends a line (and that line isn't justified).
     pub hard_after: bool,
+    /// What follows when the line doesn't break here.
+    pub join: Join,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    /// A space: the end of a word.
+    Space,
+    /// A hyphenation point: breaking here adds a hyphen this wide.
+    Hyphen(i32),
+    /// After a hyphen already in the text ("whale-bone"): may break, adds nothing.
+    Dash,
+}
+
+/// One line chosen by [`break_items`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Break {
+    pub items: Range<usize>,
+    /// Stretch the spaces to fill the line (false on a paragraph's last line
+    /// and before a forced break).
+    pub justify: bool,
+    /// The line ends at a hyphenation point: draw a hyphen after it.
+    pub hyphen: bool,
 }
 
 /// Choose all of a paragraph's line breaks together (a small version of TeX's
 /// algorithm): minimise the summed squared slack of every line except the
-/// last, so spacing is even down the paragraph instead of one tight line
-/// followed by a loose one, as greedy filling gives on a narrow column.
+/// last, plus a penalty per hyphen, so spacing is even down the paragraph
+/// instead of one tight line followed by a loose one.
 ///
-/// The first line is `first_avail` wide, the rest `avail`. Returns each line's
-/// item range and whether to justify it (not the last line or a forced break).
-/// An item wider than the line gets a line of its own.
-pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> Vec<(Range<usize>, bool)> {
+/// The first line is `first_avail` wide, the rest `avail`. An item wider than
+/// the line gets a line of its own.
+pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> Vec<Break> {
     let n = items.len();
+    // A hyphen costs about as much as two spaces of slack: used when it helps.
+    let hyphen_cost = 4 * (space as i64) * (space as i64);
     // best[i] = (cost of setting items i.., end of the line starting at i).
     let mut best: Vec<(i64, usize)> = alloc::vec![(i64::MAX, n); n + 1];
     best[n] = (0, n);
@@ -127,12 +152,20 @@ pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> 
             if j > i + 1 && t.break_before {
                 break;
             }
-            width += t.width + if j > i + 1 { space } else { 0 };
-            if width > room && j > i + 1 {
+            if j > i + 1 && items[j - 2].join == Join::Space {
+                width += space;
+            }
+            width += t.width;
+            let (end_extra, penalty) = match t.join {
+                Join::Hyphen(w) if j < n => (w, hyphen_cost),
+                Join::Dash if j < n => (0, hyphen_cost / 2),
+                _ => (0, 0),
+            };
+            if width + end_extra > room && j > i + 1 {
                 break;
             }
-            let slack = (room - width).max(0) as i64;
-            let cost = if j == n || t.hard_after { 0 } else { slack * slack };
+            let slack = (room - width - end_extra).max(0) as i64;
+            let cost = if j == n || t.hard_after { 0 } else { slack * slack + penalty };
             if best[j].0 != i64::MAX && best[j].0 + cost < best[i].0 {
                 best[i] = (best[j].0 + cost, j);
             }
@@ -145,7 +178,8 @@ pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> 
     let mut i = 0;
     while i < n {
         let j = best[i].1;
-        out.push((i..j, j < n && !items[j - 1].hard_after));
+        let last = &items[j - 1];
+        out.push(Break { items: i..j, justify: j < n && !last.hard_after, hyphen: j < n && matches!(last.join, Join::Hyphen(_)) });
         i = j;
     }
     out

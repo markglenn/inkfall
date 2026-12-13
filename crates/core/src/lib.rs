@@ -9,6 +9,7 @@ pub mod app;
 pub mod bitfont;
 pub mod display;
 pub mod font;
+pub mod hyphen;
 pub mod image;
 pub mod input;
 pub mod library;

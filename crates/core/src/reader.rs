@@ -44,6 +44,8 @@ pub struct EpubReader<F> {
     /// Top-level table-of-contents entries: document index and fragment.
     chapters: Vec<(Option<usize>, Option<String>)>,
     pbox: PageBox,
+    /// The book is in English (or doesn't say): our patterns apply.
+    hyphenate: bool,
 }
 
 impl<F: Source> EpubReader<F> {
@@ -51,7 +53,8 @@ impl<F: Source> EpubReader<F> {
     pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
         let sizes = book.spine_sizes();
         let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
-        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox };
+        let hyphenate = book.package.language.as_deref().is_none_or(|l| l.to_ascii_lowercase().starts_with("en"));
+        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox, hyphenate };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
         // The last page starting at or before the saved block.
@@ -67,7 +70,7 @@ impl<F: Source> EpubReader<F> {
     fn load(&mut self, spine: usize, faces: &impl Faces) {
         self.spine = spine;
         self.chapter = self.book.chapter(spine).unwrap_or_default();
-        self.lines = typeset(&self.chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px });
+        self.lines = typeset(&self.chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate });
         self.pages = paginate(&self.lines, self.pbox.height);
         self.page = 0;
     }
