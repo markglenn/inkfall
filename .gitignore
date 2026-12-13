@@ -6,5 +6,4 @@ sdcard/fonts/*.otf
 sdcard/*.epub
 sdcard/fonts/*.ifnt
 sdcard/fonts/*.alt
-fonts-src/
 sdcard/.inkfall/
