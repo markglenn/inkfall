@@ -1,5 +1,10 @@
-//! 1-bit framebuffer in the panel's native layout, drawn to in logical
-//! (portrait) coordinates.
+//! 4-level grayscale framebuffer in the panel's native layout, drawn to in
+//! logical (portrait) coordinates.
+//!
+//! Stored as two 1-bit planes, the way the controllers want it: the
+//! black/white plane is the image a fast (1-bit) refresh shows, with every
+//! pixel at least 2/3 ink drawn black; the gray plane adds the in-between
+//! levels for a grayscale refresh (anti-aliased text, smoother covers).
 //!
 //! The X4 Pro panel is 800x480 native (landscape scan). We hold the device in
 //! portrait, so drawing happens on a 480x800 logical canvas and is rotated into
@@ -7,7 +12,14 @@
 //! hardware: if the image comes out upside down, flip `to_native`.
 
 use core::convert::Infallible;
-use embedded_graphics::{pixelcolor::BinaryColor, prelude::*};
+use embedded_graphics::{pixelcolor::Gray2, prelude::*};
+
+/// Drawing colors. `Gray2` is luma: 0 = black ink, 3 = white paper.
+pub const INK: Gray2 = Gray2::BLACK;
+pub const PAPER: Gray2 = Gray2::WHITE;
+/// One-third and two-thirds ink.
+pub const LIGHT: Gray2 = Gray2::new(2);
+pub const DARK: Gray2 = Gray2::new(1);
 
 /// Native panel width (controller "X", source lines).
 pub const NATIVE_WIDTH: u32 = 800;
@@ -36,11 +48,14 @@ pub trait Panel {
     fn present(&mut self, fb: &Framebuffer, mode: RefreshMode) -> Result<(), Self::Error>;
 }
 
-/// Packed 1bpp buffer, MSB first, row-major in native orientation.
-/// Bit = 1 is white paper, bit = 0 is black ink (the SSD1677/UC81xx convention),
-/// so the buffer can be streamed to the controller RAM unchanged.
+/// Two packed 1bpp planes, MSB first, row-major in native orientation.
+///
+/// A pixel's ink level runs 0 (paper) to 3 (black). `bw` holds bit 0 for
+/// levels 2-3 and bit 1 for 0-1 (the SSD1677/UC81xx convention, so it streams
+/// to controller RAM unchanged); `odd` holds bit 1 for levels 1 and 3.
 pub struct Framebuffer {
-    buf: [u8; BUFFER_LEN],
+    bw: [u8; BUFFER_LEN],
+    odd: [u8; BUFFER_LEN],
 }
 
 impl Default for Framebuffer {
@@ -51,15 +66,22 @@ impl Default for Framebuffer {
 
 impl Framebuffer {
     pub const fn new() -> Self {
-        Self { buf: [0xFF; BUFFER_LEN] }
+        Self { bw: [0xFF; BUFFER_LEN], odd: [0; BUFFER_LEN] }
     }
 
+    /// The black/white plane, as a fast refresh shows it.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf
+        &self.bw
+    }
+
+    /// The low bit of each pixel's ink level (1 = level 1 or 3).
+    pub fn gray_plane(&self) -> &[u8] {
+        &self.odd
     }
 
     pub fn clear_white(&mut self) {
-        self.buf.fill(0xFF);
+        self.bw.fill(0xFF);
+        self.odd.fill(0);
     }
 
     /// Logical (portrait) -> native (landscape) coordinates.
@@ -69,22 +91,36 @@ impl Framebuffer {
         (y, NATIVE_HEIGHT - 1 - x)
     }
 
-    /// True if the logical pixel is black ink.
-    pub fn is_ink(&self, x: u32, y: u32) -> bool {
+    #[inline]
+    fn index(x: u32, y: u32) -> (usize, u8) {
         let (nx, ny) = Self::to_native(x, y);
-        let idx = ny as usize * ROW_BYTES + (nx / 8) as usize;
-        self.buf[idx] & (0x80 >> (nx % 8)) == 0
+        (ny as usize * ROW_BYTES + (nx / 8) as usize, 0x80 >> (nx % 8))
+    }
+
+    /// True if the logical pixel is black in the black/white plane.
+    pub fn is_ink(&self, x: u32, y: u32) -> bool {
+        let (i, m) = Self::index(x, y);
+        self.bw[i] & m == 0
+    }
+
+    /// Ink level of the logical pixel: 0 = paper .. 3 = black.
+    pub fn level(&self, x: u32, y: u32) -> u8 {
+        let (i, m) = Self::index(x, y);
+        (if self.bw[i] & m == 0 { 2 } else { 0 }) | (self.odd[i] & m != 0) as u8
     }
 
     #[inline]
-    fn set(&mut self, x: u32, y: u32, ink: bool) {
-        let (nx, ny) = Self::to_native(x, y);
-        let idx = ny as usize * ROW_BYTES + (nx / 8) as usize;
-        let mask = 0x80 >> (nx % 8);
-        if ink {
-            self.buf[idx] &= !mask;
+    fn set_level(&mut self, x: u32, y: u32, level: u8) {
+        let (i, m) = Self::index(x, y);
+        if level >= 2 {
+            self.bw[i] &= !m;
         } else {
-            self.buf[idx] |= mask;
+            self.bw[i] |= m;
+        }
+        if level & 1 == 1 {
+            self.odd[i] |= m;
+        } else {
+            self.odd[i] &= !m;
         }
     }
 }
@@ -95,9 +131,9 @@ impl OriginDimensions for Framebuffer {
     }
 }
 
-/// `BinaryColor::On` = ink, `BinaryColor::Off` = paper.
+/// Colors are luma ([`INK`] = black, [`PAPER`] = white).
 impl DrawTarget for Framebuffer {
-    type Color = BinaryColor;
+    type Color = Gray2;
     type Error = Infallible;
 
     fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
@@ -106,14 +142,16 @@ impl DrawTarget for Framebuffer {
     {
         for Pixel(p, c) in pixels {
             if p.x >= 0 && p.y >= 0 && (p.x as u32) < WIDTH && (p.y as u32) < HEIGHT {
-                self.set(p.x as u32, p.y as u32, c.is_on());
+                self.set_level(p.x as u32, p.y as u32, 3 - c.luma());
             }
         }
         Ok(())
     }
 
     fn clear(&mut self, color: Self::Color) -> Result<(), Self::Error> {
-        self.buf.fill(if color.is_on() { 0x00 } else { 0xFF });
+        let level = 3 - color.luma();
+        self.bw.fill(if level >= 2 { 0x00 } else { 0xFF });
+        self.odd.fill(if level & 1 == 1 { 0xFF } else { 0x00 });
         Ok(())
     }
 }
@@ -152,10 +190,22 @@ mod tests {
         let mut fb = Framebuffer::new();
         for (x, y) in [(0, 0), (WIDTH - 1, 0), (0, HEIGHT - 1), (WIDTH - 1, HEIGHT - 1)] {
             assert!(!fb.is_ink(x, y));
-            fb.set(x, y, true);
+            fb.set_level(x, y, 3);
             assert!(fb.is_ink(x, y));
         }
         assert_eq!(fb.as_bytes().iter().filter(|b| **b != 0xFF).count(), 4);
+    }
+
+    #[test]
+    fn four_levels_split_into_planes() {
+        let mut fb = Framebuffer::new();
+        for (x, level) in [(0, 0u8), (1, 1), (2, 2), (3, 3)] {
+            Pixel(Point::new(x, 5), Gray2::new(3 - level)).draw(&mut fb).unwrap();
+            assert_eq!(fb.level(x as u32, 5), level);
+            assert_eq!(fb.is_ink(x as u32, 5), level >= 2, "fast refresh shows levels 2-3 as black");
+        }
+        fb.clear(LIGHT).unwrap();
+        assert_eq!(fb.level(100, 100), 1);
     }
 
     #[test]

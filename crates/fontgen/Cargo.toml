@@ -1,0 +1,10 @@
+[package]
+name = "inkfall-fontgen"
+version = "0.1.0"
+edition.workspace = true
+description = "Pre-render hinted 1-bit bitmap fonts (.ifnt) for Inkfall with FreeType"
+
+[dependencies]
+inkfall-core = { path = "../core" }
+freetype-rs = "0.38.0"
+rustybuzz = "0.20.1"

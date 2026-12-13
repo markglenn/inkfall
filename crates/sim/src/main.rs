@@ -4,6 +4,7 @@
 //!   cargo run -p inkfall-sim                         # window, ./sdcard
 //!   cargo run -p inkfall-sim -- --sd ~/books
 //!   cargo run -p inkfall-sim -- --keys next,power,next --shot out.png   # headless
+//!   cargo run -p inkfall-sim -- --bw    # black/white only, as a fast refresh shows it
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
 //! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
@@ -17,11 +18,11 @@ use std::{
 };
 
 use embedded_graphics::{
-    pixelcolor::{BinaryColor, Rgb888},
+    pixelcolor::Rgb888,
     prelude::*,
 };
 use embedded_graphics_simulator::{
-    BinaryColorTheme, OutputSettings, OutputSettingsBuilder, SimulatorDisplay, SimulatorEvent, Window,
+    OutputSettings, OutputSettingsBuilder, SimulatorDisplay, SimulatorEvent, Window,
     sdl2::Keycode,
 };
 use inkfall_core::{
@@ -79,8 +80,10 @@ impl Storage for DirStorage {
 /// stats. With `flash` on, a full refresh briefly shows the inverted frame,
 /// roughly what the real waveform looks like.
 struct SimPanel {
-    display: SimulatorDisplay<BinaryColor>,
+    display: SimulatorDisplay<Rgb888>,
     window: Option<Window>,
+    /// Show only the black/white plane, as a fast refresh would.
+    bw_only: bool,
     full: u32,
     fast: u32,
 }
@@ -89,8 +92,11 @@ impl SimPanel {
     fn blit(&mut self, fb: &Framebuffer, invert: bool) {
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
-                let ink = fb.is_ink(x, y) ^ invert;
-                let _ = Pixel(Point::new(x as i32, y as i32), BinaryColor::from(ink)).draw(&mut self.display);
+                let mut level = if self.bw_only { if fb.is_ink(x, y) { 3 } else { 0 } } else { fb.level(x, y) };
+                if invert {
+                    level = 3 - level;
+                }
+                let _ = Pixel(Point::new(x as i32, y as i32), shade(level)).draw(&mut self.display);
             }
         }
     }
@@ -115,26 +121,45 @@ impl Panel for SimPanel {
     }
 }
 
-/// Fonts live on the card like on the device: `fonts/ui-regular.ttf`,
-/// `fonts/ui-bold.ttf` and `fonts/reader.ttf`.
+/// Fonts live on the card like on the device: `fonts/ui-regular`, `fonts/ui-bold`
+/// and `fonts/reader`, each as a hinted bitmap font (`.ifnt`, from
+/// `inkfall-fontgen`) or, failing that, a `.ttf`/`.otf` outline font.
 fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
     let load = |name: &str| {
-        let path = sd.join("fonts").join(name);
+        let dir = sd.join("fonts");
+        let path = ["ifnt", "ttf", "otf"]
+            .iter()
+            .map(|ext| dir.join(format!("{name}.{ext}")))
+            .find(|p| p.exists())
+            .ok_or_else(|| format!("no {name}.ifnt, .ttf or .otf in {}", dir.display()))?;
         let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         Font::from_bytes(&bytes).map_err(|e| format!("parsing {}: {e}", path.display()))
     };
-    Ok(Fonts { ui: load("ui-regular.ttf")?, ui_bold: load("ui-bold.ttf")?, reader: load("reader.ttf")? })
+    let optional = |name: &str| match load(name) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.starts_with("no ") => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok(Fonts {
+        ui: load("ui-regular")?,
+        ui_bold: load("ui-bold")?,
+        reader: load("reader")?,
+        reader_bold: optional("reader-bold")?,
+        reader_italic: optional("reader-italic")?,
+        reader_bold_italic: optional("reader-bold-italic")?,
+    })
+}
+
+/// Ink level 0..=3 as a screen color, between e-paper white and ink.
+fn shade(level: u8) -> Rgb888 {
+    const PAPER: [u8; 3] = [0xEC, 0xE9, 0xE0];
+    const INK: [u8; 3] = [0x22, 0x22, 0x22];
+    let mix = |p: u8, i: u8| (p as i32 + (i as i32 - p as i32) * level as i32 / 3) as u8;
+    Rgb888::new(mix(PAPER[0], INK[0]), mix(PAPER[1], INK[1]), mix(PAPER[2], INK[2]))
 }
 
 fn output_settings() -> OutputSettings {
-    OutputSettingsBuilder::new()
-        .scale(1)
-        .pixel_spacing(0)
-        .theme(BinaryColorTheme::Custom {
-            color_off: Rgb888::new(0xEC, 0xE9, 0xE0), // paper
-            color_on: Rgb888::new(0x22, 0x22, 0x22),  // ink
-        })
-        .build()
+    OutputSettingsBuilder::new().scale(1).pixel_spacing(0).build()
 }
 
 fn parse_key(s: &str) -> Result<Event, String> {
@@ -167,19 +192,21 @@ fn main() -> ExitCode {
     let mut sd = PathBuf::from("sdcard");
     let mut keys: Option<Vec<Event>> = None;
     let mut shot: Option<PathBuf> = None;
+    let mut bw_only = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let r: Result<(), String> = (|| {
             match a.as_str() {
                 "--sd" => sd = args.next().ok_or("--sd needs a path")?.into(),
+                "--bw" => bw_only = true,
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--keys" => {
                     let list = args.next().ok_or("--keys needs a list")?;
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--shot out.png]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--shot out.png] [--bw]");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -205,6 +232,7 @@ fn main() -> ExitCode {
     let mut panel = SimPanel {
         display: SimulatorDisplay::new(Size::new(WIDTH, HEIGHT)),
         window: (!headless).then(|| Window::new("Inkfall — X4 Pro simulator", &output_settings())),
+        bw_only,
         full: 0,
         fast: 0,
     };

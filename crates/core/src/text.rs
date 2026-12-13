@@ -1,5 +1,5 @@
-//! Paragraph layout for proportional fonts: greedy line breaking by measured
-//! width, first-line indents, and justification. Lines are byte ranges into the
+//! Paragraph layout for proportional fonts: whole-paragraph line breaking by
+//! measured width, first-line indents, and justification. Lines are byte ranges into the
 //! source text, so laying out a chapter doesn't copy it.
 
 use alloc::vec::Vec;
@@ -38,69 +38,107 @@ impl Layout {
     }
 
     fn paragraph(&self, para: &str, base: usize, measure: &impl Fn(&str) -> i32, out: &mut Vec<Line>) {
-        let first = out.len();
-        // Line being built: byte range in `para` and its natural width.
-        let mut cur: Option<(usize, usize, i32)> = None;
+        let tokens = self.tokens(para, measure);
+        if tokens.is_empty() {
+            out.push(Line { range: base..base, indent: false, justify: false });
+            return;
+        }
 
+        // Choose all of the paragraph's breaks together (a small version of TeX's
+        // algorithm): minimise the summed squared slack of every line except the
+        // last, so spacing is even down the paragraph instead of one tight line
+        // followed by a loose one, as greedy filling gives on a narrow column.
+        // best[i] = (cost of setting tokens i.., end of the first line).
+        let n = tokens.len();
+        let mut best: Vec<(i64, usize)> = alloc::vec![(i64::MAX, n); n + 1];
+        best[n] = (0, n);
+        for i in (0..n).rev() {
+            let avail = self.width - if i == 0 { self.indent } else { 0 };
+            let mut width = 0;
+            for j in i + 1..=n {
+                let t = &tokens[j - 1];
+                if j > i + 1 && t.break_before {
+                    break;
+                }
+                width += t.width + if j > i + 1 { self.space } else { 0 };
+                if width > avail && j > i + 1 {
+                    break;
+                }
+                let last = j == n;
+                let slack = (avail - width).max(0) as i64;
+                let cost = if last || t.hard_after { 0 } else { slack * slack };
+                if best[j].0 != i64::MAX && best[j].0 + cost < best[i].0 {
+                    best[i] = (best[j].0 + cost, j);
+                }
+                if t.hard_after {
+                    break;
+                }
+            }
+        }
+
+        let mut i = 0;
+        while i < n {
+            let j = best[i].1;
+            let last_tok = &tokens[j - 1];
+            out.push(Line {
+                range: base + tokens[i].start..base + last_tok.end,
+                indent: i == 0,
+                justify: j < n && !last_tok.hard_after,
+            });
+            i = j;
+        }
+    }
+
+    /// Words of a paragraph with their widths. A word too wide for a line is cut
+    /// into pieces that each fill a line (URLs, very long compounds).
+    fn tokens(&self, para: &str, measure: &impl Fn(&str) -> i32) -> Vec<Token> {
+        let mut out = Vec::new();
         for (ws, word) in words(para) {
             let we = ws + word.len();
             let w = measure(word);
-            let avail = self.width - if out.len() == first { self.indent } else { 0 };
-            if let Some((ls, le, lw)) = cur {
-                if lw + self.space + w <= avail {
-                    cur = Some((ls, we, lw + self.space + w));
-                    continue;
-                }
-                out.push(Line { range: base + ls..base + le, indent: out.len() == first, justify: true });
+            let avail = self.width - if out.is_empty() { self.indent } else { 0 };
+            if w <= avail {
+                out.push(Token { start: ws, end: we, width: w, break_before: false, hard_after: false });
+                continue;
             }
-            // Start a new line with this word, splitting it if it alone is too wide.
-            let avail = self.width - if out.len() == first { self.indent } else { 0 };
-            cur = Some(self.start_line(para, ws, we, w, avail, base, first, measure, out));
-        }
-
-        match cur {
-            Some((s, e, _)) => out.push(Line { range: base + s..base + e, indent: out.len() == first, justify: false }),
-            None => out.push(Line { range: base..base, indent: false, justify: false }),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_line(
-        &self,
-        para: &str,
-        ws: usize,
-        we: usize,
-        w: i32,
-        mut avail: i32,
-        base: usize,
-        first: usize,
-        measure: &impl Fn(&str) -> i32,
-        out: &mut Vec<Line>,
-    ) -> (usize, usize, i32) {
-        if w <= avail {
-            return (ws, we, w);
-        }
-        // Hard-break an over-long word (URLs, very long compounds) at the last
-        // character that still fits, always taking at least one character.
-        let mut start = ws;
-        loop {
-            let rest = &para[start..we];
-            let mut end = start;
-            for (i, c) in rest.char_indices() {
-                let next = start + i + c.len_utf8();
-                if measure(&para[start..next]) > avail && end > start {
+            let mut start = ws;
+            let mut avail = avail;
+            loop {
+                let mut end = start;
+                for (i, c) in para[start..we].char_indices() {
+                    let next = start + i + c.len_utf8();
+                    if measure(&para[start..next]) > avail && end > start {
+                        break;
+                    }
+                    end = next;
+                }
+                let done = end == we;
+                out.push(Token {
+                    start,
+                    end,
+                    width: measure(&para[start..end]),
+                    break_before: start == ws,
+                    hard_after: !done,
+                });
+                if done {
                     break;
                 }
-                end = next;
+                start = end;
+                avail = self.width;
             }
-            if end == we {
-                return (start, we, measure(&para[start..we]));
-            }
-            out.push(Line { range: base + start..base + end, indent: out.len() == first, justify: false });
-            start = end;
-            avail = self.width;
         }
+        out
     }
+}
+
+struct Token {
+    start: usize,
+    end: usize,
+    width: i32,
+    /// First piece of a split word: always starts a line.
+    break_before: bool,
+    /// Non-final piece of a split word: always ends a line.
+    hard_after: bool,
 }
 
 /// Non-whitespace runs with their byte offsets.
@@ -169,6 +207,16 @@ mod tests {
     #[test]
     fn collapses_runs_of_spaces_at_breaks() {
         assert_eq!(texts("aa    bb", &layout(3, 0)), ["aa", "bb"]);
+    }
+
+    #[test]
+    fn balances_spacing_across_lines() {
+        // Greedy would give "aaa bb" / "c dd" / ... with ragged slack; the
+        // whole-paragraph breaker evens it out.
+        let l = layout(6, 0);
+        let got = texts("aaa b cc dd e ff", &l);
+        let slack: Vec<i32> = got[..got.len() - 1].iter().map(|t| 6 - t.chars().count() as i32).collect();
+        assert!(slack.iter().max().unwrap() - slack.iter().min().unwrap() <= 1, "{got:?}");
     }
 
     #[test]
