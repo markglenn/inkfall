@@ -126,14 +126,12 @@ fn read_info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
     b.description = p.description.clone();
     // Count top-level entries: nested sub-sections would inflate "chapters".
     b.chapters = book.toc.iter().filter(|t| t.depth == 0).count();
-    if let Ok(Some((bytes, media))) = book.cover() {
-        // PNG covers come later; JPEG is what nearly every EPUB uses.
-        if media == "image/jpeg"
-            && let Some(full) = Gray::from_jpeg(&bytes)
-        {
-            b.cover = Some(full.fit(COVER_BOX.0, COVER_BOX.1));
-            b.thumb = Some(full.fit(THUMB_BOX.0, THUMB_BOX.1));
-        }
+    if let Ok(Some((bytes, media))) = book.cover()
+        && matches!(media.as_str(), "image/jpeg" | "image/png")
+        && let Some(full) = Gray::decode(&bytes)
+    {
+        b.cover = Some(full.fit(COVER_BOX.0, COVER_BOX.1));
+        b.thumb = Some(full.fit(THUMB_BOX.0, THUMB_BOX.1));
     }
     b
 }

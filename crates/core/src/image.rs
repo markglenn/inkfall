@@ -1,4 +1,4 @@
-//! Grayscale images for a 1-bit panel: JPEG decoding, area-averaged
+//! Grayscale images for a 1-bit panel: JPEG and PNG decoding, area-averaged
 //! downscaling, and Atkinson dithering (the halftone look in the mockup).
 
 use alloc::{vec, vec::Vec};
@@ -7,6 +7,10 @@ use embedded_graphics::prelude::*;
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{colorspace::ColorSpace, options::DecoderOptions},
+};
+use zune_png::{
+    PngDecoder,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace as PngSpace, options::DecoderOptions as PngOptions},
 };
 
 use crate::display::Framebuffer;
@@ -22,6 +26,8 @@ pub struct Gray {
 /// Largest image dimension we'll decode. Bigger files are rejected rather than
 /// risking the heap: a 4096x4096 grayscale decode is already 16 MiB.
 const MAX_DECODE: usize = 4096;
+
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 impl Gray {
     pub fn new(width: u32, height: u32, fill: u8) -> Self {
@@ -46,12 +52,57 @@ impl Gray {
         (pixels.len() == (width * height) as usize).then_some(Self { width, height, pixels })
     }
 
-    /// Width and height from a JPEG's headers, without decoding it.
-    pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
-        let mut dec = JpegDecoder::new(bytes);
-        dec.decode_headers().ok()?;
-        let (w, h) = dec.dimensions()?;
+    /// Decode a JPEG or PNG (told apart by their signatures).
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(PNG_MAGIC) { Self::from_png(bytes) } else { Self::from_jpeg(bytes) }
+    }
+
+    /// Width and height of a JPEG or PNG from its headers, without decoding it.
+    pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+        let (w, h) = if bytes.starts_with(PNG_MAGIC) {
+            let mut dec = PngDecoder::new(ZCursor::new(bytes));
+            dec.decode_headers().ok()?;
+            dec.dimensions()?
+        } else {
+            let mut dec = JpegDecoder::new(bytes);
+            dec.decode_headers().ok()?;
+            dec.dimensions()?
+        };
         (w > 0 && h > 0 && w <= MAX_DECODE && h <= MAX_DECODE).then_some((w as u32, h as u32))
+    }
+
+    /// Decode a PNG (any color type and depth; the first frame of an APNG)
+    /// to grayscale, with transparent parts on white paper.
+    pub fn from_png(bytes: &[u8]) -> Option<Self> {
+        // Not png_set_add_alpha_channel: zune-png 0.5 then leaves 1-4 bit
+        // grayscale unexpanded.
+        let options = PngOptions::default()
+            .png_set_strip_to_8bit(true)
+            .set_max_width(MAX_DECODE)
+            .set_max_height(MAX_DECODE);
+        let mut dec = PngDecoder::new_with_options(ZCursor::new(bytes), options);
+        let raw = dec.decode_raw().ok()?;
+        let (w, h) = dec.dimensions()?;
+        let (n, alpha) = match dec.colorspace()? {
+            PngSpace::Luma => (1, false),
+            PngSpace::LumaA => (2, true),
+            PngSpace::RGB => (3, false),
+            PngSpace::RGBA => (4, true),
+            _ => return None,
+        };
+        if raw.len() != w * h * n {
+            return None;
+        }
+        let pixels = raw
+            .chunks_exact(n)
+            .map(|p| {
+                // Rec. 601 luma, composited onto white paper.
+                let luma = if n < 3 { p[0] as u32 } else { (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000 };
+                let a = if alpha { p[n - 1] as u32 } else { 255 };
+                ((luma * a + 255 * (255 - a)) / 255) as u8
+            })
+            .collect();
+        Some(Self { width: w as u32, height: h as u32, pixels })
     }
 
     /// Scale to fit inside `max_w` x `max_h`, keeping the aspect ratio. Each
@@ -227,6 +278,63 @@ mod tests {
         let bm = ramp(64, 16).dither();
         let count = |xs: core::ops::Range<u32>| xs.flat_map(|x| (0..16).map(move |y| (x, y))).filter(|&(x, y)| bm.ink(x, y)).count();
         assert!(count(0..16) > count(48..64));
+    }
+
+    /// Encode a w x h PNG with the reference encoder.
+    fn png(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth, palette: Option<&[u8]>, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(color);
+        enc.set_depth(depth);
+        if let Some(p) = palette {
+            enc.set_palette(p.to_vec());
+        }
+        enc.write_header().unwrap().write_image_data(data).unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_png_of_every_kind() {
+        use png::{BitDepth::*, ColorType::*};
+        // 2x1 images: black then white, in each color type and depth.
+        type Case<'a> = (png::ColorType, png::BitDepth, Option<&'a [u8]>, &'a [u8]);
+        let cases: [Case; 9] = [
+            (Grayscale, One, None, &[0b0100_0000]),
+            (Grayscale, Four, None, &[0x0F]),
+            (Indexed, One, Some(&[0, 0, 0, 255, 255, 255]), &[0b0100_0000]),
+            (Indexed, Four, Some(&[0, 0, 0, 255, 255, 255]), &[0x01]),
+            (Grayscale, Eight, None, &[0, 255]),
+            (Grayscale, Sixteen, None, &[0, 0, 255, 255]),
+            (Rgb, Eight, None, &[0, 0, 0, 255, 255, 255]),
+            (Indexed, Eight, Some(&[0, 0, 0, 255, 255, 255]), &[0, 1]),
+            (GrayscaleAlpha, Eight, None, &[0, 255, 255, 255]),
+        ];
+        for (color, depth, palette, data) in cases {
+            let bytes = png(2, 1, color, depth, palette, data);
+            assert_eq!(Gray::size(&bytes), Some((2, 1)));
+            let g = Gray::decode(&bytes).unwrap_or_else(|| panic!("{color:?} {depth:?}"));
+            assert_eq!(g.pixels, [0, 255], "{color:?} {depth:?}");
+        }
+        // Transparent ink is paper; half-transparent black is mid gray.
+        let g = Gray::from_png(&png(3, 1, Rgba, Eight, None, &[0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 255])).unwrap();
+        assert_eq!(g.pixels, [255, 127, 0]);
+        // A palette with transparency (tRNS): entry 0 clear, so paper.
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 2, 1);
+        enc.set_color(Indexed);
+        enc.set_palette(alloc::vec![0, 0, 0, 0, 0, 0]);
+        enc.set_trns(alloc::vec![0, 255]);
+        enc.write_header().unwrap().write_image_data(&[0, 1]).unwrap();
+        assert_eq!(Gray::from_png(&out).unwrap().pixels, [255, 0]);
+        // Color goes to its luma.
+        let g = Gray::from_png(&png(1, 1, Rgb, Eight, None, &[255, 0, 0])).unwrap();
+        assert_eq!(g.pixels, [76]);
+    }
+
+    #[test]
+    fn rejects_garbage_png() {
+        assert_eq!(Gray::decode(b"\x89PNG\r\n\x1a\nnot really"), None);
+        assert_eq!(Gray::size(b"\x89PNG\r\n\x1a\nnot really"), None);
     }
 
     #[test]
