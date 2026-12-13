@@ -145,6 +145,10 @@ Do this before hardware bring-up; the device is much slower.
   VER 0x70), full and fast refresh, then the grayscale pass using the gray plane.
 - Buttons, GT911 touch, SDMMC card with the GPIO5 power sequence, battery gauge.
 - Optional: framebuffer over serial, so QEMU runs can be viewed.
+- Lua on the device: link the toolchain's newlib (`libc.a`, `libm.a`) with
+  syscall stubs, build `lua-nostd` with `lua32`, and run its example in QEMU.
+  Needs the PSRAM heap first (a state is ~14 KB before any script runs). The
+  symbols it needs are listed in `crates/lua/README.md`.
 
 ### 8. First flash
 - Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
@@ -169,7 +173,14 @@ Do this before hardware bring-up; the device is much slower.
   fast 1-bit refreshes stay crisp; levels 1-2 only add soft edges for grayscale refreshes.
 - **Layout:** whole-paragraph line breaking (TeX-like, squared slack plus
   hyphen penalty), 1 em maximum word gap, Liang hyphenation for English.
-- **Generated or third-party files stay out of git:** books, `.ifnt`, `fonts-src/`, backups.
+- **Scripting is Lua 5.5** through `crates/lua` (`lua-nostd`): the C
+  reference implementation, vendored unmodified (not a submodule), with our
+  own hand-written bindings. Generic crate, no Inkfall dependencies, so it can
+  move out later. Safe libraries only by default; `load` is text-only.
+- **What goes in git:** open-licence sources we build from are tracked, each
+  with its licence next to it: `fonts-src/` and the vendored Lua in
+  `crates/lua/vendor/lua/`. Generated files, books and backups stay out:
+  `.ifnt`, `sdcard/.inkfall/`, `.epub`, `backups/`.
 
 ## Concurrency on the device
 
@@ -202,4 +213,6 @@ hardware yet (QEMU doesn't model timing).
 - Grayscale refresh on each controller variant: how many passes, how long, and whether it ghosts.
 - Rotation direction of the framebuffer (`display.rs` `to_native`): unverified.
 - What the library tabs should become (placeholders for now).
+- What Lua scripts are for (plugins, layout/theme rules, …): decides the API
+  Inkfall exposes and whether a state lives for the whole session.
 - Getting books onto the card: USB through the pogo dongle, or Wi-Fi upload?
