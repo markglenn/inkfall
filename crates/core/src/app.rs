@@ -158,6 +158,8 @@ pub struct App<S: Storage> {
     job: Option<Job<S::File>>,
     /// Fingerprint of everything that decides page breaks.
     layout: u64,
+    /// The screen `draw_ahead` drew: (book, document, page).
+    ahead: Option<(usize, usize, usize)>,
 }
 
 impl<S: Storage> App<S> {
@@ -193,18 +195,57 @@ impl<S: Storage> App<S> {
             queue,
             job: None,
             layout,
+            ahead: None,
         }
     }
 
     /// Is background work (page counting) still pending?
     pub fn busy(&self) -> bool {
-        self.job.is_some() || !self.queue.is_empty()
+        self.job.is_some() || !self.queue.is_empty() || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
+    }
+
+    /// Draw the screen the next page turn will show into `spare`, while the
+    /// panel is busy with this one. Returns false if there's nothing to draw
+    /// (not reading, already drawn, or the next page isn't laid out yet).
+    ///
+    /// After [`handle`](Self::handle), [`prepared`](Self::prepared) says
+    /// whether `spare` holds the new screen: then show it instead of rendering.
+    pub fn draw_ahead(&mut self, spare: &mut Framebuffer) -> bool {
+        let Screen::Epub { book, reader } = &self.screen else { return false };
+        let Some(key) = reader.next_key() else { return false };
+        let key = (*book, key.0, key.1);
+        if self.ahead == Some(key) {
+            return false;
+        }
+        let _ = spare.clear(PAPER);
+        if !reader.render_next(spare, &self.fonts) {
+            return false;
+        }
+        if let Some(f) = reader.next_footer() {
+            self.render_footer(spare, &self.books[*book], f);
+        }
+        self.ahead = Some(key);
+        true
+    }
+
+    /// Does the buffer filled by [`draw_ahead`](Self::draw_ahead) show the
+    /// current screen? (Call once after `handle`; it forgets the prediction.)
+    pub fn prepared(&mut self) -> bool {
+        let ahead = self.ahead.take();
+        matches!(&self.screen, Screen::Epub { book, reader } if ahead == Some((*book, reader.key().0, reader.key().1)))
     }
 
     /// Do one small piece of background work: lay out one document of the
     /// book being counted. Call when idle. Returns a refresh if what's on
     /// screen changed (page numbers became exact).
     pub fn tick(&mut self) -> Option<RefreshMode> {
+        // Reading comes first: lay out the next document before it's needed.
+        if let Screen::Epub { reader, .. } = &mut self.screen
+            && reader.wants_look_ahead()
+        {
+            reader.look_ahead(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
+            return None;
+        }
         if self.job.is_none() {
             let i = self.queue.pop_front()?;
             let file = &self.books[i].file;
@@ -230,6 +271,7 @@ impl<S: Storage> App<S> {
         let shown = match &mut self.screen {
             Screen::Epub { book, reader } if *book == job.book => {
                 reader.set_page_counts(job.counts.clone());
+                self.ahead = None; // its footer had no page numbers
                 true
             }
             Screen::Detail { book } => *book == job.book,
@@ -514,13 +556,17 @@ impl<S: Storage> App<S> {
 
     fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
         reader.render(fb, &self.fonts);
-        // Footer, as in the mockup: chapter on the left, percent on the right, bar below.
+        self.render_footer(fb, b, reader.footer());
+    }
+
+    /// Footer, as in the mockup: chapter on the left, percent on the right, bar below.
+    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, f: reader::Footer) {
         let meta = self.fonts.ui.style(20);
         let y = HEIGHT as i32 - FOOTER_H + 10;
-        let pct = reader.percent();
+        let pct = f.percent;
         let right = format!("{pct}%");
         let rw = meta.measure(&right);
-        let left = match reader.chapter_number() {
+        let left = match f.chapter {
             (0, _) => ellipsize(&b.title, &meta, READER_WIDTH - rw - 24),
             (n, total) => format!("Ch. {n} of {total}"),
         };
@@ -796,6 +842,52 @@ mod tests {
         let (n, total) = reader.page_number().expect("counts delivered");
         assert_eq!(n, 1);
         assert_eq!(total as u32, a.pages["m.epub"].iter().sum::<u32>());
+    }
+
+    /// Plays the runner: draw ahead and do background work while "the panel
+    /// refreshes", then turn the page. A page drawn ahead must be exactly the
+    /// page rendered fresh, across document boundaries too.
+    #[test]
+    fn drawing_ahead_matches_and_hits() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
+            return;
+        };
+        let mut a = App::new(Mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        let (mut fb, mut spare) = (alloc::boxed::Box::new(Framebuffer::new()), alloc::boxed::Box::new(Framebuffer::new()));
+        let (mut hits, mut turns, mut boundaries) = (0, 0, 0);
+        for _ in 0..400 {
+            // Idle time: look ahead, count pages, draw the next screen.
+            for _ in 0..3 {
+                a.tick();
+            }
+            a.draw_ahead(&mut spare);
+            let before = match &a.screen {
+                Screen::Epub { reader, .. } => reader.key().0,
+                _ => unreachable!(),
+            };
+            if a.handle(Event::Next).is_none() {
+                break;
+            }
+            turns += 1;
+            if matches!(&a.screen, Screen::Epub { reader, .. } if reader.key().0 != before) {
+                boundaries += 1;
+            }
+            if a.prepared() {
+                hits += 1;
+                core::mem::swap(&mut fb, &mut spare);
+                let mut fresh = Framebuffer::new();
+                a.render(&mut fresh);
+                assert!(fb.as_bytes() == fresh.as_bytes() && fb.gray_plane() == fresh.gray_plane(), "page drawn ahead differs (turn {turns})");
+            } else {
+                a.render(&mut fb);
+            }
+        }
+        assert!(boundaries >= 2, "crossed documents: {boundaries}");
+        assert!(hits * 10 >= turns * 9, "{hits} of {turns} turns drawn ahead");
+        std::eprintln!("drawn ahead: {hits} of {turns} turns, {boundaries} document boundaries");
     }
 
     /// `cargo test --release -p inkfall-core -- --ignored app_render_speed --nocapture`
