@@ -19,7 +19,7 @@ use crate::{
     display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::{Font, FontStyle},
     hyphen::Hyphenator,
-    icons::Icon,
+    icons::{self, Icon},
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
@@ -84,12 +84,52 @@ impl Faces for Typeset<'_> {
     }
 }
 
-// Library screen geometry.
+// Library screen geometry: header, tabs, list, bottom bar.
 const SIDE: i32 = 24;
-const HEADER_H: i32 = 84;
+const TABS_TOP: i32 = 76;
+const TABS_H: i32 = 44;
+const LIST_TOP: i32 = TABS_TOP + TABS_H + 14;
+const NAV_H: i32 = 104;
 const ROW_H: i32 = 112;
-const THUMB_X: i32 = SIDE + 4;
-const TEXT_X: i32 = THUMB_X + THUMB_BOX.0 as i32 + 16;
+const ROWS_PER_PAGE: usize = ((HEIGHT as i32 - NAV_H - LIST_TOP) / ROW_H) as usize;
+const THUMB_X: i32 = SIDE + 8;
+const TEXT_X: i32 = THUMB_X + THUMB_BOX.0 as i32 + 18;
+
+/// The library's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    /// Every book.
+    Library,
+    /// Started and not finished.
+    Reading,
+    Favorites,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Library, Tab::Reading, Tab::Favorites];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Library => "Library",
+            Tab::Reading => "Reading",
+            Tab::Favorites => "Favorites",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Tab::Library => Tab::Reading,
+            Tab::Reading => Tab::Favorites,
+            Tab::Favorites => Tab::Library,
+        }
+    }
+}
+
+/// Horizontal extent of tab `k`: thirds of the width inside the margins.
+fn tab_span(k: usize) -> (i32, i32) {
+    let w = (WIDTH as i32 - 2 * SIDE) / Tab::ALL.len() as i32;
+    (SIDE + w * k as i32, SIDE + w * (k as i32 + 1))
+}
 
 // Detail screen geometry.
 const BACK_H: i32 = 64;
@@ -263,6 +303,10 @@ pub struct App<S: Storage> {
     layout: u64,
     /// The screen `draw_ahead` drew: (book, document, page).
     ahead: Option<(usize, usize, usize)>,
+    /// The library tab showing (kept while a book is open).
+    tab: Tab,
+    /// Battery charge in percent, if known.
+    battery: Option<u8>,
 }
 
 impl<S: Storage> App<S> {
@@ -309,6 +353,8 @@ impl<S: Storage> App<S> {
             job: None,
             layout,
             ahead: None,
+            tab: Tab::Library,
+            battery: None,
         }
     }
 
@@ -413,6 +459,79 @@ impl<S: Storage> App<S> {
         self.queue.push_front(i);
     }
 
+    /// Tell the app the battery's charge (percent), for the status corner.
+    /// Returns a refresh if it changed what's on screen.
+    pub fn set_battery(&mut self, percent: u8) -> Option<RefreshMode> {
+        let p = Some(percent.min(100));
+        if self.battery == p {
+            return None;
+        }
+        self.battery = p;
+        matches!(self.screen, Screen::Library { .. } | Screen::Detail { .. }).then(|| self.policy.decide(RefreshMode::Fast))
+    }
+
+    /// The books the library's current tab lists, as indices into `books`.
+    fn shelf(&self) -> Vec<usize> {
+        (0..self.books.len())
+            .filter(|&i| match self.tab {
+                Tab::Library => true,
+                Tab::Reading => self.progress.get(&self.books[i].file).is_some_and(|p| p.percent < 100),
+                Tab::Favorites => false,
+            })
+            .collect()
+    }
+
+    /// An event on the library screen, with `selected` the selected book.
+    fn library_event(&mut self, ev: Event, selected: usize) -> Option<RefreshMode> {
+        let shelf = self.shelf();
+        let pos = shelf.iter().position(|&i| i == selected);
+        let select = |p: usize| Screen::Library { selected: shelf[p] };
+        match ev {
+            Event::Prev | Event::Next if !shelf.is_empty() => {
+                let n = shelf.len();
+                let p = match (pos, ev) {
+                    (None, _) => 0,
+                    (Some(p), Event::Next) => (p + 1) % n,
+                    (Some(p), _) => (p + n - 1) % n,
+                };
+                self.screen = select(p);
+                Some(RefreshMode::Fast)
+            }
+            Event::Power => self.activate(shelf[pos?]),
+            // Home steps through the tabs.
+            Event::Home => self.switch_tab(self.tab.next(), selected),
+            Event::Tap { x, y } => {
+                let (x, y) = (x as i32, y as i32);
+                if (TABS_TOP..TABS_TOP + TABS_H).contains(&y) {
+                    let k = Tab::ALL.iter().enumerate().position(|(k, _)| (tab_span(k).0..tab_span(k).1).contains(&x))?;
+                    return self.switch_tab(Tab::ALL[k], selected);
+                }
+                // Check before dividing: integer division rounds toward
+                // zero, so a tap just above the list would land on row 0.
+                if y < LIST_TOP || y >= HEIGHT as i32 - NAV_H {
+                    return None; // the bottom bar's other screens don't exist yet
+                }
+                let row = ((y - LIST_TOP) / ROW_H) as usize;
+                let first = pos.unwrap_or(0) / ROWS_PER_PAGE * ROWS_PER_PAGE;
+                let i = *shelf.get(first + row).filter(|_| row < ROWS_PER_PAGE)?;
+                self.activate(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// Show `tab`, keeping the selected book if it's listed there.
+    fn switch_tab(&mut self, tab: Tab, selected: usize) -> Option<RefreshMode> {
+        if tab == self.tab {
+            return None;
+        }
+        self.tab = tab;
+        let shelf = self.shelf();
+        let keep = shelf.contains(&selected) || shelf.is_empty();
+        self.screen = Screen::Library { selected: if keep { selected } else { shelf[0] } };
+        Some(RefreshMode::Full)
+    }
+
     /// Tell the app the time: a monotonic clock in milliseconds, before each
     /// [`handle`](Self::handle). It measures reading speed for "time left";
     /// without it there is no estimate.
@@ -426,36 +545,11 @@ impl<S: Storage> App<S> {
 
     /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
-        let n = self.books.len();
         let requested = match &mut self.screen {
-            Screen::Library { selected } => match ev {
-                _ if n == 0 => return None,
-                Event::Prev => {
-                    *selected = (*selected + n - 1) % n;
-                    RefreshMode::Fast
-                }
-                Event::Next => {
-                    *selected = (*selected + 1) % n;
-                    RefreshMode::Fast
-                }
-                Event::Power => {
-                    let i = *selected;
-                    self.activate(i)?
-                }
-                Event::Tap { y, .. } => {
-                    // Check before dividing: integer division rounds toward zero,
-                    // so a tap just above the list would otherwise land on row 0.
-                    if (y as i32) < HEADER_H {
-                        return None;
-                    }
-                    let row = ((y as i32 - HEADER_H) / ROW_H) as usize;
-                    if row >= n {
-                        return None;
-                    }
-                    self.activate(row)?
-                }
-                Event::Home => return None,
-            },
+            Screen::Library { selected } => {
+                let s = *selected;
+                self.library_event(ev, s)?
+            }
             Screen::Detail { book } => {
                 let b = *book;
                 match ev {
@@ -635,55 +729,110 @@ impl<S: Storage> App<S> {
 
     fn render_library(&self, fb: &mut Framebuffer, selected: usize) {
         let f = &self.fonts;
-        draw_text(fb, "Inkfall", Point::new(SIDE, 22), f.ui_bold.style(40), Baseline::Top);
-        hline(fb, HEADER_H - 2, 0, WIDTH as i32, 2);
+        draw_text(fb, "Inkfall", Point::new(SIDE, 16), f.ui_bold.style(40), Baseline::Top);
+        self.render_battery(fb, 38);
 
-        if self.books.is_empty() {
-            draw_text(fb, "No books on the SD card.", Point::new(SIDE, HEADER_H + 24), f.ui.style(22), Baseline::Top);
+        // Tabs: the selected one white on a black pill.
+        for (k, tab) in Tab::ALL.iter().enumerate() {
+            let (x0, x1) = tab_span(k);
+            let cx = (x0 + x1) / 2;
+            let style = if *tab == self.tab { f.ui_bold.style(24).with_color(PAPER) } else { f.ui.style(24) };
+            let w = style.measure(tab.label());
+            if *tab == self.tab {
+                let r = Rectangle::new(Point::new(cx - w / 2 - 18, TABS_TOP), Size::new((w + 36) as u32, TABS_H as u32));
+                let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12)).into_styled(PrimitiveStyle::with_fill(INK)).draw(fb);
+            }
+            draw_text(fb, tab.label(), Point::new(cx - w / 2, TABS_TOP + TABS_H / 2), style, Baseline::Middle);
+        }
+        hline(fb, LIST_TOP - 6, 0, WIDTH as i32, 1);
+        self.render_nav(fb);
+
+        let shelf = self.shelf();
+        if shelf.is_empty() {
+            let msg = match self.tab {
+                _ if self.books.is_empty() => "No books on the SD card.",
+                Tab::Library => "No books on the SD card.",
+                Tab::Reading => "Books you've started show here.",
+                Tab::Favorites => "No favorites yet.",
+            };
+            draw_text(fb, msg, Point::new(SIDE, LIST_TOP + 24), f.ui.style(22), Baseline::Top);
             return;
         }
 
         // Keep the selection on screen: scroll by whole pages of rows.
-        let per_page = ((HEIGHT as i32 - HEADER_H) / ROW_H) as usize;
-        let first = selected / per_page * per_page;
-        for (slot, (i, b)) in self.books.iter().enumerate().skip(first).take(per_page).enumerate() {
-            let top = HEADER_H + slot as i32 * ROW_H;
+        let pos = shelf.iter().position(|&i| i == selected).unwrap_or(0);
+        let first = pos / ROWS_PER_PAGE * ROWS_PER_PAGE;
+        let rows = &shelf[first..(first + ROWS_PER_PAGE).min(shelf.len())];
+        for (slot, &i) in rows.iter().enumerate() {
+            let b = &self.books[i];
+            let top = LIST_TOP + slot as i32 * ROW_H;
+            let next_selected = rows.get(slot + 1) == Some(&selected);
             if i == selected {
-                let r = Rectangle::new(Point::new(8, top + 4), Size::new(WIDTH - 16, (ROW_H - 8) as u32));
+                let r = Rectangle::new(Point::new(8, top + 3), Size::new(WIDTH - 16, (ROW_H - 6) as u32));
                 let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12))
                     .into_styled(PrimitiveStyle::with_stroke(INK, 3))
                     .draw(fb);
-            } else if i + 1 != selected && i + 1 < self.books.len() && slot + 1 < per_page {
-                hline(fb, top + ROW_H - 1, SIDE, WIDTH as i32 - SIDE, 1);
+            } else if !next_selected && slot + 1 < rows.len() {
+                hline(fb, top + ROW_H - 1, TEXT_X, WIDTH as i32 - SIDE, 1);
             }
 
             let thumb_at = Point::new(THUMB_X, top + (ROW_H - THUMB_BOX.1 as i32) / 2);
             draw_cover(fb, b.thumb.as_ref(), thumb_at, THUMB_BOX, &self.fonts.ui, if b.kind == Kind::Text { "TXT" } else { "EPUB" });
 
-            let text_w = WIDTH as i32 - TEXT_X - SIDE - 8;
-            let title = f.ui_bold.style(24);
-            draw_text(fb, &ellipsize(&b.title, &title, text_w), Point::new(TEXT_X, top + 14), title, Baseline::Top);
-            let meta = f.ui.style(20);
-            let sub = b.problem.as_deref().or(b.author.as_deref()).unwrap_or(if b.kind == Kind::Text { "Plain text" } else { "Unknown author" });
-            draw_text(fb, &ellipsize(sub, &meta, text_w), Point::new(TEXT_X, top + 46), meta, Baseline::Top);
-
+            // Title; author with the percent read at its right; the bar below.
+            let right = WIDTH as i32 - SIDE - 8;
+            let title = f.ui_bold.style(28);
+            draw_text(fb, &ellipsize(&b.title, &title, right - TEXT_X), Point::new(TEXT_X, top + 14), title, Baseline::Top);
+            let meta = f.ui.style(22);
             let (label, frac) = match self.progress.get(&b.file) {
                 Some(p) => (format!("{}%", p.percent), (p.percent as usize, 100)),
-                None => (String::from("New"), (0, 1)),
+                None => (String::from("—"), (0, 1)),
             };
             let lw = meta.measure(&label);
-            draw_text(fb, &label, Point::new(WIDTH as i32 - SIDE - 8 - lw, top + 76), meta, Baseline::Top);
-            let bar_w = (text_w - lw - 16).max(20) as u32;
-            progress_bar(fb, Rectangle::new(Point::new(TEXT_X, top + 84), Size::new(bar_w, 6)), frac);
+            let pct_col = meta.measure("100%");
+            draw_text(fb, &label, Point::new(right - lw, top + 50), meta, Baseline::Top);
+            let sub = b.problem.as_deref().or(b.author.as_deref()).unwrap_or(if b.kind == Kind::Text { "Plain text" } else { "Unknown author" });
+            draw_text(fb, &ellipsize(sub, &meta, right - pct_col - 12 - TEXT_X), Point::new(TEXT_X, top + 50), meta, Baseline::Top);
+            let bar_w = (right - pct_col - 12 - TEXT_X).max(20) as u32;
+            progress_bar(fb, Rectangle::new(Point::new(TEXT_X, top + 84), Size::new(bar_w, 8)), frac);
+        }
+    }
+
+    /// Battery percent and icon at the top right, centred on `cy`.
+    fn render_battery(&self, fb: &mut Framebuffer, cy: i32) {
+        let Some(p) = self.battery else { return };
+        let w = 40;
+        let x = WIDTH as i32 - SIDE - w as i32;
+        icons::draw_battery(fb, Point::new(x, cy - icons::battery_height(w) as i32 / 2), w, p, false);
+        let style = self.fonts.ui.style(24);
+        let label = format!("{p}%");
+        draw_text(fb, &label, Point::new(x - 10 - style.measure(&label), cy), style, Baseline::Middle);
+    }
+
+    /// The bottom bar: Library (where we are), Discover, Collections, Settings.
+    fn render_nav(&self, fb: &mut Framebuffer) {
+        let f = &self.fonts;
+        let top = HEIGHT as i32 - NAV_H;
+        hline(fb, top, 0, WIDTH as i32, 2);
+        let items = [(Icon::Book, "Library"), (Icon::Compass, "Discover"), (Icon::Folder, "Collections"), (Icon::Settings, "Settings")];
+        let col = WIDTH as i32 / items.len() as i32;
+        for (k, (icon, label)) in items.iter().enumerate() {
+            let cx = col * k as i32 + col / 2;
+            let here = k == 0;
+            icon.draw(fb, f.icons.as_ref(), Point::new(cx - 20, top + 12), 40, here, false);
+            let style = if here { f.ui_bold.style(22) } else { f.ui.style(22) };
+            let w = style.measure(label);
+            draw_text(fb, label, Point::new(cx - w / 2, top + 60), style, Baseline::Top);
         }
     }
 
     fn render_detail(&self, fb: &mut Framebuffer, b: &BookInfo) {
         let f = &self.fonts;
         let cx = WIDTH as i32 / 2;
-        // "< Library" back link.
+        // "< Library" back link; battery on the right.
         Icon::Back.draw(fb, f.icons.as_ref(), Point::new(SIDE - 6, 32 - 14), 28, false, false);
         draw_text(fb, "Library", Point::new(SIDE + 22, 32), f.ui.style(24), Baseline::Middle);
+        self.render_battery(fb, 32);
 
         let mut y = BACK_H + 6;
         let cover_at = Point::new(cx - COVER_BOX.0 as i32 / 2, y);
@@ -1053,16 +1202,70 @@ mod tests {
     }
 
     #[test]
+    fn tabs_list_what_they_say() {
+        let mut a = app();
+        let tab_tap = |k: usize| Event::Tap { x: ((tab_span(k).0 + tab_span(k).1) / 2) as u16, y: (TABS_TOP + TABS_H / 2) as u16 };
+        assert_eq!(a.shelf(), [0, 1, 2], "Library: every book");
+        // Start b.txt, come back: Reading lists only it.
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        a.handle(Event::Next);
+        a.handle(Event::Home);
+        assert_eq!(a.handle(tab_tap(1)), Some(RefreshMode::Full));
+        assert_eq!((a.tab, a.shelf()), (Tab::Reading, alloc::vec![1]));
+        assert!(matches!(a.screen, Screen::Library { selected: 1 }), "the open book stays selected");
+        assert_eq!(a.handle(tab_tap(1)), None, "already showing");
+        a.render(&mut Framebuffer::new());
+        // Next wraps within the tab; Power opens what's selected there.
+        a.handle(Event::Next);
+        assert!(matches!(a.screen, Screen::Library { selected: 1 }));
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Reader { book: 1, .. }));
+        a.handle(Event::Home);
+        assert_eq!(a.tab, Tab::Reading, "the tab is kept while reading");
+        // Home steps through the tabs: Favorites is empty (none yet), and
+        // nothing can be opened there.
+        a.handle(Event::Home);
+        assert_eq!((a.tab, a.shelf().len()), (Tab::Favorites, 0));
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.handle(Event::Power), None);
+        assert_eq!(a.handle(Event::Next), None);
+        assert_eq!(a.handle(Event::Tap { x: 100, y: (LIST_TOP + 5) as u16 }), None);
+        a.handle(Event::Home);
+        assert_eq!(a.tab, Tab::Library);
+        assert!(matches!(a.screen, Screen::Library { selected: 1 }), "still the same book");
+    }
+
+    #[test]
+    fn battery_shows_where_there_is_a_status_corner() {
+        let mut a = app();
+        let blank = {
+            let mut fb = Framebuffer::new();
+            a.render(&mut fb);
+            fb
+        };
+        assert_eq!(a.set_battery(80), Some(RefreshMode::Fast));
+        assert_eq!(a.set_battery(80), None, "unchanged");
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        assert!(fb.as_bytes() != blank.as_bytes(), "drawn on the library");
+        a.handle(Event::Next);
+        a.handle(Event::Power); // reading: no status corner
+        assert_eq!(a.set_battery(79), None);
+    }
+
+    #[test]
     fn tap_on_header_does_nothing() {
         let mut a = app();
         assert_eq!(a.handle(Event::Tap { x: 216, y: 29 }), None);
-        assert_eq!(a.handle(Event::Tap { x: 216, y: (HEADER_H - 1) as u16 }), None);
+        assert_eq!(a.handle(Event::Tap { x: 216, y: (LIST_TOP - 1) as u16 }), None);
+        assert_eq!(a.handle(Event::Tap { x: 100, y: (HEIGHT as i32 - NAV_H / 2) as u16 }), None, "bottom bar: nothing there yet");
     }
 
     #[test]
     fn tap_opens_book_row() {
         let mut a = app();
-        assert_eq!(a.handle(Event::Tap { x: 100, y: (HEADER_H + 5) as u16 }), Some(RefreshMode::Full));
+        assert_eq!(a.handle(Event::Tap { x: 100, y: (LIST_TOP + 5) as u16 }), Some(RefreshMode::Full));
         assert_eq!(a.handle(Event::Next), None, "short book has one page");
     }
 
