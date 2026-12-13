@@ -400,11 +400,9 @@ impl<S: Storage> App<S> {
             let words: Vec<&str> = text::words(&body[ln.range.clone()]).map(|(_, w)| w).collect();
             let widths: Vec<i32> = words.iter().map(|w| style.measure(w)).collect();
             let natural: i32 = widths.iter().sum();
-            let gap = if ln.justify && words.len() > 1 {
-                (avail - natural) as f32 / (words.len() - 1) as f32
-            } else {
-                space as f32
-            };
+            let gaps = words.len() as i32 - 1;
+            let loose = gaps > 0 && avail - natural - space * gaps > crate::typeset::MAX_STRETCH * space * gaps;
+            let gap = if ln.justify && gaps > 0 && !loose { (avail - natural) as f32 / gaps as f32 } else { space as f32 };
             let mut x = x0 as f32;
             for (w, width) in words.iter().zip(&widths) {
                 draw_text(fb, w, Point::new(x as i32, baseline), style, Baseline::Alphabetic);
