@@ -92,7 +92,7 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - "Time left" from measured reading speed (pages per minute, smoothed).
 - **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
 
-### 4. Faster drawing (glyph/image column blits done and verified pixel-identical; PC shows no gain, measure on device; draw-ahead next)
+### 4. Faster drawing (done: column blits, pixel-identical; draw-ahead of the next page and look-ahead layout of the next document; still open: fewer allocations in layout, device measurements)
 Do this before hardware bring-up; the device is much slower.
 
 - Blit glyph rows straight into the framebuffer planes instead of drawing

@@ -33,13 +33,40 @@ pub struct PageBox {
     pub px: u16,
 }
 
-pub struct EpubReader<F> {
-    book: Book<F>,
+/// One spine document, laid out.
+struct Doc {
     spine: usize,
     chapter: Chapter,
     lines: Vec<TLine>,
     pages: Vec<Range<usize>>,
+}
+
+impl Doc {
+    /// The block a page starts in.
+    fn block_at(&self, page: usize) -> usize {
+        self.pages.get(page).and_then(|p| self.lines.get(p.start)).map_or(0, |l| l.block)
+    }
+}
+
+/// What the footer shows for a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Footer {
+    /// (chapter number, chapters); 0 before the first chapter.
+    pub chapter: (usize, usize),
+    pub percent: u8,
+    /// (page from 1, total), once page counts are known.
+    pub page: Option<(usize, usize)>,
+}
+
+pub struct EpubReader<F> {
+    book: Book<F>,
+    doc: Doc,
     page: usize,
+    /// The next document with something to show, laid out ahead of time
+    /// (while the reader is near the end of this one).
+    ahead: Option<Doc>,
+    /// Looked ahead already (and found `ahead`, or the end of the book).
+    looked_ahead: bool,
     /// Uncompressed size of each document, for percent read.
     sizes: Vec<u64>,
     /// Top-level table-of-contents entries: document index and fragment.
@@ -69,11 +96,12 @@ impl<F: Source> EpubReader<F> {
         let sizes = book.spine_sizes();
         let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
         let hyphenate = hyphenates(&book);
-        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox, hyphenate, counts: None };
+        let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0] };
+        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, chapters, pbox, hyphenate, counts: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
         // The last page starting at or before the saved block.
-        r.page = r.pages.iter().rposition(|p| r.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        r.page = r.doc.pages.iter().rposition(|p| r.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
         r
     }
 
@@ -82,31 +110,68 @@ impl<F: Source> EpubReader<F> {
     }
 
     /// Lay out document `spine`. Unreadable documents become empty pages.
+    fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
+        let chapter = self.book.chapter(spine).unwrap_or_default();
+        let lines = typeset(&chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate });
+        let pages = paginate(&lines, self.pbox.height);
+        Doc { spine, chapter, lines, pages }
+    }
+
+    /// Make `spine` the current document (using the one laid out ahead if it
+    /// is that one), at its first page.
     fn load(&mut self, spine: usize, faces: &impl Faces) {
-        self.spine = spine;
-        self.chapter = self.book.chapter(spine).unwrap_or_default();
-        self.lines = typeset(&self.chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate });
-        self.pages = paginate(&self.lines, self.pbox.height);
+        self.doc = match self.ahead.take() {
+            Some(d) if d.spine == spine => d,
+            _ => self.layout(spine, faces),
+        };
+        self.looked_ahead = false;
         self.page = 0;
+    }
+
+    /// Is the reader close enough to the end of this document that the next
+    /// should be laid out now (in idle time)?
+    pub fn wants_look_ahead(&self) -> bool {
+        !self.looked_ahead && self.page + 3 >= self.doc.pages.len()
+    }
+
+    /// Lay out the next document that has something to show. Background work:
+    /// call when idle and [`wants_look_ahead`](Self::wants_look_ahead).
+    pub fn look_ahead(&mut self, faces: &impl Faces) {
+        self.looked_ahead = true;
+        for s in self.doc.spine + 1..self.book.spine_len() {
+            let d = self.layout(s, faces);
+            if !d.lines.is_empty() {
+                self.ahead = Some(d);
+                return;
+            }
+        }
     }
 
     /// Next page, moving into the next document at the end of this one.
     /// Returns false at the end of the book.
     pub fn next(&mut self, faces: &impl Faces) -> bool {
-        if self.page + 1 < self.pages.len() {
+        if self.page + 1 < self.doc.pages.len() {
             self.page += 1;
             return true;
         }
+        // Laid out ahead: the documents in between had nothing to show.
+        if let Some(s) = self.ahead.as_ref().map(|d| d.spine) {
+            self.load(s, faces);
+            return true;
+        }
+        if self.looked_ahead {
+            return false; // looked: this is the end of the book
+        }
         // Skip documents with nothing to show.
-        let (spine, page) = (self.spine, self.page);
+        let (spine, page) = (self.doc.spine, self.page);
         for s in spine + 1..self.book.spine_len() {
             self.load(s, faces);
-            if !self.lines.is_empty() {
+            if !self.doc.lines.is_empty() {
                 return true;
             }
         }
         // End of the book: stay where we were.
-        if self.spine != spine {
+        if self.doc.spine != spine {
             self.load(spine, faces);
             self.page = page;
         }
@@ -119,23 +184,40 @@ impl<F: Source> EpubReader<F> {
             self.page -= 1;
             return true;
         }
-        let spine = self.spine;
+        let spine = self.doc.spine;
         for s in (0..spine).rev() {
             self.load(s, faces);
-            if !self.lines.is_empty() {
-                self.page = self.pages.len() - 1;
+            if !self.doc.lines.is_empty() {
+                self.page = self.doc.pages.len() - 1;
                 return true;
             }
         }
-        if self.spine != spine {
+        if self.doc.spine != spine {
             self.load(spine, faces);
         }
         false
     }
 
     pub fn position(&self) -> Position {
-        let block = self.pages.get(self.page).and_then(|p| self.lines.get(p.start)).map_or(0, |l| l.block);
-        Position { spine: self.spine, block }
+        Position { spine: self.doc.spine, block: self.doc.block_at(self.page) }
+    }
+
+    /// The page showing now, as (document, page): identifies a screen.
+    pub fn key(&self) -> (usize, usize) {
+        (self.doc.spine, self.page)
+    }
+
+    /// The page [`next`](Self::next) would show, if it's already laid out.
+    fn next_view(&self) -> Option<(&Doc, usize)> {
+        if self.page + 1 < self.doc.pages.len() {
+            Some((&self.doc, self.page + 1))
+        } else {
+            self.ahead.as_ref().map(|d| (d, 0))
+        }
+    }
+
+    pub fn next_key(&self) -> Option<(usize, usize)> {
+        self.next_view().map(|(d, p)| (d.spine, p))
     }
 
     /// Give the reader the page count of every document (from the layout
@@ -148,107 +230,134 @@ impl<F: Source> EpubReader<F> {
 
     /// (page number from 1, pages in the book), once page counts are known.
     pub fn page_number(&self) -> Option<(usize, usize)> {
-        let c = self.counts.as_ref()?;
-        let before: usize = c[..self.spine].iter().map(|&n| n as usize).sum();
-        let total: usize = c.iter().map(|&n| n as usize).sum();
-        (total > 0).then(|| ((before + self.page + 1).min(total), total))
+        self.footer_at(&self.doc, self.page).page
     }
 
     /// Percent of the book read through the current page: exact from page
     /// counts when known, else estimated from document sizes.
     pub fn percent(&self) -> u8 {
-        if let Some((n, total)) = self.page_number() {
-            return (n * 100 / total) as u8;
-        }
-        let total: u64 = self.sizes.iter().sum();
-        if total == 0 {
-            return 0;
-        }
-        let before: u64 = self.sizes[..self.spine.min(self.sizes.len())].iter().sum();
-        let here = self.sizes.get(self.spine).copied().unwrap_or(0) * (self.page as u64 + 1) / self.pages.len().max(1) as u64;
-        ((before + here) * 100 / total).min(100) as u8
+        self.footer_at(&self.doc, self.page).percent
     }
 
     /// (current chapter number, chapter count) from the table of contents.
     /// The number is 0 before the first chapter (front matter).
     pub fn chapter_number(&self) -> (usize, usize) {
-        let pos = self.position();
+        self.footer_at(&self.doc, self.page).chapter
+    }
+
+    pub fn footer(&self) -> Footer {
+        self.footer_at(&self.doc, self.page)
+    }
+
+    /// The footer of the page [`next`](Self::next) would show.
+    pub fn next_footer(&self) -> Option<Footer> {
+        self.next_view().map(|(d, p)| self.footer_at(d, p))
+    }
+
+    fn footer_at(&self, doc: &Doc, page: usize) -> Footer {
+        let spine = doc.spine;
+        let page_number = self.counts.as_ref().and_then(|c| {
+            let before: usize = c[..spine].iter().map(|&n| n as usize).sum();
+            let total: usize = c.iter().map(|&n| n as usize).sum();
+            (total > 0).then(|| ((before + page + 1).min(total), total))
+        });
+        let percent = match page_number {
+            Some((n, total)) => (n * 100 / total) as u8,
+            None => {
+                let total: u64 = self.sizes.iter().sum();
+                let before: u64 = self.sizes[..spine.min(self.sizes.len())].iter().sum();
+                let here = self.sizes.get(spine).copied().unwrap_or(0) * (page as u64 + 1) / doc.pages.len().max(1) as u64;
+                ((before + here) * 100).checked_div(total).map_or(0, |p| p.min(100) as u8)
+            }
+        };
+        let block = doc.block_at(page);
         let current = self
             .chapters
             .iter()
-            .filter(|(spine, frag)| match spine {
-                Some(s) if *s < pos.spine => true,
-                Some(s) if *s == pos.spine => frag.as_deref().is_none_or(|f| self.chapter.anchor(f).is_some_and(|b| b <= pos.block)),
+            .filter(|(s, frag)| match s {
+                Some(s) if *s < spine => true,
+                Some(s) if *s == spine => frag.as_deref().is_none_or(|f| doc.chapter.anchor(f).is_some_and(|b| b <= block)),
                 _ => false,
             })
             .count();
-        (current, self.chapters.len())
+        Footer { chapter: (current, self.chapters.len()), percent, page: page_number }
     }
 
     /// Page number within the current document, and its page count.
     pub fn page_in_document(&self) -> (usize, usize) {
-        (self.page, self.pages.len())
+        (self.page, self.doc.pages.len())
     }
 
     pub fn render(&self, fb: &mut Framebuffer, faces: &impl Faces) {
-        self.render_with(fb, faces, true);
+        render_page(fb, faces, &self.doc, self.page, self.pbox, true);
     }
 
-    /// `fast`: glyphs a column at a time; otherwise through embedded-graphics
-    /// a pixel at a time (the reference the fast path is tested against).
-    fn render_with(&self, fb: &mut Framebuffer, faces: &impl Faces, fast: bool) {
-        let Some(range) = self.pages.get(self.page) else { return };
-        let mut y = self.pbox.top;
-        for (i, l) in self.lines[range.clone()].iter().enumerate() {
-            if i > 0 {
-                y += l.gap_before;
+    /// Draw the page [`next`](Self::next) would show. False if it isn't laid out yet.
+    pub fn render_next(&self, fb: &mut Framebuffer, faces: &impl Faces) -> bool {
+        match self.next_view() {
+            Some((d, p)) => {
+                render_page(fb, faces, d, p, self.pbox, true);
+                true
             }
-            let baseline = y + l.ascent;
-            if let Some(fr) = l.frame {
-                // Box edges: down the sides of every line (and the gap above
-                // it), across the top and bottom where the box opens and closes.
-                let gap = if i > 0 { l.gap_before } else { 0 };
-                let (x0, x1) = (self.pbox.left + fr.x0 as i32, self.pbox.left + fr.x1 as i32 - 2);
-                let top = if fr.top { y - fr.pad as i32 } else { y - gap };
-                let bottom = y + l.height - if fr.bottom { 2 } else { 0 };
-                let edge = |fb: &mut Framebuffer, x: i32, y0: i32, w: u32, h: u32| {
-                    let _ = embedded_graphics::primitives::Rectangle::new(Point::new(x, y0), Size::new(w, h))
-                        .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
-                        .draw(fb);
-                };
-                let h = (bottom - top).max(0) as u32;
-                edge(fb, x0, top, 2, h);
-                edge(fb, x1, top, 2, h);
-                if fr.top {
-                    edge(fb, x0, top, (x1 - x0 + 2) as u32, 2);
-                }
-                if fr.bottom {
-                    edge(fb, x0, bottom, (x1 - x0 + 2) as u32, 2);
-                }
-            }
-            // Rules: just above the text, and just under its descenders.
-            let rule = |fb: &mut Framebuffer, (x0, x1): (i16, i16), y: i32| {
-                let _ = embedded_graphics::primitives::Rectangle::new(Point::new(self.pbox.left + x0 as i32, y), Size::new((x1 - x0).max(0) as u32, 2))
-                    .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
-                    .draw(fb);
-            };
-            if let Some(r) = l.rule_above {
-                rule(fb, r, y - l.px as i32 / 8);
-            }
-            if let Some(r) = l.rule_below {
-                rule(fb, r, baseline + l.px as i32 / 3);
-            }
-            for p in &l.pieces {
-                let style = faces.face(p.style).style(span_px(l.px, p.style));
-                let at = Point::new(self.pbox.left + p.x as i32, baseline);
-                if fast {
-                    style.draw_fast(fb, l.text(p, &self.chapter), at, Baseline::Alphabetic);
-                } else {
-                    let _ = Text::with_baseline(l.text(p, &self.chapter), at, style, Baseline::Alphabetic).draw(fb);
-                }
-            }
-            y += l.height;
+            None => false,
         }
+    }
+
+    #[cfg(test)]
+    fn render_with(&self, fb: &mut Framebuffer, faces: &impl Faces, fast: bool) {
+        render_page(fb, faces, &self.doc, self.page, self.pbox, fast);
+    }
+}
+
+/// Draw page `page` of `doc`. `fast`: glyphs a column at a time; otherwise
+/// through embedded-graphics a pixel at a time (the tested reference).
+fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize, pbox: PageBox, fast: bool) {
+    let Some(range) = doc.pages.get(page) else { return };
+    let mut y = pbox.top;
+    for (i, l) in doc.lines[range.clone()].iter().enumerate() {
+        if i > 0 {
+            y += l.gap_before;
+        }
+        let baseline = y + l.ascent;
+        let fill = |fb: &mut Framebuffer, x: i32, y0: i32, w: u32, h: u32| {
+            let _ = embedded_graphics::primitives::Rectangle::new(Point::new(x, y0), Size::new(w, h))
+                .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
+                .draw(fb);
+        };
+        if let Some(fr) = l.frame {
+            // Box edges: down the sides of every line (and the gap above
+            // it), across the top and bottom where the box opens and closes.
+            let gap = if i > 0 { l.gap_before } else { 0 };
+            let (x0, x1) = (pbox.left + fr.x0 as i32, pbox.left + fr.x1 as i32 - 2);
+            let top = if fr.top { y - fr.pad as i32 } else { y - gap };
+            let bottom = y + l.height - if fr.bottom { 2 } else { 0 };
+            let h = (bottom - top).max(0) as u32;
+            fill(fb, x0, top, 2, h);
+            fill(fb, x1, top, 2, h);
+            if fr.top {
+                fill(fb, x0, top, (x1 - x0 + 2) as u32, 2);
+            }
+            if fr.bottom {
+                fill(fb, x0, bottom, (x1 - x0 + 2) as u32, 2);
+            }
+        }
+        // Rules: just above the text, and just under its descenders.
+        if let Some((x0, x1)) = l.rule_above {
+            fill(fb, pbox.left + x0 as i32, y - l.px as i32 / 8, (x1 - x0).max(0) as u32, 2);
+        }
+        if let Some((x0, x1)) = l.rule_below {
+            fill(fb, pbox.left + x0 as i32, baseline + l.px as i32 / 3, (x1 - x0).max(0) as u32, 2);
+        }
+        for p in &l.pieces {
+            let style = faces.face(p.style).style(span_px(l.px, p.style));
+            let at = Point::new(pbox.left + p.x as i32, baseline);
+            if fast {
+                style.draw_fast(fb, l.text(p, &doc.chapter), at, Baseline::Alphabetic);
+            } else {
+                let _ = Text::with_baseline(l.text(p, &doc.chapter), at, style, Baseline::Alphabetic).draw(fb);
+            }
+        }
+        y += l.height;
     }
 }
 

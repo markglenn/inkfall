@@ -252,7 +252,9 @@ fn main() -> ExitCode {
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
     eprintln!("library ready in {:?}", t.elapsed());
-    let mut fb = Framebuffer::new();
+    // Two buffers: the one on screen, and the next page drawn ahead.
+    let mut fb = Box::new(Framebuffer::new());
+    let mut spare = Box::new(Framebuffer::new());
     let mut panel = SimPanel {
         display: SimulatorDisplay::new(Size::new(WIDTH, HEIGHT)),
         window: (!headless).then(|| Window::new("Inkfall — X4 Pro simulator", &output_settings())),
@@ -264,12 +266,25 @@ fn main() -> ExitCode {
     app.render(&mut fb);
     let _ = panel.present(&fb, RefreshMode::Full);
 
-    let step = |app: &mut App<DirStorage>, fb: &mut Framebuffer, panel: &mut SimPanel, ev: Event| {
+    // A turn shows the page drawn ahead if there is one (a pointer swap),
+    // else renders. Then, as the device would while the panel refreshes,
+    // the next page is drawn ahead.
+    let step = |app: &mut App<DirStorage>, fb: &mut Box<Framebuffer>, spare: &mut Box<Framebuffer>, panel: &mut SimPanel, ev: Event| {
         if let Some(mode) = app.handle(ev) {
             let t = Instant::now();
-            app.render(fb);
+            let how = if app.prepared() {
+                std::mem::swap(fb, spare);
+                "drawn ahead"
+            } else {
+                app.render(fb);
+                "rendered"
+            };
+            let shown = t.elapsed();
             let _ = panel.present(fb, mode);
-            eprintln!("{ev:?} -> {mode:?} refresh (render {:?})", t.elapsed());
+            let t = Instant::now();
+            app.tick(); // e.g. lay out the next document, if near the end of this one
+            let ahead = app.draw_ahead(spare);
+            eprintln!("{ev:?} -> {mode:?} refresh ({how} in {shown:?}; next page {} in {:?})", if ahead { "drawn" } else { "not drawn" }, t.elapsed());
         }
     };
 
@@ -284,7 +299,7 @@ fn main() -> ExitCode {
             eprintln!("page counts built in {:?}", t.elapsed());
         }
         for ev in keys.unwrap_or_default() {
-            step(&mut app, &mut fb, &mut panel, ev);
+            step(&mut app, &mut fb, &mut spare, &mut panel, ev);
         }
         if let Some(path) = shot {
             if let Err(e) = panel.display.to_rgb_output_image(&output_settings()).save_png(&path) {
@@ -316,7 +331,7 @@ fn main() -> ExitCode {
                 _ => None,
             };
             if let Some(ev) = ev {
-                step(&mut app, &mut fb, &mut panel, ev);
+                step(&mut app, &mut fb, &mut spare, &mut panel, ev);
             }
         }
         // Idle: background work in small slices, so input stays responsive.
@@ -329,6 +344,7 @@ fn main() -> ExitCode {
                 }
             }
         } else {
+            app.draw_ahead(&mut spare);
             thread::sleep(Duration::from_millis(10));
         }
     }
