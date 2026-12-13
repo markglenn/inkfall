@@ -10,7 +10,7 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::image::Gray;
+use crate::{image::Gray, reader::PageCounts};
 
 /// Bump when any cache record's layout changes.
 const VERSION: u16 = 1;
@@ -167,24 +167,31 @@ pub fn key(file: &str, ext: &str) -> String {
     alloc::format!("{stem}-{:08x}.{ext}", Hash::default().bytes(file.as_bytes()).0 as u32)
 }
 
-/// Page counts per spine document, for one layout.
-pub fn write_pages(stamp: u64, layout: u64, counts: &[u32]) -> Vec<u8> {
-    let mut w = Writer::new(b"IKPG", stamp);
+/// Page counts (per spine document, and where each chapter starts), for
+/// one layout.
+pub fn write_pages(stamp: u64, layout: u64, counts: &PageCounts) -> Vec<u8> {
+    let mut w = Writer::new(b"IKPC", stamp);
     w.u64(layout);
-    w.u32(counts.len() as u32);
-    for &c in counts {
-        w.u32(c);
+    for list in [&counts.docs, &counts.chapters] {
+        w.u32(list.len() as u32);
+        for &c in list {
+            w.u32(c);
+        }
     }
     w.0
 }
 
-pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<Vec<u32>> {
-    let mut r = Reader::new(data, b"IKPG", stamp)?;
+pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<PageCounts> {
+    let mut r = Reader::new(data, b"IKPC", stamp)?;
     if r.u64()? != layout {
         return None;
     }
-    let n = r.u32()? as usize;
-    (0..n.min(100_000)).map(|_| r.u32()).collect()
+    let mut list = || -> Option<Vec<u32>> {
+        let n = r.u32()? as usize;
+        (0..n.min(100_000)).map(|_| r.u32()).collect()
+    };
+    let (docs, chapters) = (list()?, list()?);
+    r.done().then_some(PageCounts { docs, chapters })
 }
 
 #[cfg(test)]
@@ -193,8 +200,9 @@ mod tests {
 
     #[test]
     fn pages_round_trip_and_reject_mismatches() {
-        let d = write_pages(7, 99, &[3, 0, 12]);
-        assert_eq!(read_pages(&d, 7, 99), Some(alloc::vec![3, 0, 12]));
+        let c = PageCounts { docs: alloc::vec![3, 0, 12], chapters: alloc::vec![0, 4] };
+        let d = write_pages(7, 99, &c);
+        assert_eq!(read_pages(&d, 7, 99), Some(c));
         assert_eq!(read_pages(&d, 8, 99), None, "book changed");
         assert_eq!(read_pages(&d, 7, 98), None, "layout changed");
         assert_eq!(read_pages(&d[..d.len() - 1], 7, 99), None, "truncated");
