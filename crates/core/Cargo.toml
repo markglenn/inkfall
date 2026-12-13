@@ -9,7 +9,9 @@ embedded-graphics.workspace = true
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 inkfall-epub = { path = "../epub" }
 lua-nostd = { path = "../lua" }
-zune-jpeg = { version = "0.4", default-features = false }
+# Pinned: 0.5 is a release candidate, and its raw row-by-row output (used to
+# shrink JPEGs a strip at a time) is new in it.
+zune-jpeg = { version = "=0.5.16-rc3", default-features = false }
 zune-png = { version = "0.5", default-features = false }
 
 [dev-dependencies]

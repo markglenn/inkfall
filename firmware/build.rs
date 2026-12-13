@@ -1,6 +1,19 @@
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
 fn main() {
     linker_be_nice();
     check_xtensa_linker_available();
+    // Lua (through inkfall-core) is C: it needs newlib's string, number and
+    // math functions. The S3 gcc picks the esp32s3 build of each; the system
+    // calls behind them are stubbed in `src/libc.rs`.
+    assemble_setjmp(); // before -lc, so newlib's is never pulled in
+    println!("cargo:rustc-link-arg=-lc");
+    println!("cargo:rustc-link-arg=-lm");
+    println!("cargo:rustc-link-arg=-lgcc"); // the window spill setjmp calls
+    if std::env::var_os("CARGO_FEATURE_QEMU").is_some() {
+        bake_card();
+    }
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
@@ -123,4 +136,67 @@ fn linker_be_nice() {
         "cargo:rustc-link-arg=-Wl,--error-handling-script={}",
         std::env::current_exe().unwrap().display()
     );
+}
+
+/// Lua raises errors with setjmp/longjmp; newlib's need an OS to handle a
+/// trap (see `csrc/setjmp.S`). Passed to the linker as an object, so it is
+/// always in and newlib's never is.
+fn assemble_setjmp() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc/setjmp.S");
+    let obj = Path::new(&std::env::var("OUT_DIR").unwrap()).join("setjmp.o");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let status = std::process::Command::new(xtensa_linker(&target))
+        .args(["-c", "-mlongcalls", "-mtext-section-literals", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .status()
+        .expect("running the Xtensa gcc to assemble csrc/setjmp.S");
+    assert!(status.success(), "assembling csrc/setjmp.S failed");
+    println!("cargo:rustc-link-arg={}", obj.display());
+}
+
+/// The QEMU build has no SD card: the files of the simulator's card folder
+/// (`INKFALL_CARD`, default `../sdcard`) are compiled into the image instead.
+/// Inkfall's own `.inkfall/` folder is left out (a fresh card), and so are
+/// files too big for the app partition.
+fn bake_card() {
+    const MAX_FILE: u64 = 4 << 20;
+    println!("cargo:rerun-if-env-changed=INKFALL_CARD");
+    let root = std::env::var_os("INKFALL_CARD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdcard"));
+    let root = root.canonicalize().unwrap_or_else(|e| panic!("card folder {}: {e}", root.display()));
+    let mut files = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.len() > MAX_FILE {
+                let mb = meta.len() as f64 / (1 << 20) as f64;
+                println!("cargo:warning=card: left out {name} ({mb:.1} MB; the limit is {} MB)", MAX_FILE >> 20);
+            } else {
+                let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort();
+    let mut out = String::from("/// Files of the baked-in card: path relative to the card, contents.\n");
+    out.push_str("pub static FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        writeln!(out, "    ({rel:?}, include_bytes!({:?})),", path.display().to_string()).unwrap();
+    }
+    out.push_str("];\n");
+    let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("card.rs");
+    std::fs::write(dest, out).unwrap();
 }

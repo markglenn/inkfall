@@ -202,7 +202,7 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
             continue;
         }
         let Kind::Image(path) = &doc.chapter.blocks[l.block].kind else { continue };
-        let bm = book.read(path).ok().and_then(|bytes| Gray::decode(&bytes)).map(|g| g.resize(w as u32, l.height.max(1) as u32).dither());
+        let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither());
         // An image that won't decode is left blank (its space stays).
         doc.images.insert(l.block, bm.unwrap_or_else(|| Bitmap::new(0, 0)));
     }

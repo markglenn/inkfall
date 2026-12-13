@@ -39,13 +39,19 @@ esp-println = { version = "0.19.0", default-features = false, features = [
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
 
+# The device-independent app: screens (Lua), books, typesetting. Only the
+# QEMU build runs it so far; the device build will once its drivers exist.
+inkfall-core = { path = "../crates/core", optional = true }
+# 32-bit Lua numbers: the S3's FPU is single precision.
+lua-nostd    = { path = "../crates/lua", features = ["lua32"], optional = true }
+
 
 [features]
 default = ["console-auto"]
 # On the device: log to USB-Serial-JTAG when a host is attached, else UART0.
 console-auto = ["esp-println/auto"]
 # In QEMU: log straight to UART0, which QEMU shows on stdout.
-qemu = ["esp-println/uart"]
+qemu = ["esp-println/uart", "dep:inkfall-core", "dep:lua-nostd"]
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev]

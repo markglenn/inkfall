@@ -147,18 +147,46 @@ Do this before hardware bring-up; the device is much slower.
 - Hyphenation for the plain-text reader; more languages (pattern files only).
 
 ### 7. Firmware bring-up (QEMU where possible)
-- PSRAM as the main heap; hot data (glyphs of the size in use) in internal SRAM.
-- Task layout: embassy tasks on core 0 (UI, display, input, SD); a background
-  worker on core 1 with a job channel.
-- Display: SPI driver, controller detection (SSD1677 / UC8179 / UC8279 via
-  VER 0x70), full and fast refresh, then the grayscale pass using the gray plane.
-- Buttons, GT911 touch, SDMMC card with the GPIO5 power sequence, battery gauge.
-- Optional: framebuffer over serial, so QEMU runs can be viewed.
-- Lua on the device: link the toolchain's newlib (`libc.a`, `libm.a`) with
-  syscall stubs, build `lua-nostd` with `lua32`, and run its example in QEMU.
-  Needs the PSRAM heap first (the screens' state is ~50 KB). The symbols it
-  needs are listed in `crates/lua/README.md`. Required as soon as the
-  firmware uses `inkfall-core`, which now depends on Lua for its screens.
+- QEMU runs the app: done. `firmware/scripts/qemu.sh` runs `App` (core, Lua
+  screens) on the emulated S3, showing pages in an SDL window through QEMU's
+  virtual RGB display (`firmware/src/qemu/`): four grays, a flash on full
+  refresh, turned a quarter left (the display is capped at 800x600). The card
+  is `sdcard/` baked into the image by `build.rs` (files up to 4 MB;
+  `.inkfall/` in RAM); serial keys are the buttons. QEMU timings so far: fonts
+  parsed 30 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
+  magnitude only: QEMU is not cycle-accurate.
+- PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Still
+  open: hot data (glyphs of the size in use) in internal SRAM; today small
+  allocations fill the internal 64 KB first, whatever they are.
+- **Found in QEMU: opening Moby Dick ran out of memory**, and a failed
+  allocation aborts the firmware. Its cover JPEG (1663x2560) decodes full size
+  to grayscale, 4.3 MB in one block, while the fonts hold 2.5 MB (all nine
+  faces are parsed into RAM). The device has the same 8 MB.
+  - Guard: done. `image::decode_cost` works out a decode's peak heap from the
+    headers (formulas measured with a counting allocator: baseline JPEG ~1x
+    the pixel count, progressive 3-7x as it keeps every DCT coefficient, PNG
+    3.5-9x), and images over `DECODE_BUDGET` (2 MB) are refused, drawn blank
+    or as "No cover". The simulator has the same limit. Moby Dick's cover is
+    refused until the next step.
+  - Strip decoding: done. Baseline JPEGs in YCbCr or gray (the usual kind)
+    decode one iMCU row at a time with zune-jpeg 0.5's raw output (pinned
+    `=0.5.16-rc3`, a release candidate); the Y plane goes straight into the
+    area-averaging shrink (`Gray::decode_resized`/`decode_fit`), so the
+    full-size image never exists. Moby Dick's cover to page size: 0.65 MB
+    peak (0.35 MB of it the result) instead of 4.3 MB, pixel-identical to
+    decoding whole and resizing; 0.4 and 0.5 decode identically. Library
+    thumbnails are now shrunk from the cover-sized image (a few pixels of
+    dither differ). Progressive and RGB/CMYK JPEGs and PNGs still decode
+    whole, under the budget.
+  - Later: load font faces on first use (bold italic and mono are rare).
+- Lua on the device: done in QEMU. The firmware links the toolchain's newlib
+  (`-lc -lm -lgcc`) with stubs in `firmware/src/libc.rs` (allocator hooks to
+  esp-alloc, one shared `struct _reent`, files that fail, abort as a panic)
+  and its own `setjmp`/`longjmp` (`firmware/csrc/setjmp.S`): newlib's spill
+  the register windows with a `syscall` trap that esp-hal does not handle.
+  The screens' Lua state is 32 KB with `lua32`. The device build will need
+  the same once it uses `inkfall-core` (core and Lua are `qemu`-only
+  dependencies until then).
 
 ### 8. First flash
 - Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
