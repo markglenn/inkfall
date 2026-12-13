@@ -35,6 +35,7 @@ book detail, reader. The library tabs are placeholders.
 | `3df3673` | Overly loose justified lines are set ragged |
 | `c5f4193` | Hyphenation: Liang's algorithm, US English TeX patterns, trie; 1 em maximum word gap |
 | `ae73d1e` | CSS subset: linked/`<style>`/inline sheets; element, class, id, descendant selectors; alignment, indents (hanging), margins, font style/weight/size, `display: none`, page breaks, `all: initial`; URLs break after `/` |
+| (this commit) | Layout cache: background page counting (one document per idle tick), exact page numbers and percent, cached metadata and covers in `.inkfall/` (atomic writes, keyed by file stamp + layout fingerprint) |
 
 Current numbers (Moby Dick, on the PC): 1,951 pages; whole-book layout takes
 ~117 ms; page draw ~1.8 ms. Expect the ESP32-S3 to be roughly 20-50× slower.
@@ -56,7 +57,7 @@ Gutenberg's header page currently gets paragraph indents it shouldn't.
   poem and a hanging-indent list from a test EPUB look right; tests cover the
   parser and each property.
 
-### 2. Layout cache (step 3 of the original plan)
+### 2. Layout cache (done; resume still lays out the current document)
 Lay out the book once, store it on the SD card, and use it for everything
 position-related.
 
@@ -70,6 +71,20 @@ position-related.
   size-based estimates.
 - **Done when:** reopening a book shows the right page with no relayout; the
   detail page and footer show exact page counts; the library starts without decoding covers.
+
+### 2b. Technical-book support
+Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
+
+- Font families: `monospace` (code, kbd, samp, tt, pre) gets a hinted mono
+  face (Inconsolata or JetBrains Mono, OFL); `sans-serif` maps to Atkinson.
+- `white-space: pre/pre-wrap`; code listings in tables become one line per row;
+  never hyphenated or justified.
+- List bullets and numbers with hanging indents.
+- Simple boxed sidebars: `border` and `padding` drawn as a frame.
+- Browser-like paragraph defaults (no indent, a gap) when a book doesn't style `p`.
+- Investigate tight/ragged lines at non-native sizes (sidebar at 90%).
+- **Done when:** the Rails book's install section matches a desktop viewer in
+  structure (code in mono, bullets, boxed sidebar).
 
 ### 3. Saved state
 - Reading position, favourites and settings written to the card (small files, written atomically).

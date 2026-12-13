@@ -46,6 +46,20 @@ pub struct EpubReader<F> {
     pbox: PageBox,
     /// The book is in English (or doesn't say): our patterns apply.
     hyphenate: bool,
+    /// Pages in every document, once the layout cache has them.
+    counts: Option<Vec<u32>>,
+}
+
+/// Should hyphenation patterns (English only, for now) apply to this book?
+pub fn hyphenates<F>(book: &Book<F>) -> bool {
+    book.package.language.as_deref().is_none_or(|l| l.to_ascii_lowercase().starts_with("en"))
+}
+
+/// Pages in document `spine` as the reader would show them (0 if it has nothing to show).
+pub fn count_pages<F: Source>(book: &mut Book<F>, spine: usize, faces: &impl Faces, pbox: PageBox) -> u32 {
+    let ch = book.chapter(spine).unwrap_or_default();
+    let lines = typeset(&ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate: hyphenates(book) });
+    if lines.is_empty() { 0 } else { paginate(&lines, pbox.height).len() as u32 }
 }
 
 impl<F: Source> EpubReader<F> {
@@ -53,8 +67,8 @@ impl<F: Source> EpubReader<F> {
     pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
         let sizes = book.spine_sizes();
         let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
-        let hyphenate = book.package.language.as_deref().is_none_or(|l| l.to_ascii_lowercase().starts_with("en"));
-        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox, hyphenate };
+        let hyphenate = hyphenates(&book);
+        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox, hyphenate, counts: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
         // The last page starting at or before the saved block.
@@ -123,8 +137,28 @@ impl<F: Source> EpubReader<F> {
         Position { spine: self.spine, block }
     }
 
-    /// Percent of the book read through the current page (by document size).
+    /// Give the reader the page count of every document (from the layout
+    /// cache). Ignored if it doesn't fit this book.
+    pub fn set_page_counts(&mut self, counts: Vec<u32>) {
+        if counts.len() == self.book.spine_len() {
+            self.counts = Some(counts);
+        }
+    }
+
+    /// (page number from 1, pages in the book), once page counts are known.
+    pub fn page_number(&self) -> Option<(usize, usize)> {
+        let c = self.counts.as_ref()?;
+        let before: usize = c[..self.spine].iter().map(|&n| n as usize).sum();
+        let total: usize = c.iter().map(|&n| n as usize).sum();
+        (total > 0).then(|| ((before + self.page + 1).min(total), total))
+    }
+
+    /// Percent of the book read through the current page: exact from page
+    /// counts when known, else estimated from document sizes.
     pub fn percent(&self) -> u8 {
+        if let Some((n, total)) = self.page_number() {
+            return (n * 100 / total) as u8;
+        }
         let total: u64 = self.sizes.iter().sum();
         if total == 0 {
             return 0;
@@ -215,6 +249,27 @@ mod tests {
         }
         assert_eq!(r.position(), start);
         assert!(!r.prev(&f), "can't go before the start");
+    }
+
+    #[test]
+    fn page_counts_match_what_the_reader_shows() {
+        let Some(book) = moby() else { return };
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut counter = moby().unwrap();
+        let counts: Vec<u32> = (0..counter.spine_len()).map(|i| count_pages(&mut counter, i, &f, PBOX)).collect();
+        let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
+        assert_eq!(r.page_number(), None, "unknown until counts arrive");
+        r.set_page_counts(counts.clone());
+        let total = counts.iter().sum::<u32>() as usize;
+        assert_eq!(r.page_number(), Some((1, total)));
+        // Walk a few documents: numbering follows every turn, across boundaries.
+        let mut n = 1;
+        while r.position().spine < 4 {
+            assert!(r.next(&f));
+            n += 1;
+            assert_eq!(r.page_number(), Some((n, total)));
+            assert_eq!(r.page_in_document().1 as u32, counts[r.position().spine], "cached count = live layout");
+        }
     }
 
     #[test]

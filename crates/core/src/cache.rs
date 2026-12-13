@@ -1,0 +1,182 @@
+//! Small binary records for the files in `.inkfall/`: book metadata with
+//! covers (so the library starts without decoding JPEGs) and page counts per
+//! document (so page numbers are exact without laying out the whole book).
+//!
+//! Every record starts with a magic number, a format version and the stamp of
+//! the book file it came from; anything that doesn't match is ignored and rebuilt.
+
+use alloc::{string::String, vec::Vec};
+
+use crate::image::Gray;
+
+/// Bump when any record's layout changes.
+const VERSION: u16 = 1;
+
+#[derive(Default)]
+pub struct Writer(pub Vec<u8>);
+
+impl Writer {
+    pub fn new(magic: &[u8; 4], stamp: u64) -> Self {
+        let mut w = Writer(Vec::new());
+        w.0.extend_from_slice(magic);
+        w.u16(VERSION);
+        w.u64(stamp);
+        w
+    }
+    pub fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+    }
+    pub fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    pub fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(s) => {
+                self.0.push(1);
+                self.str(s);
+            }
+            None => self.0.push(0),
+        }
+    }
+    pub fn opt_gray(&mut self, g: Option<&Gray>) {
+        match g {
+            Some(g) => {
+                self.0.push(1);
+                self.u32(g.width);
+                self.u32(g.height);
+                self.bytes(&g.pixels);
+            }
+            None => self.0.push(0),
+        }
+    }
+}
+
+pub struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    /// Check the header; `None` if it's another kind of record, an old
+    /// version, or from a different file.
+    pub fn new(data: &'a [u8], magic: &[u8; 4], stamp: u64) -> Option<Self> {
+        let mut r = Reader(data.strip_prefix(magic.as_slice())?);
+        (r.u16()? == VERSION && r.u64()? == stamp).then_some(r)
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = (self.0.get(..n)?, self.0.get(n..)?);
+        self.0 = b;
+        Some(a)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    pub fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+    pub fn str(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?.to_vec()).ok()
+    }
+    pub fn opt_str(&mut self) -> Option<Option<String>> {
+        match self.byte()? {
+            0 => Some(None),
+            _ => Some(Some(self.str()?)),
+        }
+    }
+    pub fn opt_gray(&mut self) -> Option<Option<Gray>> {
+        match self.byte()? {
+            0 => Some(None),
+            _ => {
+                let (width, height) = (self.u32()?, self.u32()?);
+                let pixels = self.bytes()?.to_vec();
+                (pixels.len() == width as usize * height as usize).then_some(Some(Gray { width, height, pixels }))
+            }
+        }
+    }
+}
+
+/// FNV-1a, for fingerprints of layout settings and cache keys.
+#[derive(Clone, Copy)]
+pub struct Hash(pub u64);
+
+impl Default for Hash {
+    fn default() -> Self {
+        Hash(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hash {
+    pub fn bytes(mut self, bytes: &[u8]) -> Self {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        self
+    }
+    pub fn u64(self, v: u64) -> Self {
+        self.bytes(&v.to_le_bytes())
+    }
+}
+
+/// Cache file name for a book file: readable, and safe on FAT.
+pub fn key(file: &str, ext: &str) -> String {
+    let stem: String = file.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+    alloc::format!("{stem}-{:08x}.{ext}", Hash::default().bytes(file.as_bytes()).0 as u32)
+}
+
+/// Page counts per spine document, for one layout.
+pub fn write_pages(stamp: u64, layout: u64, counts: &[u32]) -> Vec<u8> {
+    let mut w = Writer::new(b"IKPG", stamp);
+    w.u64(layout);
+    w.u32(counts.len() as u32);
+    for &c in counts {
+        w.u32(c);
+    }
+    w.0
+}
+
+pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<Vec<u32>> {
+    let mut r = Reader::new(data, b"IKPG", stamp)?;
+    if r.u64()? != layout {
+        return None;
+    }
+    let n = r.u32()? as usize;
+    (0..n.min(100_000)).map(|_| r.u32()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_round_trip_and_reject_mismatches() {
+        let d = write_pages(7, 99, &[3, 0, 12]);
+        assert_eq!(read_pages(&d, 7, 99), Some(alloc::vec![3, 0, 12]));
+        assert_eq!(read_pages(&d, 8, 99), None, "book changed");
+        assert_eq!(read_pages(&d, 7, 98), None, "layout changed");
+        assert_eq!(read_pages(&d[..d.len() - 1], 7, 99), None, "truncated");
+    }
+
+    #[test]
+    fn keys_are_fat_safe_and_distinct() {
+        let a = key("Moby Dick (1851).epub", "meta");
+        assert!(a.starts_with("MobyDick1851epub-") && a.ends_with(".meta"), "{a}");
+        assert_ne!(a, key("Moby Dick (1852).epub", "meta"));
+    }
+}

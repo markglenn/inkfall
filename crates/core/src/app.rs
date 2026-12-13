@@ -1,7 +1,12 @@
 //! The reader UI as a plain state machine: feed it events, it tells you whether
 //! (and how) to repaint, then render into a framebuffer.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 use embedded_graphics::{
     prelude::*,
@@ -10,13 +15,14 @@ use embedded_graphics::{
 };
 
 use crate::{
+    cache,
     display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::{Font, FontStyle},
     hyphen::Hyphenator,
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
-    reader::{EpubReader, PageBox, Position},
+    reader::{self, EpubReader, PageBox, Position},
     storage::Storage,
     text::{self, Layout, Line},
     typeset::Faces,
@@ -96,6 +102,18 @@ enum Screen<F> {
     Epub { book: usize, reader: alloc::boxed::Box<EpubReader<F>> },
 }
 
+/// Bump whenever typesetting changes what lands on a page: it invalidates
+/// every cached page count.
+const LAYOUT_VERSION: u64 = 1;
+
+/// The background job building a book's page counts, one document per tick.
+struct Job<F> {
+    book: usize,
+    stamp: Option<u64>,
+    epub: inkfall_epub::Book<F>,
+    counts: Vec<u32>,
+}
+
 /// Where a reader left a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
@@ -107,6 +125,8 @@ enum Spot {
 struct Progress {
     spot: Spot,
     percent: u8,
+    /// (page, total pages), when page counts were known.
+    page: Option<(usize, usize)>,
 }
 
 pub struct App<S: Storage> {
@@ -119,11 +139,36 @@ pub struct App<S: Storage> {
     /// Where each book (by file) was left, for resuming and library progress.
     /// In memory only for now.
     progress: BTreeMap<String, Progress>,
+    /// Page counts per document, by book file (from the cache or built here).
+    pages: BTreeMap<String, Vec<u32>>,
+    /// Books still needing page counts, next first; and the one in progress.
+    queue: VecDeque<usize>,
+    job: Option<Job<S::File>>,
+    /// Fingerprint of everything that decides page breaks.
+    layout: u64,
 }
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
         let books = library::scan(&mut storage);
+        let layout = layout_fingerprint(&fonts);
+        let mut pages = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        for (i, b) in books.iter().enumerate() {
+            if b.kind != Kind::Epub || b.problem.is_some() {
+                continue;
+            }
+            let cached = storage
+                .stamp(&b.file)
+                .and_then(|st| Some((st, storage.read_cache(&cache::key(&b.file, "pages"))?)))
+                .and_then(|(st, data)| cache::read_pages(&data, st, layout));
+            match cached {
+                Some(c) => {
+                    pages.insert(b.file.clone(), c);
+                }
+                None => queue.push_back(i),
+            }
+        }
         Self {
             storage,
             fonts,
@@ -132,7 +177,66 @@ impl<S: Storage> App<S> {
             screen: Screen::Library { selected: 0 },
             policy: RefreshPolicy::new(10),
             progress: BTreeMap::new(),
+            pages,
+            queue,
+            job: None,
+            layout,
         }
+    }
+
+    /// Is background work (page counting) still pending?
+    pub fn busy(&self) -> bool {
+        self.job.is_some() || !self.queue.is_empty()
+    }
+
+    /// Do one small piece of background work: lay out one document of the
+    /// book being counted. Call when idle. Returns a refresh if what's on
+    /// screen changed (page numbers became exact).
+    pub fn tick(&mut self) -> Option<RefreshMode> {
+        if self.job.is_none() {
+            let i = self.queue.pop_front()?;
+            let file = &self.books[i].file;
+            if self.pages.contains_key(file) {
+                return None;
+            }
+            let stamp = self.storage.stamp(file);
+            let epub = self.storage.open(file).and_then(|f| inkfall_epub::Book::open(f).ok())?;
+            self.job = Some(Job { book: i, stamp, epub, counts: Vec::new() });
+        }
+        let job = self.job.as_mut()?;
+        let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
+        if job.counts.len() < job.epub.spine_len() {
+            let n = reader::count_pages(&mut job.epub, job.counts.len(), &ts, EPUB_BOX);
+            job.counts.push(n);
+            return None;
+        }
+        let job = self.job.take()?;
+        let file = self.books[job.book].file.clone();
+        if let Some(st) = job.stamp {
+            self.storage.write_cache(&cache::key(&file, "pages"), &cache::write_pages(st, self.layout, &job.counts));
+        }
+        let shown = match &mut self.screen {
+            Screen::Epub { book, reader } if *book == job.book => {
+                reader.set_page_counts(job.counts.clone());
+                true
+            }
+            Screen::Detail { book } => *book == job.book,
+            _ => false,
+        };
+        self.pages.insert(file, job.counts);
+        shown.then(|| self.policy.decide(RefreshMode::Fast))
+    }
+
+    /// Count this book's pages next (the reader is looking at it).
+    fn prioritize(&mut self, i: usize) {
+        if self.pages.contains_key(&self.books[i].file) || self.job.as_ref().is_some_and(|j| j.book == i) {
+            return;
+        }
+        if let Some(j) = self.job.take() {
+            self.queue.push_front(j.book);
+        }
+        self.queue.retain(|&b| b != i);
+        self.queue.push_front(i);
     }
 
     pub fn books(&self) -> &[BookInfo] {
@@ -188,7 +292,7 @@ impl<S: Storage> App<S> {
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
                     Event::Home | Event::Power => {
                         let b = *book;
-                        let p = Progress { spot: Spot::Epub(reader.position()), percent: reader.percent() };
+                        let p = Progress { spot: Spot::Epub(reader.position()), percent: reader.percent(), page: reader.page_number() };
                         self.progress.insert(self.books[b].file.clone(), p);
                         let mode = self.go_detail(b);
                         return Some(self.policy.decide(mode));
@@ -210,7 +314,7 @@ impl<S: Storage> App<S> {
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
                     Event::Home | Event::Power => {
                         let (b, p) = (*book, *page);
-                        let pr = Progress { spot: Spot::Page(p), percent: percent(p, pages) as u8 };
+                        let pr = Progress { spot: Spot::Page(p), percent: percent(p, pages) as u8, page: Some((p + 1, pages)) };
                         self.progress.insert(self.books[b].file.clone(), pr);
                         let mode = self.go_library(b);
                         return Some(self.policy.decide(mode));
@@ -248,7 +352,11 @@ impl<S: Storage> App<S> {
             Some(Progress { spot: Spot::Epub(p), .. }) => *p,
             _ => Position::default(),
         };
-        let reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, EPUB_BOX);
+        let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, EPUB_BOX);
+        match self.pages.get(&self.books[i].file) {
+            Some(c) => reader.set_page_counts(c.clone()),
+            None => self.prioritize(i),
+        }
         self.screen = Screen::Epub { book: i, reader: alloc::boxed::Box::new(reader) };
         Some(RefreshMode::Full)
     }
@@ -258,6 +366,7 @@ impl<S: Storage> App<S> {
     fn activate(&mut self, i: usize) -> Option<RefreshMode> {
         match self.books[i].kind {
             Kind::Epub => {
+                self.prioritize(i);
                 self.screen = Screen::Detail { book: i };
                 Some(RefreshMode::Full)
             }
@@ -363,9 +472,13 @@ impl<S: Storage> App<S> {
             (None, n) => format!("{n} chapters"),
         };
         let progress = self.progress.get(&b.file);
-        let info = match progress {
-            Some(p) if b.problem.is_none() => format!("{}% read  •  {info}", p.percent),
-            _ => info,
+        let total: Option<u32> = self.pages.get(&b.file).map(|c| c.iter().sum());
+        let info = match (progress, total) {
+            _ if b.problem.is_some() => info,
+            (Some(Progress { page: Some((n, t)), percent, .. }), _) => format!("{n} of {t} pages  •  {percent}%"),
+            (Some(p), _) => format!("{}% read  •  {info}", p.percent),
+            (None, Some(t)) => format!("{t} pages  •  {info}"),
+            (None, None) => info,
         };
         y = draw_centered_wrapped(fb, &info, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 10, 1);
 
@@ -522,6 +635,25 @@ fn progress_bar(fb: &mut Framebuffer, r: Rectangle, (done, total): (usize, usize
         .draw(fb);
 }
 
+/// Everything that decides where pages break, hashed: page box, layout
+/// version, and the fonts (by the widths and heights they give a sample).
+fn layout_fingerprint(fonts: &Fonts) -> u64 {
+    let b = EPUB_BOX;
+    let mut h = cache::Hash::default().u64(LAYOUT_VERSION);
+    for v in [b.width, b.height, b.px as i32] {
+        h = h.u64(v as u64);
+    }
+    const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 1234567890 — “Ahab!” fiﬂ";
+    for style in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = fonts.face(Style { bold: style.0, italic: style.1, ..Style::default() });
+        for px in [16, 20, 24, 28, 32, 40] {
+            let (a, d, l) = f.vertical_metrics(px);
+            h = h.u64(f.measure(SAMPLE, px) as u64).u64(a as u64).u64(d as u64).u64(l as u64);
+        }
+    }
+    h.0
+}
+
 /// Shorten `s` with an ellipsis so it fits in `max` pixels.
 fn ellipsize(s: &str, style: &FontStyle<'_>, max: i32) -> String {
     if style.measure(s) <= max {
@@ -627,6 +759,30 @@ mod tests {
         let mut a = app();
         assert_eq!(a.handle(Event::Tap { x: 100, y: (HEADER_H + 5) as u16 }), Some(RefreshMode::Full));
         assert_eq!(a.handle(Event::Next), None, "short book has one page");
+    }
+
+    #[test]
+    fn background_job_counts_pages_and_the_reader_gets_them() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
+            return;
+        };
+        let mut a = App::new(Mem(vec![("a.txt".to_owned(), b"x".to_vec()), ("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        assert!(a.busy(), "the EPUB needs counting");
+        a.handle(Event::Next);
+        a.handle(Event::Power); // detail page
+        a.handle(Event::Power); // reading, before counts exist
+        let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
+        assert_eq!(reader.page_number(), None);
+        let mut refreshes = 0;
+        while a.busy() {
+            refreshes += a.tick().is_some() as u32;
+        }
+        assert_eq!(refreshes, 1, "one repaint, when the numbers became exact");
+        let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
+        let (n, total) = reader.page_number().expect("counts delivered");
+        assert_eq!(n, 1);
+        assert_eq!(total as u32, a.pages["m.epub"].iter().sum::<u32>());
     }
 
     #[test]
