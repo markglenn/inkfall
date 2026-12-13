@@ -3,6 +3,8 @@
 //! Everything else (at-rules, pseudo-classes, attribute selectors, unknown
 //! properties) is skipped without complaint.
 
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -279,17 +281,24 @@ pub struct Compound {
 
 /// What a selector is matched against: an element's name, id and classes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Element {
-    pub tag: String,
-    pub id: Option<String>,
-    pub classes: Vec<String>,
+pub struct Element<'a> {
+    pub tag: Cow<'a, str>,
+    pub id: Option<&'a str>,
+    /// The class attribute as written (space-separated).
+    pub class: &'a str,
+}
+
+impl Element<'_> {
+    pub fn classes(&self) -> impl Iterator<Item = &str> {
+        self.class.split_ascii_whitespace()
+    }
 }
 
 impl Compound {
     fn matches(&self, e: &Element) -> bool {
         self.tag.as_ref().is_none_or(|t| *t == e.tag)
-            && self.id.as_ref().is_none_or(|i| e.id.as_ref() == Some(i))
-            && self.classes.iter().all(|c| e.classes.contains(c))
+            && self.id.as_ref().is_none_or(|i| e.id == Some(i.as_str()))
+            && self.classes.iter().all(|c| e.classes().any(|k| k == c))
     }
 
     fn parse(s: &str) -> Option<Self> {
@@ -344,19 +353,15 @@ impl Selector {
 
     /// Does it match the last element of `path` (root first)?
     pub fn matches(&self, path: &[Element]) -> bool {
+        path.split_last().is_some_and(|(elem, ancestors)| self.matches_up(elem, ancestors.iter().rev()))
+    }
+
+    /// Does this select `elem`, whose ancestors are `up` (innermost first)?
+    pub fn matches_up<'e, 'x: 'e>(&self, elem: &Element, mut up: impl Iterator<Item = &'e Element<'x>>) -> bool {
         let Some((last, ancestors_sel)) = self.parts.split_last() else { return false };
-        let Some((elem, mut ancestors)) = path.split_last() else { return false };
-        if !last.matches(elem) {
-            return false;
-        }
-        // Each earlier compound must match some ancestor, in order, going up.
-        for sel in ancestors_sel.iter().rev() {
-            match ancestors.iter().rposition(|e| sel.matches(e)) {
-                Some(i) => ancestors = &ancestors[..i],
-                None => return false,
-            }
-        }
-        true
+        // Each earlier compound must match some ancestor, in order, going up
+        // (the nearest match is always the best choice).
+        last.matches(elem) && ancestors_sel.iter().rev().all(|sel| up.any(|e| sel.matches(e)))
     }
 }
 
@@ -371,6 +376,42 @@ pub struct Rule {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    /// Rule indices by what their rightmost compound needs, so an element is
+    /// only tested against rules that could select it.
+    index: Index,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Index {
+    by_id: BTreeMap<String, Vec<u32>>,
+    by_class: BTreeMap<String, Vec<u32>>,
+    by_tag: BTreeMap<String, Vec<u32>>,
+    any: Vec<u32>,
+}
+
+impl Index {
+    fn add(&mut self, i: u32, sel: &Selector) {
+        let Some(last) = sel.parts.last() else { return };
+        // The most selective requirement: any one of them must hold.
+        let list = if let Some(id) = &last.id {
+            self.by_id.entry(id.clone()).or_default()
+        } else if let Some(c) = last.classes.first() {
+            self.by_class.entry(c.clone()).or_default()
+        } else if let Some(t) = &last.tag {
+            self.by_tag.entry(t.clone()).or_default()
+        } else {
+            &mut self.any
+        };
+        list.push(i);
+    }
+
+    /// Rules that might select `e` (a superset of those that do).
+    fn candidates<'s>(&'s self, e: &'s Element) -> impl Iterator<Item = u32> + 's {
+        let get = |m: &'s BTreeMap<String, Vec<u32>>, k: &str| m.get(k).map_or(&[][..], |v| &v[..]);
+        let id = e.id.map_or(&[][..], move |id| get(&self.by_id, id));
+        let classes = e.classes().flat_map(move |c| get(&self.by_class, c));
+        self.any.iter().chain(get(&self.by_tag, &e.tag)).chain(id).chain(classes).copied()
+    }
 }
 
 impl Stylesheet {
@@ -393,21 +434,37 @@ impl Stylesheet {
                 rules.push(Rule { selector: sel, decls: decls.clone(), order: rules.len() as u32 });
             }
         }
-        Self { rules }
+        let mut sheet = Self { rules, index: Index::default() };
+        for (i, r) in sheet.rules.iter().enumerate() {
+            sheet.index.add(i as u32, &r.selector);
+        }
+        sheet
     }
 
     /// Append another sheet's rules after this one's (later sheets win ties).
     pub fn extend(&mut self, other: &Stylesheet) {
         let base = self.rules.len() as u32;
-        self.rules.extend(other.rules.iter().cloned().map(|mut r| {
-            r.order += base;
-            r
-        }));
+        for r in &other.rules {
+            self.index.add(self.rules.len() as u32, &r.selector);
+            self.rules.push(Rule { order: r.order + base, ..r.clone() });
+        }
     }
 
     /// The declarations for the last element of `path`, in cascade order.
     pub fn cascade(&self, path: &[Element]) -> Decls {
-        let mut matched: Vec<&Rule> = self.rules.iter().filter(|r| r.selector.matches(path)).collect();
+        match path.split_last() {
+            Some((elem, ancestors)) => self.cascade_up(elem, ancestors.iter().rev()),
+            None => Decls::default(),
+        }
+    }
+
+    /// [`cascade`](Self::cascade) for `elem` with ancestors `up` (innermost first).
+    pub fn cascade_up<'e, 'x: 'e>(&self, elem: &Element, up: impl Iterator<Item = &'e Element<'x>> + Clone) -> Decls {
+        if self.rules.is_empty() {
+            return Decls::default();
+        }
+        // (A rule is listed once, under one key, so no duplicates.)
+        let mut matched: Vec<&Rule> = self.index.candidates(elem).map(|i| &self.rules[i as usize]).filter(|r| r.selector.matches_up(elem, up.clone())).collect();
         matched.sort_by_key(|r| (r.selector.specificity(), r.order));
         let mut d = Decls::default();
         for r in matched {
@@ -451,8 +508,8 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    fn el(tag: &str, id: Option<&str>, classes: &[&str]) -> Element {
-        Element { tag: tag.into(), id: id.map(Into::into), classes: classes.iter().map(|c| c.to_string()).collect() }
+    fn el<'a>(tag: &'a str, id: Option<&'a str>, class: &'a str) -> Element<'a> {
+        Element { tag: tag.into(), id, class }
     }
 
     #[test]
@@ -480,12 +537,12 @@ mod tests {
             "p { text-indent: 1em } #pg-header #pg-machine-header p { text-indent: -4em; margin-left: 4em }
              .a p { text-align: right } p { text-align: left }",
         );
-        let path = vec![el("body", None, &[]), el("section", Some("pg-header"), &[]), el("div", Some("pg-machine-header"), &["a"]), el("p", None, &[])];
+        let path = vec![el("body", None, ""), el("section", Some("pg-header"), ""), el("div", Some("pg-machine-header"), "a"), el("p", None, "")];
         let d = s.cascade(&path);
         assert_eq!(d.text_indent, Some(Len::Em(-4.0)), "more specific wins");
         assert_eq!(d.margin[3], Some(Len::Em(4.0)));
         assert_eq!(d.text_align, Some(TextAlign::Right), ".a p beats the later p");
-        let plain = s.cascade(&[el("body", None, &[]), el("p", None, &[])]);
+        let plain = s.cascade(&[el("body", None, ""), el("p", None, "")]);
         assert_eq!((plain.text_indent, plain.text_align), (Some(Len::Em(1.0)), Some(TextAlign::Left)));
     }
 

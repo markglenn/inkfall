@@ -475,6 +475,67 @@ pub(crate) mod speed {
         v
     }
 
+    /// Counts allocations (test builds only), to measure layout.
+    pub struct Counting;
+    pub static ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub static BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BYTES.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed);
+            unsafe { std::alloc::System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            BYTES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            unsafe { std::alloc::System.realloc(p, l, n) }
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    /// Where layout time and allocations go, per phase, over whole books.
+    /// `cargo test --release -p inkfall-core -- --ignored layout_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn layout_speed() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(fonts) = sd_fonts() else { return };
+        for path in sd_books() {
+            let mut book = Book::open(std::fs::read(&path).unwrap()).unwrap();
+            let hyphenate = hyphenates(&book);
+            let mut t = [std::time::Duration::ZERO; 3];
+            let mut n = [0usize; 3];
+            let mut b = [0usize; 3];
+            let (mut lines_total, mut pages_total) = (0, 0);
+            for spine in 0..book.spine_len() {
+                let mut phase = |i: usize, start: Instant, a0: usize, b0: usize| {
+                    t[i] += start.elapsed();
+                    n[i] += ALLOCS.load(Relaxed) - a0;
+                    b[i] += BYTES.load(Relaxed) - b0;
+                };
+                let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+                let ch = book.chapter(spine).unwrap_or_default();
+                phase(0, s, a0, b0);
+                let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+                let lines = typeset(&ch, &fonts, &Geometry { width: PBOX_SPEED.width, px: PBOX_SPEED.px, hyphenate });
+                phase(1, s, a0, b0);
+                let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+                let pages = paginate(&lines, PBOX_SPEED.height);
+                phase(2, s, a0, b0);
+                lines_total += lines.len();
+                pages_total += pages.len();
+            }
+            std::eprintln!("{}: {} lines, {} pages", path.file_name().unwrap().to_string_lossy(), lines_total, pages_total);
+            for (i, name) in ["parse", "typeset", "paginate"].iter().enumerate() {
+                std::eprintln!("  {name:9} {:>9.2?}  {:>8} allocs  {:>6} KB  ({:.1} allocs/line)", t[i], n[i], b[i] / 1024, n[i] as f64 / lines_total as f64);
+            }
+        }
+    }
+
     /// The fast glyph path draws exactly what embedded-graphics does, on
     /// every page of real books (all faces, sizes, code, frames).
     #[test]
