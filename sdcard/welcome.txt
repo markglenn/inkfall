@@ -1,0 +1,90 @@
+Welcome to Inkfall
+
+This is a sample book that lives in the sdcard/ folder. The simulator treats that folder as the reader's microSD card, so any plain .txt file you drop in here shows up in the library.
+
+On the real X4 Pro the left side button goes back a page and the right side button goes forward. In the simulator, use the arrow keys, or click: a tap on the left third of the page goes back, anywhere else goes forward. The Home pad (H) returns to the library.
+
+Every page turn is a fast refresh. Fast refreshes leave faint ghosting on e-paper, so after ten of them the app asks for one full refresh, which flashes the panel black and clears it. The simulator imitates that flash.
+
+The text below is filler so that there are several pages to turn through.
+
+Paragraph 1. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 2. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 3. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 4. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 5. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 6. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 7. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 8. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 9. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 10. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 11. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 12. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 13. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 14. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 15. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 16. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 17. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 18. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 19. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 20. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 21. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 22. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 23. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 24. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 25. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 26. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 27. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 28. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 29. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 30. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 31. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 32. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 33. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 34. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 35. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 36. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 37. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 38. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 39. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+
+Paragraph 40. The quick brown fox jumps over the lazy dog, and the lazy dog, being lazy, does not seem to mind very much. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.
+

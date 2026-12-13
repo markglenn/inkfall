@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/epub", "crates/sim"]
+exclude = ["firmware"]
+# firmware/ is deliberately NOT a member: it builds for xtensa-esp32s3-none-elf
+# with the Espressif toolchain (espup), while this workspace builds on stock Rust.
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+embedded-graphics = "0.8"
