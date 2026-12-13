@@ -191,6 +191,12 @@ impl<F: Source> EpubReader<F> {
     }
 
     pub fn render(&self, fb: &mut Framebuffer, faces: &impl Faces) {
+        self.render_with(fb, faces, true);
+    }
+
+    /// `fast`: glyphs a column at a time; otherwise through embedded-graphics
+    /// a pixel at a time (the reference the fast path is tested against).
+    fn render_with(&self, fb: &mut Framebuffer, faces: &impl Faces, fast: bool) {
         let Some(range) = self.pages.get(self.page) else { return };
         let mut y = self.pbox.top;
         for (i, l) in self.lines[range.clone()].iter().enumerate() {
@@ -235,7 +241,11 @@ impl<F: Source> EpubReader<F> {
             for p in &l.pieces {
                 let style = faces.face(p.style).style(span_px(l.px, p.style));
                 let at = Point::new(self.pbox.left + p.x as i32, baseline);
-                let _ = Text::with_baseline(l.text(p, &self.chapter), at, style, Baseline::Alphabetic).draw(fb);
+                if fast {
+                    style.draw_fast(fb, l.text(p, &self.chapter), at, Baseline::Alphabetic);
+                } else {
+                    let _ = Text::with_baseline(l.text(p, &self.chapter), at, style, Baseline::Alphabetic).draw(fb);
+                }
             }
             y += l.height;
         }
@@ -325,3 +335,86 @@ mod tests {
 
 
 
+
+/// Drawing speed on real pages: `cargo test --release -p inkfall-core -- --ignored render_speed --nocapture`.
+/// Needs the books and built fonts in sdcard/.
+#[cfg(test)]
+pub(crate) mod speed {
+    use super::*;
+    use crate::{app::Fonts, display::PAPER, font::Font};
+    use std::time::Instant;
+
+    pub fn sd_fonts() -> Option<Fonts> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard/fonts");
+        let rd = |n: &str| Font::from_bytes(&std::fs::read(format!("{dir}/{n}.ifnt")).ok()?).ok();
+        Some(Fonts {
+            ui: rd("ui-regular")?,
+            ui_bold: rd("ui-bold")?,
+            reader: rd("reader")?,
+            reader_bold: rd("reader-bold"),
+            reader_italic: rd("reader-italic"),
+            reader_bold_italic: rd("reader-bold-italic"),
+            mono: rd("mono"),
+            mono_bold: rd("mono-bold"),
+        })
+    }
+
+    pub fn sd_books() -> Vec<std::path::PathBuf> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let mut v: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "epub")).collect();
+        v.sort();
+        v
+    }
+
+    /// The fast glyph path draws exactly what embedded-graphics does, on
+    /// every page of real books (all faces, sizes, code, frames).
+    #[test]
+    fn fast_drawing_matches_reference_on_real_pages() {
+        let Some(fonts) = sd_fonts() else { return };
+        for path in sd_books() {
+            let mut r = EpubReader::open(Book::open(std::fs::read(&path).unwrap()).unwrap(), Position::default(), &fonts, PBOX_SPEED);
+            let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+            for page in 0..400 {
+                let _ = a.clear(PAPER);
+                let _ = b.clear(PAPER);
+                r.render_with(&mut a, &fonts, true);
+                r.render_with(&mut b, &fonts, false);
+                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{} page {page} differs", path.display());
+                if !r.next(&fonts) {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn render_speed() {
+        let Some(fonts) = sd_fonts() else { return };
+        for path in sd_books() {
+            let mut r = EpubReader::open(Book::open(std::fs::read(&path).unwrap()).unwrap(), Position::default(), &fonts, PBOX_SPEED);
+            let mut fb = Framebuffer::new();
+            let (mut clear, mut draw, mut pages) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+            for _ in 0..300 {
+                let t = Instant::now();
+                let _ = fb.clear(PAPER);
+                clear += t.elapsed();
+                let t = Instant::now();
+                r.render(&mut fb, &fonts);
+                draw += t.elapsed();
+                pages += 1;
+                if !r.next(&fonts) {
+                    break;
+                }
+            }
+            std::eprintln!(
+                "{}: {pages} pages, clear {:?}/page, text {:?}/page",
+                path.file_name().unwrap().to_string_lossy(),
+                clear / pages,
+                draw / pages
+            );
+        }
+    }
+
+    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24 };
+}

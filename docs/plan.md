@@ -73,7 +73,7 @@ position-related.
 - **Done when:** reopening a book shows the right page with no relayout; the
   detail page and footer show exact page counts; the library starts without decoding covers.
 
-### 2b. Technical-book support (done; still missing: text colors, link marking, `all`-style resets beyond margins)
+### 2b. Technical-book support (done; still missing: link marking, `all`-style resets beyond margins)
 Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 
 - Font families: `monospace` (code, kbd, samp, tt, pre) gets a hinted mono
@@ -92,7 +92,7 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - "Time left" from measured reading speed (pages per minute, smoothed).
 - **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
 
-### 4. Faster drawing
+### 4. Faster drawing (glyph/image column blits done and verified pixel-identical; PC shows no gain, measure on device; draw-ahead next)
 Do this before hardware bring-up; the device is much slower.
 
 - Blit glyph rows straight into the framebuffer planes instead of drawing
