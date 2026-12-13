@@ -169,6 +169,50 @@ impl FontStyle<'_> {
         self.font.measure(text, self.px)
     }
 
+    /// Draw `text` straight into the framebuffer: the same pixels as drawing
+    /// it through embedded-graphics, a glyph column at a time instead of a
+    /// pixel at a time. Returns the x after the text.
+    pub fn draw_fast(&self, fb: &mut crate::display::Framebuffer, text: &str, position: Point, baseline: Baseline) -> i32 {
+        let Some(s) = self.font.bitmap(self.px) else {
+            // Outline fonts (a fallback) keep the generic path.
+            return embedded_graphics::text::Text::with_baseline(text, position, *self, baseline).draw(fb).map_or(position.x, |p| p.x);
+        };
+        let base = self.baseline_y(position.y, baseline);
+        // Ink level each glyph level becomes in this color (white text on a
+        // black button inverts them).
+        let eff = [0u8, 3 - self.shade(1).luma(), 3 - self.shade(2).luma(), 3 - self.shade(3).luma()];
+        let width = bitmap_run(s, text, |g, pen, _| {
+            let (left, top) = (position.x + pen + g.left as i32, base - g.top as i32);
+            let h = g.height as usize;
+            let words = h.div_ceil(64);
+            if words > 2 {
+                return; // taller than any text size we make
+            }
+            for x in 0..g.width as usize {
+                let (mut c, mut i, mut o) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+                for y in 0..h {
+                    let l = g.level(x, y);
+                    if l == 0 {
+                        continue;
+                    }
+                    let (w, bit) = (y / 64, 1u64 << (y % 64));
+                    let e = eff[l as usize];
+                    c[w] |= bit;
+                    if e >= 2 {
+                        i[w] |= bit;
+                    }
+                    if e & 1 == 1 {
+                        o[w] |= bit;
+                    }
+                }
+                if c[0] | c[1] != 0 {
+                    fb.write_column(left + x as i32, top, h, &c[..words], &i[..words], &o[..words]);
+                }
+            }
+        });
+        position.x + width
+    }
+
     /// Color for a pixel at ink `level` (1..=3) of this text.
     fn shade(&self, level: u8) -> Gray2 {
         let ink = self.color.luma() as i32;
@@ -297,6 +341,19 @@ pub(crate) mod tests {
         assert_eq!(f.vertical_metrics(22), (24, -6, 30), "nearest size");
         let mut fb = Framebuffer::new();
         let end = Text::with_baseline("A", Point::new(10, 30), f.style(24), Baseline::Alphabetic).draw(&mut fb).unwrap();
+        // The fast path agrees, in black and in white-on-black, at every baseline.
+        for (color, bg) in [(crate::display::INK, crate::display::PAPER), (crate::display::PAPER, crate::display::INK)] {
+            for baseline in [Baseline::Top, Baseline::Middle, Baseline::Bottom, Baseline::Alphabetic] {
+                let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+                a.clear(bg).unwrap();
+                b.clear(bg).unwrap();
+                let st = f.style(24).with_color(color);
+                let x = st.draw_fast(&mut a, "Wave, jig & quiz!", Point::new(-3, 30), baseline);
+                let p = Text::with_baseline("Wave, jig & quiz!", Point::new(-3, 30), st, baseline).draw(&mut b).unwrap();
+                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{baseline:?}");
+                assert_eq!(x, p.x);
+            }
+        }
         assert_eq!(end.x, 20);
         // 'A' is an 8x8 box from x=11 (left 1), rows 22..30 (top 8 above baseline 30).
         assert!(fb.is_ink(11, 22) && fb.is_ink(18, 29));

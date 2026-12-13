@@ -9,7 +9,7 @@ use zune_jpeg::{
     zune_core::{colorspace::ColorSpace, options::DecoderOptions},
 };
 
-use crate::display::{Framebuffer, INK, PAPER};
+use crate::display::Framebuffer;
 
 /// 8-bit grayscale, row-major, 0 = black, 255 = white.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,9 +137,28 @@ impl Bitmap {
 
     /// Draw at `at` (top-left), painting both ink and paper so it fully covers
     /// what was underneath.
+    /// Draw at `at`, every pixel black or white, a column at a time.
     pub fn draw(&self, fb: &mut Framebuffer, at: Point) {
+        let words = (self.height as usize).div_ceil(64);
+        let cover: Vec<u64> = (0..words).map(|w| if (w + 1) * 64 <= self.height as usize { !0 } else { (1u64 << (self.height as usize % 64)) - 1 }).collect();
+        let mut ink = alloc::vec![0u64; words];
+        for x in 0..self.width {
+            ink.fill(0);
+            for y in 0..self.height {
+                if self.ink(x, y) {
+                    ink[y as usize / 64] |= 1 << (y % 64);
+                }
+            }
+            // Ink is level 3: black in both planes.
+            fb.write_column(at.x + x as i32, at.y, self.height as usize, &cover, &ink, &ink);
+        }
+    }
+
+    /// The same, a pixel at a time (the reference the fast path is tested against).
+    #[cfg(test)]
+    pub fn draw_slow(&self, fb: &mut Framebuffer, at: Point) {
         let pixels = (0..self.height).flat_map(move |y| {
-            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), if self.ink(x, y) { INK } else { PAPER }))
+            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), if self.ink(x, y) { crate::display::INK } else { crate::display::PAPER }))
         });
         let _ = fb.draw_iter(pixels);
     }
@@ -152,6 +171,22 @@ mod tests {
     fn ramp(w: u32, h: u32) -> Gray {
         let pixels = (0..h).flat_map(|_| (0..w).map(move |x| (x * 255 / (w - 1)) as u8)).collect();
         Gray { width: w, height: h, pixels }
+    }
+
+    #[test]
+    fn fast_bitmap_draw_matches_pixels() {
+        let bm = ramp(77, 133).dither();
+        let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+        for at in [Point::new(5, 9), Point::new(-10, 700), Point::new(440, -20)] {
+            bm.draw(&mut a, at);
+            bm.draw_slow(&mut b, at);
+        }
+        for y in 0..crate::display::HEIGHT {
+            for x in 0..crate::display::WIDTH {
+                assert_eq!(a.level(x, y), b.level(x, y), "pixel ({x}, {y})");
+            }
+        }
+        assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane());
     }
 
     #[test]

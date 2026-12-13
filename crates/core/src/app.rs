@@ -11,7 +11,7 @@ use alloc::{
 use embedded_graphics::{
     prelude::*,
     primitives::{Line as GLine, PrimitiveStyle, Rectangle, RoundedRectangle},
-    text::{Baseline, Text},
+    text::Baseline,
 };
 
 use crate::{
@@ -582,7 +582,7 @@ fn percent(page: usize, pages: usize) -> usize {
 }
 
 fn draw_text(fb: &mut Framebuffer, s: &str, at: Point, style: FontStyle<'_>, baseline: Baseline) {
-    let _ = Text::with_baseline(s, at, style, baseline).draw(fb);
+    style.draw_fast(fb, s, at, baseline);
 }
 
 /// Word-wrap `s` to `width`, centre each line, stop after `max_lines` (ellipsizing
@@ -796,6 +796,34 @@ mod tests {
         let (n, total) = reader.page_number().expect("counts delivered");
         assert_eq!(n, 1);
         assert_eq!(total as u32, a.pages["m.epub"].iter().sum::<u32>());
+    }
+
+    /// `cargo test --release -p inkfall-core -- --ignored app_render_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn app_render_speed() {
+        let Some(fonts) = crate::reader::speed::sd_fonts() else { return };
+        let Some(path) = crate::reader::speed::sd_books().into_iter().next() else { return };
+        let mut a = App::new(Mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts);
+        while a.busy() {
+            a.tick();
+        }
+        let mut fb = Framebuffer::new();
+        let time = |a: &App<Mem>, fb: &mut Framebuffer, what: &str| {
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                a.render(fb);
+            }
+            std::eprintln!("{what}: {:?}", t.elapsed() / 50);
+        };
+        time(&a, &mut fb, "library");
+        a.handle(Event::Power);
+        time(&a, &mut fb, "detail");
+        a.handle(Event::Power);
+        for _ in 0..40 {
+            a.handle(Event::Next);
+        }
+        time(&a, &mut fb, "reader page");
     }
 
     #[test]

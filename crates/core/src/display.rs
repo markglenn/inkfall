@@ -109,6 +109,50 @@ impl Framebuffer {
         (if self.bw[i] & m == 0 { 2 } else { 0 }) | (self.odd[i] & m != 0) as u8
     }
 
+    /// Write one logical column at `x`, rows `top..top + len`, from bit masks
+    /// (bit j of the masks = row `top + j`): `cover` marks pixels to write,
+    /// `ink` those at level 2-3, `odd` those at level 1 or 3. Pixels outside the
+    /// screen are skipped.
+    ///
+    /// A logical column is a run of consecutive bits in one native row (the
+    /// panel is rotated), so this works a byte at a time: the fast path for
+    /// glyphs and images.
+    pub fn write_column(&mut self, x: i32, top: i32, len: usize, cover: &[u64], ink: &[u64], odd: &[u64]) {
+        if !(0..WIDTH as i32).contains(&x) {
+            return;
+        }
+        let ny = NATIVE_HEIGHT as i32 - 1 - x;
+        let row = ny as usize * ROW_BYTES;
+        let (start, end) = (top.max(0), (top + len as i32).min(NATIVE_WIDTH as i32));
+        if start >= end {
+            return;
+        }
+        // Bits k of the result are rows j..j+8 of the mask (zero past its ends),
+        // then reversed: native bytes are MSB first.
+        let take = |m: &[u64], j: i32| -> u8 {
+            let at = |w: i32| if w >= 0 { m.get(w as usize).copied().unwrap_or(0) } else { 0 };
+            let (w, off) = (j.div_euclid(64), j.rem_euclid(64) as u32);
+            let lo = at(w) >> off;
+            let hi = if off == 0 { 0 } else { at(w + 1) << (64 - off) };
+            ((lo | hi) as u8).reverse_bits()
+        };
+        for byte in start / 8..=(end - 1) / 8 {
+            let j = byte * 8 - top;
+            // Only the bits inside [start, end) of this byte.
+            let lo_bit = (start - byte * 8).max(0) as u32;
+            let hi_bit = ((end - byte * 8).min(8)) as u32;
+            let window = ((0xFFu16 >> (8 - (hi_bit - lo_bit))) << (8 - hi_bit)) as u8;
+            let c = take(cover, j) & window;
+            if c == 0 {
+                continue;
+            }
+            let (i, o) = (take(ink, j) & c, take(odd, j) & c);
+            let k = row + byte as usize;
+            self.bw[k] = (self.bw[k] & !c) | (c & !i);
+            self.odd[k] = (self.odd[k] & !c) | o;
+        }
+    }
+
     #[inline]
     fn set_level(&mut self, x: u32, y: u32, level: u8) {
         let (i, m) = Self::index(x, y);
@@ -206,6 +250,38 @@ mod tests {
         }
         fb.clear(LIGHT).unwrap();
         assert_eq!(fb.level(100, 100), 1);
+    }
+
+    #[test]
+    fn columns_match_pixel_writes() {
+        // Every level, odd offsets, clipping at the top and bottom edges.
+        for (x, top) in [(0, 0), (7, 3), (100, -5), (479, 790), (200, 17)] {
+            let levels: Vec<u8> = (0..70).map(|j| ((j * 7 + x as usize) % 5).min(3) as u8).collect();
+            let (mut c, mut i, mut o) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+            for (j, &l) in levels.iter().enumerate() {
+                let bit = 1u64 << (j % 64);
+                if l > 0 {
+                    c[j / 64] |= bit;
+                }
+                if l >= 2 {
+                    i[j / 64] |= bit;
+                }
+                if l & 1 == 1 {
+                    o[j / 64] |= bit;
+                }
+            }
+            let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+            a.clear(LIGHT).unwrap();
+            b.clear(LIGHT).unwrap();
+            a.write_column(x, top, levels.len(), &c, &i, &o);
+            for (j, &l) in levels.iter().enumerate() {
+                let y = top + j as i32;
+                if l > 0 && (0..HEIGHT as i32).contains(&y) {
+                    b.set_level(x as u32, y as u32, l);
+                }
+            }
+            assert!(a.bw == b.bw && a.odd == b.odd, "column at x={x} top={top}");
+        }
     }
 
     #[test]
