@@ -11,6 +11,7 @@ pub mod cache;
 pub mod display;
 pub mod font;
 pub mod hyphen;
+pub mod icons;
 pub mod image;
 pub mod input;
 pub mod library;

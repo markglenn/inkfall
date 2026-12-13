@@ -4,6 +4,7 @@
 # fonts-src/ holds the original fonts (SIL OFL, from github.com/google/fonts):
 #   Literata[opsz,wght].ttf, Literata-Italic[opsz,wght].ttf,
 #   AtkinsonHyperlegible-Regular.ttf, AtkinsonHyperlegible-Bold.ttf
+# plus Noto Sans Mono (OFL) and Lucide's icon font (ISC).
 # Extra arguments go to every inkfall-fontgen run (e.g. --charset all, --bpp 1).
 set -euo pipefail
 CDPATH= cd -- "$(dirname -- "$0")/.."
@@ -26,4 +27,10 @@ mkdir -p "$out"
 # Code: Noto Sans Mono, Medium to match Literata 500's stems.
 "$gen" "$src/NotoSansMono-Medium.ttf" "$out/mono.ifnt"      "$@"
 "$gen" "$src/NotoSansMono-Bold.ttf"   "$out/mono-bold.ifnt" "$@"
+# Interface icons: Lucide (ISC, lucide.dev; fonts-src/lucide.ttf is
+# lucide-static 1.91.0's font/lucide.ttf). Only the icons crates/core/src/icons.rs
+# uses, by codepoint (font/codepoints.json): chevron-left, bookmark, book-open,
+# compass, folder, settings. Unhinted: the auto-hinter bends their curves.
+"$gen" "$src/lucide.ttf" "$out/icons.ifnt" --sizes 20,24,28,32,40 --hint native \
+  --chars e06e,e060,e05f,e09b,e0d7,e154
 cp "$src"/LICENSE-*.txt "$out"/

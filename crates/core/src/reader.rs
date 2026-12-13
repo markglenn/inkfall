@@ -728,6 +728,7 @@ pub(crate) mod speed {
             reader_bold_italic: rd("reader-bold-italic"),
             mono: rd("mono"),
             mono_bold: rd("mono-bold"),
+            icons: rd("icons"),
         })
     }
 

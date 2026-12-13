@@ -59,6 +59,12 @@ impl Font {
         }
     }
 
+    /// The bitmap size used for `px`, if this is a bitmap font (icons read
+    /// their glyphs directly).
+    pub fn bitmap_size(&self, px: u16) -> Option<&bitfont::Size> {
+        self.bitmap(px)
+    }
+
     /// Style for drawing this font at `px` pixels per em.
     pub fn style(&self, px: u16) -> FontStyle<'_> {
         FontStyle { font: self, px, color: crate::display::INK }

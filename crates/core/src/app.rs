@@ -19,6 +19,7 @@ use crate::{
     display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::{Font, FontStyle},
     hyphen::Hyphenator,
+    icons::Icon,
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
@@ -41,6 +42,8 @@ pub struct Fonts {
     /// Code. Without it, code falls back to the book text faces.
     pub mono: Option<Font>,
     pub mono_bold: Option<Font>,
+    /// Interface icons (Lucide). Without them, icons are left out.
+    pub icons: Option<Font>,
 }
 
 impl Faces for Fonts {
@@ -679,9 +682,7 @@ impl<S: Storage> App<S> {
         let f = &self.fonts;
         let cx = WIDTH as i32 / 2;
         // "< Library" back link.
-        let chevron = PrimitiveStyle::with_stroke(INK, 3);
-        let _ = GLine::new(Point::new(SIDE + 10, 22), Point::new(SIDE, 32)).into_styled(chevron).draw(fb);
-        let _ = GLine::new(Point::new(SIDE, 32), Point::new(SIDE + 10, 42)).into_styled(chevron).draw(fb);
+        Icon::Back.draw(fb, f.icons.as_ref(), Point::new(SIDE - 6, 32 - 14), 28, false, false);
         draw_text(fb, "Library", Point::new(SIDE + 22, 32), f.ui.style(24), Baseline::Middle);
 
         let mut y = BACK_H + 6;
@@ -949,7 +950,7 @@ mod tests {
 
     fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
-        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None }
+        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None }
     }
 
     fn app() -> App<Mem> {
