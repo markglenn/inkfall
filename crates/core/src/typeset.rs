@@ -70,6 +70,10 @@ pub struct Geometry {
     pub px: u16,
 }
 
+/// Most extra space a justified gap may get, in spaces (so a gap is at most
+/// `1 + MAX_STRETCH` spaces wide).
+pub const MAX_STRETCH: i32 = 2;
+
 fn leading(px: u16) -> i32 {
     px as i32 * 145 / 100
 }
@@ -183,7 +187,9 @@ fn set_block(out: &mut Vec<TLine>, bi: usize, b: &Block, faces: &impl Faces, px:
             let gaps = line.len() as i32 - 1;
             let extra = avail - natural - space * gaps;
             let (start_x, stretch) = match align {
-                Align::Justify if *justify && gaps > 0 => (x0, extra.max(0)),
+                // Gaps over 3 spaces look broken (a long word or URL couldn't
+                // fit); leave such lines ragged, as printed books do.
+                Align::Justify if *justify && gaps > 0 && extra <= MAX_STRETCH * space * gaps => (x0, extra.max(0)),
                 Align::Center => (x0 + extra.max(0) / 2, 0),
                 _ => (x0, 0),
             };
@@ -312,6 +318,19 @@ mod tests {
         assert_eq!(lines[pages[1].start].block, 20, "heading moved to the next page");
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert_eq!(paginate(&[], 100), alloc::vec![0..0], "empty chapter still has a page");
+    }
+
+    #[test]
+    fn hopelessly_loose_lines_stay_ragged() {
+        let f = faces();
+        // "and formats:" then a word too long to join them: justifying would
+        // leave a huge gap, so the line is set ragged instead.
+        let ch = chapter("<p>Other information and formats: www.gutenberg.org/ebooks/2701/extra/long/path</p>");
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        let space = f.0.measure(" ", 20);
+        let first = &lines[0];
+        let gaps: Vec<i32> = first.pieces.windows(2).map(|w| w[1].x as i32 - w[0].x as i32 - f.0.measure(first.text(&w[0], &ch), 20)).collect();
+        assert!(gaps.iter().all(|&g| g == space), "{gaps:?}");
     }
 
     #[test]
