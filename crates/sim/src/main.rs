@@ -1,0 +1,262 @@
+//! Desktop simulator for Inkfall: runs the exact `inkfall-core` app the
+//! firmware runs, with a directory standing in for the SD card.
+//!
+//!   cargo run -p inkfall-sim                         # window, ./sdcard
+//!   cargo run -p inkfall-sim -- --sd ~/books
+//!   cargo run -p inkfall-sim -- --keys next,power,next --shot out.png   # headless
+//!
+//! Window keys: Left/A = Prev button, Right/D/Space = Next button,
+//! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
+
+use std::{
+    fs,
+    path::PathBuf,
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
+};
+
+use embedded_graphics::{
+    pixelcolor::{BinaryColor, Rgb888},
+    prelude::*,
+};
+use embedded_graphics_simulator::{
+    BinaryColorTheme, OutputSettings, OutputSettingsBuilder, SimulatorDisplay, SimulatorEvent, Window,
+    sdl2::Keycode,
+};
+use inkfall_core::{
+    app::{App, Fonts},
+    display::{Framebuffer, HEIGHT, Panel, RefreshMode, WIDTH},
+    font::Font,
+    input::Event,
+    storage::{Source, Storage},
+};
+
+/// A directory of `.txt` and `.epub` files plays the SD card.
+struct DirStorage(PathBuf);
+
+/// A host file with random access, standing in for a FAT file on the card.
+struct HostFile(fs::File);
+
+impl Source for HostFile {
+    fn size(&mut self) -> Result<u64, inkfall_epub::Error> {
+        self.0.metadata().map(|m| m.len()).map_err(|_| inkfall_epub::Error::Io)
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), inkfall_epub::Error> {
+        use std::os::unix::fs::FileExt;
+        self.0.read_exact_at(buf, offset).map_err(|_| inkfall_epub::Error::Io)
+    }
+}
+
+impl Storage for DirStorage {
+    type File = HostFile;
+
+    fn list_books(&mut self) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&self.0)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| {
+                let n = n.to_ascii_lowercase();
+                n.ends_with(".txt") || n.ends_with(".epub")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.0.join(name)).ok()
+    }
+
+    fn open(&mut self, name: &str) -> Option<HostFile> {
+        fs::File::open(self.0.join(name)).ok().map(HostFile)
+    }
+}
+
+/// Simulated panel: copies the framebuffer to a simulator display and keeps
+/// stats. With `flash` on, a full refresh briefly shows the inverted frame,
+/// roughly what the real waveform looks like.
+struct SimPanel {
+    display: SimulatorDisplay<BinaryColor>,
+    window: Option<Window>,
+    full: u32,
+    fast: u32,
+}
+
+impl SimPanel {
+    fn blit(&mut self, fb: &Framebuffer, invert: bool) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let ink = fb.is_ink(x, y) ^ invert;
+                let _ = Pixel(Point::new(x as i32, y as i32), BinaryColor::from(ink)).draw(&mut self.display);
+            }
+        }
+    }
+}
+
+impl Panel for SimPanel {
+    type Error = std::convert::Infallible;
+
+    fn present(&mut self, fb: &Framebuffer, mode: RefreshMode) -> Result<(), Self::Error> {
+        match mode {
+            RefreshMode::Full => self.full += 1,
+            RefreshMode::Fast => self.fast += 1,
+        }
+        if mode == RefreshMode::Full && self.window.is_some() {
+            self.blit(fb, true);
+            let display = self.display.clone();
+            self.window.as_mut().unwrap().update(&display);
+            thread::sleep(Duration::from_millis(120));
+        }
+        self.blit(fb, false);
+        Ok(())
+    }
+}
+
+/// Fonts live on the card like on the device: `fonts/ui-regular.ttf`,
+/// `fonts/ui-bold.ttf` and `fonts/reader.ttf`.
+fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
+    let load = |name: &str| {
+        let path = sd.join("fonts").join(name);
+        let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        Font::from_bytes(&bytes).map_err(|e| format!("parsing {}: {e}", path.display()))
+    };
+    Ok(Fonts { ui: load("ui-regular.ttf")?, ui_bold: load("ui-bold.ttf")?, reader: load("reader.ttf")? })
+}
+
+fn output_settings() -> OutputSettings {
+    OutputSettingsBuilder::new()
+        .scale(1)
+        .pixel_spacing(0)
+        .theme(BinaryColorTheme::Custom {
+            color_off: Rgb888::new(0xEC, 0xE9, 0xE0), // paper
+            color_on: Rgb888::new(0x22, 0x22, 0x22),  // ink
+        })
+        .build()
+}
+
+fn parse_key(s: &str) -> Result<Event, String> {
+    Ok(match s {
+        "prev" => Event::Prev,
+        "next" => Event::Next,
+        "power" => Event::Power,
+        "home" => Event::Home,
+        _ => match s.strip_prefix("tap:").and_then(|r| r.split_once(':')) {
+            Some((x, y)) => Event::Tap {
+                x: x.parse().map_err(|_| format!("bad tap x in {s}"))?,
+                y: y.parse().map_err(|_| format!("bad tap y in {s}"))?,
+            },
+            None => return Err(format!("unknown key {s:?} (prev|next|power|home|tap:X:Y)")),
+        },
+    })
+}
+
+fn map_key(k: Keycode) -> Option<Event> {
+    Some(match k {
+        Keycode::Left | Keycode::A => Event::Prev,
+        Keycode::Right | Keycode::D | Keycode::Space => Event::Next,
+        Keycode::Return | Keycode::P => Event::Power,
+        Keycode::H | Keycode::Backspace => Event::Home,
+        _ => return None,
+    })
+}
+
+fn main() -> ExitCode {
+    let mut sd = PathBuf::from("sdcard");
+    let mut keys: Option<Vec<Event>> = None;
+    let mut shot: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let r: Result<(), String> = (|| {
+            match a.as_str() {
+                "--sd" => sd = args.next().ok_or("--sd needs a path")?.into(),
+                "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
+                "--keys" => {
+                    let list = args.next().ok_or("--keys needs a list")?;
+                    keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
+                }
+                "-h" | "--help" => {
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--shot out.png]");
+                    std::process::exit(0);
+                }
+                _ => return Err(format!("unknown argument {a:?}")),
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            eprintln!("inkfall-sim: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let fonts = match load_fonts(&sd) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("inkfall-sim: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let headless = keys.is_some() || shot.is_some();
+    let mut app = App::new(DirStorage(sd), fonts);
+    let mut fb = Framebuffer::new();
+    let mut panel = SimPanel {
+        display: SimulatorDisplay::new(Size::new(WIDTH, HEIGHT)),
+        window: (!headless).then(|| Window::new("Inkfall — X4 Pro simulator", &output_settings())),
+        full: 0,
+        fast: 0,
+    };
+
+    app.render(&mut fb);
+    let _ = panel.present(&fb, RefreshMode::Full);
+
+    let step = |app: &mut App<DirStorage>, fb: &mut Framebuffer, panel: &mut SimPanel, ev: Event| {
+        if let Some(mode) = app.handle(ev) {
+            let t = Instant::now();
+            app.render(fb);
+            let _ = panel.present(fb, mode);
+            eprintln!("{ev:?} -> {mode:?} refresh (render {:?})", t.elapsed());
+        }
+    };
+
+    if headless {
+        for ev in keys.unwrap_or_default() {
+            step(&mut app, &mut fb, &mut panel, ev);
+        }
+        if let Some(path) = shot {
+            if let Err(e) = panel.display.to_rgb_output_image(&output_settings()).save_png(&path) {
+                eprintln!("inkfall-sim: writing {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+            eprintln!("wrote {}", path.display());
+        }
+        eprintln!("refreshes: {} full, {} fast", panel.full, panel.fast);
+        return ExitCode::SUCCESS;
+    }
+
+    loop {
+        let display = panel.display.clone();
+        let window = panel.window.as_mut().expect("window mode");
+        window.update(&display);
+        let events: Vec<_> = window.events().collect();
+        for e in events {
+            let ev = match e {
+                SimulatorEvent::Quit
+                | SimulatorEvent::KeyDown { keycode: Keycode::Escape | Keycode::Q, .. } => {
+                    eprintln!("refreshes: {} full, {} fast", panel.full, panel.fast);
+                    return ExitCode::SUCCESS;
+                }
+                SimulatorEvent::KeyDown { keycode, repeat: false, .. } => map_key(keycode),
+                SimulatorEvent::MouseButtonUp { point, .. } if point.x >= 0 && point.y >= 0 => {
+                    Some(Event::Tap { x: point.x as u16, y: point.y as u16 })
+                }
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                step(&mut app, &mut fb, &mut panel, ev);
+            }
+        }
+    }
+}

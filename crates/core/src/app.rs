@@ -1,0 +1,501 @@
+//! The reader UI as a plain state machine: feed it events, it tells you whether
+//! (and how) to repaint, then render into a framebuffer.
+
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+
+use embedded_graphics::{
+    pixelcolor::BinaryColor,
+    prelude::*,
+    primitives::{Line as GLine, PrimitiveStyle, Rectangle, RoundedRectangle},
+    text::{Baseline, Text},
+};
+
+use crate::{
+    display::{Framebuffer, HEIGHT, RefreshMode, RefreshPolicy, WIDTH},
+    font::{Font, FontStyle},
+    image::Gray,
+    input::Event,
+    library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
+    storage::Storage,
+    text::{self, Layout, Line},
+};
+
+/// The three faces the UI uses. Loaded from the SD card's `fonts/` folder.
+pub struct Fonts {
+    pub ui: Font,
+    pub ui_bold: Font,
+    pub reader: Font,
+}
+
+// Library screen geometry.
+const SIDE: i32 = 24;
+const HEADER_H: i32 = 84;
+const ROW_H: i32 = 112;
+const THUMB_X: i32 = SIDE + 4;
+const TEXT_X: i32 = THUMB_X + THUMB_BOX.0 as i32 + 16;
+
+// Detail screen geometry.
+const BACK_H: i32 = 64;
+
+// Reader geometry.
+const READER_PX: u16 = 24;
+const READER_LEADING: i32 = 35; // baseline-to-baseline, ~1.45 em
+const READER_SIDE: i32 = 28;
+const READER_TOP: i32 = 30;
+const FOOTER_H: i32 = 64;
+
+const READER_WIDTH: i32 = WIDTH as i32 - 2 * READER_SIDE;
+pub const ROWS: usize = ((HEIGHT as i32 - READER_TOP - FOOTER_H) / READER_LEADING) as usize;
+
+enum Screen {
+    Library { selected: usize },
+    Detail { book: usize },
+    Reader { book: usize, body: String, lines: Vec<Line>, page: usize },
+}
+
+pub struct App<S: Storage> {
+    storage: S,
+    fonts: Fonts,
+    books: Vec<BookInfo>,
+    screen: Screen,
+    policy: RefreshPolicy,
+    /// Last page and page count per book file, for library progress. In memory only for now.
+    progress: BTreeMap<String, (usize, usize)>,
+}
+
+impl<S: Storage> App<S> {
+    pub fn new(mut storage: S, fonts: Fonts) -> Self {
+        let books = library::scan(&mut storage);
+        Self {
+            storage,
+            fonts,
+            books,
+            screen: Screen::Library { selected: 0 },
+            policy: RefreshPolicy::new(10),
+            progress: BTreeMap::new(),
+        }
+    }
+
+    pub fn books(&self) -> &[BookInfo] {
+        &self.books
+    }
+
+    /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
+    pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
+        let n = self.books.len();
+        let requested = match &mut self.screen {
+            Screen::Library { selected } => match ev {
+                _ if n == 0 => return None,
+                Event::Prev => {
+                    *selected = (*selected + n - 1) % n;
+                    RefreshMode::Fast
+                }
+                Event::Next => {
+                    *selected = (*selected + 1) % n;
+                    RefreshMode::Fast
+                }
+                Event::Power => {
+                    let i = *selected;
+                    self.activate(i)?
+                }
+                Event::Tap { y, .. } => {
+                    // Check before dividing: integer division rounds toward zero,
+                    // so a tap just above the list would otherwise land on row 0.
+                    if (y as i32) < HEADER_H {
+                        return None;
+                    }
+                    let row = ((y as i32 - HEADER_H) / ROW_H) as usize;
+                    if row >= n {
+                        return None;
+                    }
+                    self.activate(row)?
+                }
+                Event::Home => return None,
+            },
+            Screen::Detail { book } => {
+                let b = *book;
+                match ev {
+                    Event::Home | Event::Power => self.go_library(b),
+                    Event::Tap { y, .. } if (y as i32) < BACK_H => self.go_library(b),
+                    _ => return None,
+                }
+            }
+            Screen::Reader { book, lines, page, .. } => {
+                let pages = page_count(lines.len());
+                let forward = match ev {
+                    Event::Next => true,
+                    Event::Prev => false,
+                    // Tap zones: left third back, rest forward.
+                    Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
+                    Event::Home | Event::Power => {
+                        let (b, p) = (*book, *page);
+                        self.progress.insert(self.books[b].file.clone(), (p, pages));
+                        let mode = self.go_library(b);
+                        return Some(self.policy.decide(mode));
+                    }
+                };
+                match (forward, *page) {
+                    (true, p) if p + 1 < pages => *page += 1,
+                    (false, p) if p > 0 => *page -= 1,
+                    _ => return None,
+                }
+                RefreshMode::Fast
+            }
+        };
+        Some(self.policy.decide(requested))
+    }
+
+    fn go_library(&mut self, selected: usize) -> RefreshMode {
+        self.screen = Screen::Library { selected };
+        RefreshMode::Full
+    }
+
+    /// Open the book at `i`: plain text goes straight to the reader; EPUBs show
+    /// their detail page (chapter rendering is the next step).
+    fn activate(&mut self, i: usize) -> Option<RefreshMode> {
+        match self.books[i].kind {
+            Kind::Epub => {
+                self.screen = Screen::Detail { book: i };
+                Some(RefreshMode::Full)
+            }
+            Kind::Text => self.open_text(i),
+        }
+    }
+
+    fn open_text(&mut self, i: usize) -> Option<RefreshMode> {
+        let file = self.books[i].file.clone();
+        let bytes = self.storage.read(&file)?;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let font = &self.fonts.reader;
+        let layout = Layout { width: READER_WIDTH, indent: READER_PX as i32 * 3 / 2, space: font.measure(" ", READER_PX) };
+        let lines = layout.wrap(&body, |s| font.measure(s, READER_PX));
+        let page = self.progress.get(&file).map(|p| p.0).unwrap_or(0).min(page_count(lines.len()) - 1);
+        self.screen = Screen::Reader { book: i, body, lines, page };
+        Some(RefreshMode::Full)
+    }
+
+    pub fn render(&self, fb: &mut Framebuffer) {
+        let _ = fb.clear(BinaryColor::Off);
+        match &self.screen {
+            Screen::Library { selected } => self.render_library(fb, *selected),
+            Screen::Detail { book } => self.render_detail(fb, &self.books[*book]),
+            Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
+        }
+    }
+
+    fn render_library(&self, fb: &mut Framebuffer, selected: usize) {
+        let f = &self.fonts;
+        draw_text(fb, "Inkfall", Point::new(SIDE, 22), f.ui_bold.style(40), Baseline::Top);
+        hline(fb, HEADER_H - 2, 0, WIDTH as i32, 2);
+
+        if self.books.is_empty() {
+            draw_text(fb, "No books on the SD card.", Point::new(SIDE, HEADER_H + 24), f.ui.style(22), Baseline::Top);
+            return;
+        }
+
+        // Keep the selection on screen: scroll by whole pages of rows.
+        let per_page = ((HEIGHT as i32 - HEADER_H) / ROW_H) as usize;
+        let first = selected / per_page * per_page;
+        for (slot, (i, b)) in self.books.iter().enumerate().skip(first).take(per_page).enumerate() {
+            let top = HEADER_H + slot as i32 * ROW_H;
+            if i == selected {
+                let r = Rectangle::new(Point::new(8, top + 4), Size::new(WIDTH - 16, (ROW_H - 8) as u32));
+                let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12))
+                    .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 3))
+                    .draw(fb);
+            } else if i + 1 != selected && i + 1 < self.books.len() && slot + 1 < per_page {
+                hline(fb, top + ROW_H - 1, SIDE, WIDTH as i32 - SIDE, 1);
+            }
+
+            let thumb_at = Point::new(THUMB_X, top + (ROW_H - THUMB_BOX.1 as i32) / 2);
+            draw_cover(fb, b.thumb.as_ref(), thumb_at, THUMB_BOX, &self.fonts.ui, if b.kind == Kind::Text { "TXT" } else { "EPUB" });
+
+            let text_w = WIDTH as i32 - TEXT_X - SIDE - 8;
+            let title = f.ui_bold.style(24);
+            draw_text(fb, &ellipsize(&b.title, &title, text_w), Point::new(TEXT_X, top + 14), title, Baseline::Top);
+            let meta = f.ui.style(20);
+            let sub = b.problem.as_deref().or(b.author.as_deref()).unwrap_or(if b.kind == Kind::Text { "Plain text" } else { "Unknown author" });
+            draw_text(fb, &ellipsize(sub, &meta, text_w), Point::new(TEXT_X, top + 46), meta, Baseline::Top);
+
+            let (label, frac) = match self.progress.get(&b.file) {
+                Some(&(page, pages)) => (format!("{}%", percent(page, pages)), (page + 1, pages)),
+                None => (String::from("New"), (0, 1)),
+            };
+            let lw = meta.measure(&label);
+            draw_text(fb, &label, Point::new(WIDTH as i32 - SIDE - 8 - lw, top + 76), meta, Baseline::Top);
+            let bar_w = (text_w - lw - 16).max(20) as u32;
+            progress_bar(fb, Rectangle::new(Point::new(TEXT_X, top + 84), Size::new(bar_w, 6)), frac);
+        }
+    }
+
+    fn render_detail(&self, fb: &mut Framebuffer, b: &BookInfo) {
+        let f = &self.fonts;
+        let cx = WIDTH as i32 / 2;
+        // "< Library" back link.
+        let chevron = PrimitiveStyle::with_stroke(BinaryColor::On, 3);
+        let _ = GLine::new(Point::new(SIDE + 10, 22), Point::new(SIDE, 32)).into_styled(chevron).draw(fb);
+        let _ = GLine::new(Point::new(SIDE, 32), Point::new(SIDE + 10, 42)).into_styled(chevron).draw(fb);
+        draw_text(fb, "Library", Point::new(SIDE + 22, 32), f.ui.style(24), Baseline::Middle);
+
+        let mut y = BACK_H + 6;
+        let cover_at = Point::new(cx - COVER_BOX.0 as i32 / 2, y);
+        draw_cover(fb, b.cover.as_ref(), cover_at, COVER_BOX, &f.ui, "No cover");
+        y += b.cover.as_ref().map_or(COVER_BOX.1, |c| c.height) as i32 + 22;
+
+        let title = f.ui_bold.style(28);
+        y = draw_centered_wrapped(fb, &b.title, title, WIDTH as i32 - 2 * SIDE, y, 2);
+        let meta = f.ui.style(22);
+        if let Some(a) = &b.author {
+            y = draw_centered_wrapped(fb, a, meta, WIDTH as i32 - 2 * SIDE, y + 4, 1);
+        }
+        let info = match (&b.problem, b.chapters) {
+            (Some(p), _) => p.clone(),
+            (None, 0) => String::from("No table of contents"),
+            (None, 1) => String::from("1 chapter"),
+            (None, n) => format!("{n} chapters"),
+        };
+        y = draw_centered_wrapped(fb, &info, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 10, 1);
+
+        if let Some(d) = &b.description {
+            let lines = (HEIGHT as i32 - y - 24) / 26;
+            if lines > 0 {
+                draw_centered_wrapped(fb, d, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 18, lines as usize);
+            }
+        }
+    }
+
+    fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
+        let font = &self.fonts.reader;
+        let style = font.style(READER_PX);
+        let (ascent, _, _) = font.vertical_metrics(READER_PX);
+        let space = font.measure(" ", READER_PX);
+        let indent = READER_PX as i32 * 3 / 2;
+
+        for (row, ln) in lines.iter().skip(page * ROWS).take(ROWS).enumerate() {
+            let baseline = READER_TOP + ascent + row as i32 * READER_LEADING;
+            let x0 = READER_SIDE + if ln.indent { indent } else { 0 };
+            let avail = READER_SIDE + READER_WIDTH - x0;
+            let words: Vec<&str> = text::words(&body[ln.range.clone()]).map(|(_, w)| w).collect();
+            let widths: Vec<i32> = words.iter().map(|w| style.measure(w)).collect();
+            let natural: i32 = widths.iter().sum();
+            let gap = if ln.justify && words.len() > 1 {
+                (avail - natural) as f32 / (words.len() - 1) as f32
+            } else {
+                space as f32
+            };
+            let mut x = x0 as f32;
+            for (w, width) in words.iter().zip(&widths) {
+                draw_text(fb, w, Point::new(x as i32, baseline), style, Baseline::Alphabetic);
+                x += *width as f32 + gap;
+            }
+        }
+
+        // Footer: page on the left, title centred, percent on the right, progress bar below.
+        let pages = page_count(lines.len());
+        let meta = self.fonts.ui.style(20);
+        let y = HEIGHT as i32 - FOOTER_H + 10;
+        let pct = format!("{}%", percent(page, pages));
+        let pw = meta.measure(&pct);
+        let left = format!("Page {} of {}", page + 1, pages);
+        draw_text(fb, &left, Point::new(READER_SIDE, y), meta, Baseline::Top);
+        let title_room = WIDTH as i32 - 2 * READER_SIDE - meta.measure(&left) - pw - 40;
+        let short = ellipsize(&b.title, &meta, title_room);
+        let tw = meta.measure(&short);
+        draw_text(fb, &short, Point::new((WIDTH as i32 - tw) / 2, y), meta, Baseline::Top);
+        draw_text(fb, &pct, Point::new(WIDTH as i32 - READER_SIDE - pw, y), meta, Baseline::Top);
+        let bar = Rectangle::new(Point::new(READER_SIDE, HEIGHT as i32 - 22), Size::new(READER_WIDTH as u32, 6));
+        progress_bar(fb, bar, (page + 1, pages));
+    }
+}
+
+fn page_count(lines: usize) -> usize {
+    lines.div_ceil(ROWS).max(1)
+}
+
+/// Percent read when `page` (0-based) of `pages` is showing.
+fn percent(page: usize, pages: usize) -> usize {
+    (page + 1) * 100 / pages.max(1)
+}
+
+fn draw_text(fb: &mut Framebuffer, s: &str, at: Point, style: FontStyle<'_>, baseline: Baseline) {
+    let _ = Text::with_baseline(s, at, style, baseline).draw(fb);
+}
+
+/// Word-wrap `s` to `width`, centre each line, stop after `max_lines` (ellipsizing
+/// the last). Returns the y below the block.
+fn draw_centered_wrapped(fb: &mut Framebuffer, s: &str, style: FontStyle<'_>, width: i32, top: i32, max_lines: usize) -> i32 {
+    let layout = Layout { width, indent: 0, space: style.measure(" ") };
+    let lines = layout.wrap(s, |w| style.measure(w));
+    let line_h = style.font.vertical_metrics(style.px).2;
+    let mut y = top;
+    for (i, ln) in lines.iter().take(max_lines).enumerate() {
+        let mut t = String::from(&s[ln.range.clone()]);
+        if i + 1 == max_lines && lines.len() > max_lines {
+            t.push_str(" …");
+            t = ellipsize(&t, &style, width);
+        }
+        let w = style.measure(&t);
+        draw_text(fb, &t, Point::new((WIDTH as i32 - w) / 2, y), style, Baseline::Top);
+        y += line_h;
+    }
+    y
+}
+
+/// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
+fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u32), font: &Font, label: &str) {
+    match cover {
+        Some(g) => {
+            let off = Point::new((bx.0 - g.width) as i32 / 2, 0);
+            g.dither().draw(fb, at + off);
+            let _ = Rectangle::new(at + off, Size::new(g.width, g.height))
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+                .draw(fb);
+        }
+        None => {
+            let r = Rectangle::new(at, Size::new(bx.0, bx.1));
+            let _ = RoundedRectangle::with_equal_corners(r, Size::new(6, 6))
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                .draw(fb);
+            let st = font.style(if bx.0 < 100 { 16 } else { 22 });
+            let w = st.measure(label);
+            draw_text(fb, label, at + Point::new((bx.0 as i32 - w) / 2, bx.1 as i32 / 2), st, Baseline::Middle);
+        }
+    }
+}
+
+fn hline(fb: &mut Framebuffer, y: i32, x0: i32, x1: i32, thickness: u32) {
+    let _ = GLine::new(Point::new(x0, y), Point::new(x1, y))
+        .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, thickness))
+        .draw(fb);
+}
+
+/// 50% gray by checkerboard dither: the 1-bit panel's stand-in for a light tone.
+fn gray_fill(fb: &mut Framebuffer, r: Rectangle) {
+    let _ = fb.draw_iter(r.points().filter(|p| (p.x + p.y) % 2 == 0).map(|p| Pixel(p, BinaryColor::On)));
+}
+
+/// Dithered track with a solid fill for `done` of `total`.
+fn progress_bar(fb: &mut Framebuffer, r: Rectangle, (done, total): (usize, usize)) {
+    gray_fill(fb, r);
+    let w = (r.size.width as usize * done.min(total) / total.max(1)) as u32;
+    let _ = Rectangle::new(r.top_left, Size::new(w, r.size.height))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .draw(fb);
+}
+
+/// Shorten `s` with an ellipsis so it fits in `max` pixels.
+fn ellipsize(s: &str, style: &FontStyle<'_>, max: i32) -> String {
+    if style.measure(s) <= max {
+        return String::from(s);
+    }
+    let ell = style.measure("…");
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        if style.measure(&s[..i + c.len_utf8()]) + ell > max {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    format!("{}…", s[..end].trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::tests::TEST_FONT;
+    use alloc::{borrow::ToOwned, vec};
+
+    struct Mem(Vec<(String, Vec<u8>)>);
+    impl Storage for Mem {
+        type File = Vec<u8>;
+        fn list_books(&mut self) -> Vec<String> {
+            self.0.iter().map(|(n, _)| n.clone()).collect()
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())
+        }
+        fn open(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.read(name)
+        }
+    }
+
+    fn fonts() -> Fonts {
+        let f = || Font::from_bytes(TEST_FONT).unwrap();
+        Fonts { ui: f(), ui_bold: f(), reader: f() }
+    }
+
+    fn app() -> App<Mem> {
+        let long = "word ".repeat(40 * ROWS * 3); // several pages
+        App::new(
+            Mem(vec![
+                ("a.txt".to_owned(), b"short".to_vec()),
+                ("b.txt".to_owned(), long.into_bytes()),
+                ("broken.epub".to_owned(), b"not a zip".to_vec()),
+            ]),
+            fonts(),
+        )
+    }
+
+    #[test]
+    fn open_page_and_return() {
+        let mut a = app();
+        assert_eq!(a.handle(Event::Next), Some(RefreshMode::Fast));
+        assert_eq!(a.handle(Event::Power), Some(RefreshMode::Full));
+        assert_eq!(a.handle(Event::Prev), None, "already on first page");
+        assert_eq!(a.handle(Event::Next), Some(RefreshMode::Fast));
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.handle(Event::Home), Some(RefreshMode::Full));
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.progress.get("b.txt").map(|p| p.0), Some(1));
+        assert!(matches!(a.screen, Screen::Library { selected: 1 }), "returns to the same row");
+    }
+
+    #[test]
+    fn reopening_resumes_page() {
+        let mut a = app();
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Home);
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Reader { page: 2, .. }));
+    }
+
+    #[test]
+    fn broken_epub_is_listed_with_its_problem_and_has_a_detail_page() {
+        let mut a = app();
+        let b = &a.books()[2];
+        assert_eq!((b.kind, b.title.as_str()), (Kind::Epub, "broken"));
+        assert!(b.problem.is_some());
+        a.handle(Event::Prev); // wraps to the last row
+        assert_eq!(a.handle(Event::Power), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Detail { book: 2 }));
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.handle(Event::Tap { x: 30, y: 30 }), Some(RefreshMode::Full), "back link");
+        assert!(matches!(a.screen, Screen::Library { selected: 2 }));
+    }
+
+    #[test]
+    fn tap_on_header_does_nothing() {
+        let mut a = app();
+        assert_eq!(a.handle(Event::Tap { x: 216, y: 29 }), None);
+        assert_eq!(a.handle(Event::Tap { x: 216, y: (HEADER_H - 1) as u16 }), None);
+    }
+
+    #[test]
+    fn tap_opens_book_row() {
+        let mut a = app();
+        assert_eq!(a.handle(Event::Tap { x: 100, y: (HEADER_H + 5) as u16 }), Some(RefreshMode::Full));
+        assert_eq!(a.handle(Event::Next), None, "short book has one page");
+    }
+
+    #[test]
+    fn ellipsize_fits() {
+        let f = Font::from_bytes(TEST_FONT).unwrap();
+        let s = f.style(20);
+        let out = ellipsize("A very long title that will not fit", &s, 120);
+        assert!(out.ends_with('…') && s.measure(&out) <= 120, "{out}");
+        assert_eq!(ellipsize("Short", &s, 120), "Short");
+    }
+}

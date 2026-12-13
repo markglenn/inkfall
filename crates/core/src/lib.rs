@@ -1,0 +1,15 @@
+//! Device-independent core of Inkfall: framebuffer, input model, text layout and
+//! the app state machine. `no_std` + `alloc`, so the exact same code runs in the
+//! desktop simulator and in the ESP32-S3 firmware.
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod app;
+pub mod display;
+pub mod font;
+pub mod image;
+pub mod input;
+pub mod library;
+pub mod storage;
+pub mod text;

@@ -1,0 +1,6 @@
+target/
+*.png
+backups/
+sdcard/fonts/*.ttf
+sdcard/fonts/*.otf
+sdcard/*.epub
