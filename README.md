@@ -66,9 +66,12 @@ flashes the window the way the panel flashes.
 ## Path to hardware
 
 1. **Simulator** for all UI and reader work (this repo, today).
-2. **QEMU (Espressif fork, ESP32-S3)** to boot the real firmware binary and
-   exercise everything except the panel, touch and SD card: allocator/PSRAM
-   sizing, panics, logging, the boot path.
+2. **QEMU (Espressif fork, ESP32-S3)** to run the real app on the emulated
+   chip: core, the Lua screens and newlib, linked for Xtensa, in 8 MB of PSRAM.
+   Pages show in a window (QEMU's virtual RGB display, in the panel's four
+   grays, turned a quarter left: QEMU's display is at most 800x600); the card
+   is `sdcard/` compiled into the image; keys typed in the terminal are the
+   buttons. Not emulated: the panel driver and waveforms, touch, the SD card.
 3. **Device.** First take and verify the 16 MB stock backup, then flash. Left
    button + reset is the ROM-download recovery path.
 
@@ -83,7 +86,8 @@ use it. Instead, the shell configs (`~/.bashrc`, `~/.zshenv`,
 ```sh
 cd firmware
 cargo build --release          # build for the X4 Pro
-scripts/qemu.sh                # boot it in Espressif's QEMU (no device)
+scripts/qemu.sh                # run it in Espressif's QEMU, in a window (no device);
+                               # keys in the terminal: a/d prev/next, Enter power, h home
 scripts/backup-stock.sh        # ONCE, device attached: full 16 MiB backup to ../backups/
 cargo run --release            # flash + serial monitor; refuses until the backup exists
 ```

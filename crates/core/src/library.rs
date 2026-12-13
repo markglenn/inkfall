@@ -135,10 +135,12 @@ fn read_info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
     b.chapters = book.toc.iter().filter(|t| t.depth == 0).count();
     if let Ok(Some((bytes, media))) = book.cover()
         && matches!(media.as_str(), "image/jpeg" | "image/png")
-        && let Some(full) = Gray::decode(&bytes)
+        && let Some(cover) = Gray::decode_fit(&bytes, COVER_BOX.0, COVER_BOX.1)
     {
-        b.cover = Some(full.fit(COVER_BOX.0, COVER_BOX.1));
-        b.thumb = Some(full.fit(THUMB_BOX.0, THUMB_BOX.1));
+        // The cover is shrunk while decoding (never held full size), and the
+        // thumbnail from it.
+        b.thumb = Some(cover.fit(THUMB_BOX.0, THUMB_BOX.1));
+        b.cover = Some(cover);
     }
     b
 }

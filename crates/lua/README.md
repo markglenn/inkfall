@@ -78,6 +78,14 @@ symbols from outside:
 (`lua_nostd_dispatch`, `lua_nostd_output` and `lua_nostd_seed` come from this
 crate's Rust side.)
 
+On the windowed Xtensa ABI (ESP32, ESP32-S2, ESP32-S3), newlib's `setjmp`
+spills the register windows with a `syscall` trap (a2 = 0) that it expects an
+operating system to handle; bare-metal runtimes such as esp-hal panic on it,
+and Lua uses `setjmp` for every error. Link your own `setjmp`/`longjmp` ahead
+of `libc.a` that spill by nested calls instead (libgcc's
+`__xtensa_libgcc_window_spill`), as Inkfall's firmware does in
+`firmware/csrc/setjmp.S`.
+
 ## Upgrading Lua
 
 Replace `vendor/lua/src` with the new release's `src/` (minus `lua.c` and

@@ -12,11 +12,15 @@ use esp_hal::timer::timg::TimerGroup;
 
 
 use embassy_executor::Spawner;
+#[cfg(not(feature = "qemu"))]
 use embassy_time::{Duration, Timer};
 
 use log::info;
 
 use esp_backtrace as _;
+// The library: its C runtime stubs (src/libc.rs) must be linked even where
+// nothing else from it is used.
+use firmware as _;
 
 extern crate alloc;
 
@@ -59,17 +63,22 @@ async fn main(spawner: Spawner) -> ! {
     let _gpio37 = peripherals.GPIO37;
 
 
+    // Internal RAM first (fast, for small and hot allocations), then the
+    // 8 MB of PSRAM for everything big: fonts, books, the screens' Lua state.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::psram_allocator!(peripherals.PSRAM, esp_hal::psram);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
-    info!("Embassy initialized!");
+    info!("Embassy initialized! Heap: {}", esp_alloc::HEAP.stats());
 
-
-    // TODO: Spawn some tasks
     let _ = spawner;
 
+    #[cfg(feature = "qemu")]
+    firmware::qemu::run().await;
+
+    #[cfg(not(feature = "qemu"))]
     loop {
         info!("Hello world!");
         Timer::after(Duration::from_secs(1)).await;
