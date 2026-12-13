@@ -87,8 +87,11 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - **Done when:** the Rails book's install section matches a desktop viewer in
   structure (code in mono, bullets, boxed sidebar).
 
-### 3. Saved state
+### 3. Saved state (positions done; still open: time left; favourites and settings wait for their UI in step 5)
 - Reading position, favourites and settings written to the card (small files, written atomically).
+  Positions: `.inkfall/<book>.read`, own format version and no book stamp (a
+  cache change or re-copied book keeps it); noted on every turn, written when
+  idle and on leaving the book. Resume is to the page holding the saved block.
 - "Time left" from measured reading speed (pages per minute, smoothed).
 - **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
 

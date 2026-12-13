@@ -21,11 +21,13 @@ pub trait Storage {
     fn stamp(&mut self, _name: &str) -> Option<u64> {
         None
     }
-    /// A file from Inkfall's own cache folder (`.inkfall/` on the card).
+    /// A file from Inkfall's own folder (`.inkfall/` on the card): caches,
+    /// and saved state such as reading positions.
     fn read_cache(&mut self, _key: &str) -> Option<Vec<u8>> {
         None
     }
-    /// Replace a cache file. Should be atomic (write, then rename) so a power
-    /// cut never leaves half a file; failures are ignored (it's only a cache).
+    /// Replace a file in Inkfall's folder. Must be atomic (write, then rename)
+    /// so a power cut never leaves half a file. Failures are ignored: the old
+    /// file (or none) stays.
     fn write_cache(&mut self, _key: &str, _data: &[u8]) {}
 }

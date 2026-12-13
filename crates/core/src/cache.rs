@@ -1,27 +1,42 @@
 //! Small binary records for the files in `.inkfall/`: book metadata with
-//! covers (so the library starts without decoding JPEGs) and page counts per
-//! document (so page numbers are exact without laying out the whole book).
+//! covers (so the library starts without decoding JPEGs), page counts per
+//! document (so page numbers are exact without laying out the whole book),
+//! and where each book was left.
 //!
 //! Every record starts with a magic number, a format version and the stamp of
-//! the book file it came from; anything that doesn't match is ignored and rebuilt.
+//! the book file it came from; anything that doesn't match is ignored and
+//! rebuilt. Saved state (not rebuildable) has its own version and no stamp,
+//! so neither a cache format change nor a re-copied book loses it.
 
 use alloc::{string::String, vec::Vec};
 
 use crate::image::Gray;
 
-/// Bump when any record's layout changes.
+/// Bump when any cache record's layout changes.
 const VERSION: u16 = 1;
+/// Bump when a saved-state record's layout changes (and read the old one).
+pub const STATE_VERSION: u16 = 1;
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);
 
 impl Writer {
     pub fn new(magic: &[u8; 4], stamp: u64) -> Self {
+        Self::with_version(magic, VERSION, stamp)
+    }
+    /// A saved-state record: its own version, no book stamp.
+    pub fn state(magic: &[u8; 4]) -> Self {
+        Self::with_version(magic, STATE_VERSION, 0)
+    }
+    fn with_version(magic: &[u8; 4], version: u16, stamp: u64) -> Self {
         let mut w = Writer(Vec::new());
         w.0.extend_from_slice(magic);
-        w.u16(VERSION);
+        w.u16(version);
         w.u64(stamp);
         w
+    }
+    pub fn u8(&mut self, v: u8) {
+        self.0.push(v);
     }
     pub fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
@@ -69,6 +84,18 @@ impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8], magic: &[u8; 4], stamp: u64) -> Option<Self> {
         let mut r = Reader(data.strip_prefix(magic.as_slice())?);
         (r.u16()? == VERSION && r.u64()? == stamp).then_some(r)
+    }
+    /// A saved-state record written by [`Writer::state`].
+    pub fn state(data: &'a [u8], magic: &[u8; 4]) -> Option<Self> {
+        let mut r = Reader(data.strip_prefix(magic.as_slice())?);
+        (r.u16()? == STATE_VERSION && r.u64()? == 0).then_some(r)
+    }
+    pub fn u8(&mut self) -> Option<u8> {
+        self.byte()
+    }
+    /// Nothing left over (a record of the expected length).
+    pub fn done(&self) -> bool {
+        self.0.is_empty()
     }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (a, b) = (self.0.get(..n)?, self.0.get(n..)?);
