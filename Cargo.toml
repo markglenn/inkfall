@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/epub", "crates/fontgen", "crates/sim"]
+members = ["crates/core", "crates/epub", "crates/fontgen", "crates/lua", "crates/sim"]
 exclude = ["firmware"]
 # firmware/ is deliberately NOT a member: it builds for xtensa-esp32s3-none-elf
 # with the Espressif toolchain (espup), while this workspace builds on stock Rust.

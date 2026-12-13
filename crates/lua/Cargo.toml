@@ -1,0 +1,24 @@
+[package]
+name = "lua-nostd"
+version = "0.1.0"
+description = "Lua 5.5 for no_std + alloc targets: vendored C Lua with small, safe Rust bindings"
+edition.workspace = true
+# Our code: MIT OR Apache-2.0. The vendored Lua in vendor/lua is MIT (see its LICENSE).
+license.workspace = true
+links = "lua_nostd"
+# Generic on purpose: no Inkfall dependencies, so it can move out later.
+
+[features]
+default = []
+# 32-bit integers and single-precision floats (LUA_32BITS). Use on chips whose
+# FPU only does single precision, such as the ESP32-S3.
+lua32 = []
+# Optional standard libraries. Each pulls in more of libc; `io`, `os` and
+# `package` also give scripts access to files and the system.
+lib-debug = []
+lib-io = []
+lib-os = []
+lib-package = []
+
+[build-dependencies]
+cc = "1"

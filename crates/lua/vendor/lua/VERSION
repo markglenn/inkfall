@@ -1,0 +1,12 @@
+Lua 5.5.1
+Source:  https://www.lua.org/ftp/lua-5.5.1.tar.gz
+SHA-256: 1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
+         (matches the checksum lua.org lists for this tarball)
+
+Copied: src/*.c and src/*.h, unmodified, except
+  - lua.c and luac.c (the standalone interpreter and compiler) are left out.
+LICENSE is the copyright notice from the end of src/lua.h.
+
+All configuration lives outside this directory: defines in ../../build.rs and
+the hooks in ../../csrc/lua_nostd_user.h (pulled in through LUA_USER_H).
+Keep this tree pristine so an upgrade is: replace src/, update this file.
