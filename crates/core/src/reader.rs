@@ -62,6 +62,9 @@ pub struct Footer {
     pub percent: u8,
     /// (page from 1, total), once page counts are known.
     pub page: Option<(usize, usize)>,
+    /// (page from 1, pages) within the chapter (the front matter, before
+    /// the first); `None` until the page counts it needs are known.
+    pub chapter_page: Option<(usize, usize)>,
 }
 
 pub struct EpubReader<F> {
@@ -80,8 +83,80 @@ pub struct EpubReader<F> {
     pbox: PageBox,
     /// The book is in English (or doesn't say): our patterns apply.
     hyphenate: bool,
-    /// Pages in every document, once the layout cache has them.
-    counts: Option<Vec<u32>>,
+    /// Page counts for the whole book, once the layout cache has them.
+    counts: Option<PageCounts>,
+}
+
+/// Top-level table-of-contents entries: document index and fragment.
+fn top_chapters<F: Source>(book: &Book<F>) -> Vec<(Option<usize>, Option<String>)> {
+    book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect()
+}
+
+/// Where a chapter starting at `block` begins: the first page that starts
+/// at or after it (the page the footer first counts it on).
+fn start_page(lines: &[TLine], pages: &[Range<usize>], block: usize) -> usize {
+    pages.iter().position(|r| lines.get(r.start).is_some_and(|l| l.block >= block)).unwrap_or(pages.len())
+}
+
+/// The block a chapter entry points to in its document (its start when the
+/// fragment is missing or unknown).
+fn chapter_block(ch: &Chapter, frag: Option<&str>) -> usize {
+    frag.and_then(|f| ch.anchor(f)).unwrap_or(0)
+}
+
+/// Page counts for a whole book, built one document at a time (in the
+/// background) and cached: pages per document, and the page within its
+/// document where each top-level chapter starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageCounts {
+    pub docs: Vec<u32>,
+    /// One per top-level table-of-contents entry.
+    pub chapters: Vec<u32>,
+}
+
+impl PageCounts {
+    /// Has every document been counted?
+    pub fn done<F: Source>(&self, book: &Book<F>) -> bool {
+        self.docs.len() >= book.spine_len()
+    }
+
+    /// Count the next document.
+    pub fn add_document<F: Source>(&mut self, book: &mut Book<F>, faces: &impl Faces, pbox: PageBox) {
+        let spine = self.docs.len();
+        let chapters = top_chapters(book);
+        self.chapters.resize(chapters.len(), 0);
+        let ch = book.chapter(spine).unwrap_or_default();
+        let lines = lay_out(book, &ch, faces, pbox, hyphenates(book));
+        if lines.is_empty() {
+            self.docs.push(0);
+            return;
+        }
+        let pages = paginate(&lines, pbox.height);
+        self.docs.push(pages.len() as u32);
+        for (i, (s, frag)) in chapters.iter().enumerate() {
+            if *s == Some(spine) {
+                self.chapters[i] = start_page(&lines, &pages, chapter_block(&ch, frag.as_deref())) as u32;
+            }
+        }
+    }
+
+    /// Count a whole book at once.
+    pub fn build<F: Source>(book: &mut Book<F>, faces: &impl Faces, pbox: PageBox) -> Self {
+        let mut c = Self::default();
+        while !c.done(book) {
+            c.add_document(book, faces, pbox);
+        }
+        c
+    }
+
+    pub fn total(&self) -> usize {
+        self.docs.iter().map(|&n| n as usize).sum()
+    }
+
+    /// Pages in the documents before `spine`.
+    fn before(&self, spine: usize) -> usize {
+        self.docs[..spine.min(self.docs.len())].iter().map(|&n| n as usize).sum()
+    }
 }
 
 /// Should hyphenation patterns (English only, for now) apply to this book?
@@ -89,12 +164,6 @@ pub fn hyphenates<F>(book: &Book<F>) -> bool {
     book.package.language.as_deref().is_none_or(|l| l.to_ascii_lowercase().starts_with("en"))
 }
 
-/// Pages in document `spine` as the reader would show them (0 if it has nothing to show).
-pub fn count_pages<F: Source>(book: &mut Book<F>, spine: usize, faces: &impl Faces, pbox: PageBox) -> u32 {
-    let ch = book.chapter(spine).unwrap_or_default();
-    let lines = lay_out(book, &ch, faces, pbox, hyphenates(book));
-    if lines.is_empty() { 0 } else { paginate(&lines, pbox.height).len() as u32 }
-}
 
 /// Typeset a chapter, sizing its images to fit the page (never enlarged).
 fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
@@ -143,7 +212,7 @@ impl<F: Source> EpubReader<F> {
     /// Start reading `book` at `at`.
     pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
         let sizes = book.spine_sizes();
-        let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
+        let chapters = top_chapters(&book);
         let hyphenate = hyphenates(&book);
         let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() };
         let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, chapters, pbox, hyphenate, counts: None };
@@ -157,6 +226,13 @@ impl<F: Source> EpubReader<F> {
 
     pub fn title(&self) -> Option<&str> {
         self.book.package.title.as_deref()
+    }
+
+    /// Title of chapter `n` (from 1, as in [`Footer::chapter`]) from the
+    /// table of contents.
+    pub fn chapter_title(&self, n: usize) -> Option<&str> {
+        let t = self.book.toc.iter().filter(|t| t.depth == 0).nth(n.checked_sub(1)?)?.title.trim();
+        (!t.is_empty()).then_some(t)
     }
 
     /// Lay out document `spine`. Unreadable documents become empty pages.
@@ -300,10 +376,10 @@ impl<F: Source> EpubReader<F> {
         self.next_view().map(|(d, p)| (d.spine, p))
     }
 
-    /// Give the reader the page count of every document (from the layout
-    /// cache). Ignored if it doesn't fit this book.
-    pub fn set_page_counts(&mut self, counts: Vec<u32>) {
-        if counts.len() == self.book.spine_len() {
+    /// Give the reader the book's page counts (from the layout cache).
+    /// Ignored if they don't fit this book.
+    pub fn set_page_counts(&mut self, counts: PageCounts) {
+        if counts.docs.len() == self.book.spine_len() && counts.chapters.len() == self.chapters.len() {
             self.counts = Some(counts);
         }
     }
@@ -337,9 +413,8 @@ impl<F: Source> EpubReader<F> {
     fn footer_at(&self, doc: &Doc, page: usize) -> Footer {
         let spine = doc.spine;
         let page_number = self.counts.as_ref().and_then(|c| {
-            let before: usize = c[..spine].iter().map(|&n| n as usize).sum();
-            let total: usize = c.iter().map(|&n| n as usize).sum();
-            (total > 0).then(|| ((before + page + 1).min(total), total))
+            let total = c.total();
+            (total > 0).then(|| ((c.before(spine) + page + 1).min(total), total))
         });
         let percent = match page_number {
             Some((n, total)) => (n * 100 / total) as u8,
@@ -356,11 +431,44 @@ impl<F: Source> EpubReader<F> {
             .iter()
             .filter(|(s, frag)| match s {
                 Some(s) if *s < spine => true,
-                Some(s) if *s == spine => frag.as_deref().is_none_or(|f| doc.chapter.anchor(f).is_some_and(|b| b <= block)),
+                Some(s) if *s == spine => chapter_block(&doc.chapter, frag.as_deref()) <= block,
                 _ => false,
             })
             .count();
-        Footer { chapter: (current, self.chapters.len()), percent, page: page_number }
+        Footer { chapter: (current, self.chapters.len()), percent, page: page_number, chapter_page: self.chapter_page(doc, page, current) }
+    }
+
+    /// Where `page` of `doc` is in its chapter, the first `current` entries
+    /// of the contents having started: (page from 1, pages). The chapter runs
+    /// from where the last of those starts to where the next one does (or the
+    /// book's start and end). Exact from page counts; before they're known,
+    /// only when the whole chapter is in this document.
+    fn chapter_page(&self, doc: &Doc, page: usize, current: usize) -> Option<(usize, usize)> {
+        let entry = |i: usize| Some((i, self.chapters.get(i)?.0?, self.chapters[i].1.as_deref()));
+        let this = (0..current.min(self.chapters.len())).rev().find_map(entry);
+        let next = (current..self.chapters.len()).find_map(entry);
+        let (here, start, end) = match &self.counts {
+            Some(c) => {
+                let at = |(i, s, _): (usize, usize, Option<&str>)| c.before(s) + c.chapters[i] as usize;
+                (c.before(doc.spine) + page, this.map_or(0, at), next.map_or(c.total(), at))
+            }
+            None => {
+                let in_doc = |frag| start_page(&doc.lines, &doc.pages, chapter_block(&doc.chapter, frag));
+                let start = match this {
+                    Some((_, s, frag)) if s == doc.spine => in_doc(frag),
+                    None if doc.spine == 0 => 0,
+                    _ => return None,
+                };
+                let end = match next {
+                    Some((_, s, frag)) if s == doc.spine => in_doc(frag),
+                    None if doc.spine + 1 == self.book.spine_len() => doc.pages.len(),
+                    _ => return None,
+                };
+                (page, start, end)
+            }
+        };
+        let start = start.min(here);
+        Some((here - start + 1, end.max(here + 1) - start))
     }
 
     /// Page number within the current document, and its page count.
@@ -493,11 +601,11 @@ mod tests {
         let Some(book) = moby() else { return };
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
         let mut counter = moby().unwrap();
-        let counts: Vec<u32> = (0..counter.spine_len()).map(|i| count_pages(&mut counter, i, &f, PBOX)).collect();
+        let counts = PageCounts::build(&mut counter, &f, PBOX);
         let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
         assert_eq!(r.page_number(), None, "unknown until counts arrive");
         r.set_page_counts(counts.clone());
-        let total = counts.iter().sum::<u32>() as usize;
+        let total = counts.total();
         assert_eq!(r.page_number(), Some((1, total)));
         // Walk a few documents: numbering follows every turn, across boundaries.
         let mut n = 1;
@@ -505,7 +613,39 @@ mod tests {
             assert!(r.next(&f));
             n += 1;
             assert_eq!(r.page_number(), Some((n, total)));
-            assert_eq!(r.page_in_document().1 as u32, counts[r.position().spine], "cached count = live layout");
+            assert_eq!(r.page_in_document().1 as u32, counts.docs[r.position().spine], "cached count = live layout");
+        }
+    }
+
+    /// The page within the chapter counts up by one a turn, from 1 to the
+    /// chapter's length, through whole books.
+    #[test]
+    fn pages_in_chapter_count_up() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let books: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "epub")).collect();
+        for path in books {
+            let bytes = std::fs::read(&path).unwrap();
+            let mut counter = Book::open(bytes.clone()).unwrap();
+            let counts = PageCounts::build(&mut counter, &f, PBOX);
+            let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), &f, PBOX);
+            r.set_page_counts(counts);
+            let mut prev = r.footer();
+            let mut turns = 0;
+            while r.next(&f) && turns < 3000 {
+                turns += 1;
+                let now = r.footer();
+                let ((n, t), (pn, pt)) = (now.chapter_page.expect("counts are known"), prev.chapter_page.unwrap());
+                let at = || format!("{} turn {turns}: {prev:?} -> {now:?}", path.display());
+                if now.chapter == prev.chapter {
+                    assert_eq!((n, t), (pn + 1, pt), "{}", at());
+                } else {
+                    assert_eq!((pn, n), (pt, 1), "chapter changed early or late: {}", at());
+                }
+                prev = now;
+            }
+            let (n, t) = prev.chapter_page.unwrap();
+            assert_eq!(n, t, "the book's last page");
         }
     }
 

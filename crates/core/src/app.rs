@@ -22,7 +22,7 @@ use crate::{
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
-    reader::{self, EpubReader, PageBox, Position},
+    reader::{self, EpubReader, PageBox, PageCounts, Position},
     storage::Storage,
     text::{self, Layout, Line},
     typeset::Faces,
@@ -116,14 +116,14 @@ enum Screen<F> {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 4;
+const LAYOUT_VERSION: u64 = 5;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {
     book: usize,
     stamp: Option<u64>,
     epub: inkfall_epub::Book<F>,
-    counts: Vec<u32>,
+    counts: PageCounts,
 }
 
 /// Where a reader left a book.
@@ -251,8 +251,8 @@ pub struct App<S: Storage> {
     /// When the page showing was turned to, if it was a forward turn
     /// (the next forward turn measures how long it took to read).
     turned_at: Option<u64>,
-    /// Page counts per document, by book file (from the cache or built here).
-    pages: BTreeMap<String, Vec<u32>>,
+    /// Page counts, by book file (from the cache or built here).
+    pages: BTreeMap<String, PageCounts>,
     /// Books still needing page counts, next first; and the one in progress.
     queue: VecDeque<usize>,
     job: Option<Job<S::File>>,
@@ -335,7 +335,7 @@ impl<S: Storage> App<S> {
             return false;
         }
         if let Some(f) = reader.next_footer() {
-            self.render_footer(spare, &self.books[*book], f);
+            self.render_footer(spare, &self.books[*book], reader, f);
         }
         self.ahead = Some(key);
         true
@@ -372,13 +372,12 @@ impl<S: Storage> App<S> {
             }
             let stamp = self.storage.stamp(file);
             let epub = self.storage.open(file).and_then(|f| inkfall_epub::Book::open(f).ok())?;
-            self.job = Some(Job { book: i, stamp, epub, counts: Vec::new() });
+            self.job = Some(Job { book: i, stamp, epub, counts: PageCounts::default() });
         }
         let job = self.job.as_mut()?;
         let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
-        if job.counts.len() < job.epub.spine_len() {
-            let n = reader::count_pages(&mut job.epub, job.counts.len(), &ts, EPUB_BOX);
-            job.counts.push(n);
+        if !job.counts.done(&job.epub) {
+            job.counts.add_document(&mut job.epub, &ts, EPUB_BOX);
             return None;
         }
         let job = self.job.take()?;
@@ -703,7 +702,7 @@ impl<S: Storage> App<S> {
             (None, n) => format!("{n} chapters"),
         };
         let progress = self.progress.get(&b.file);
-        let total: Option<u32> = self.pages.get(&b.file).map(|c| c.iter().sum());
+        let total = self.pages.get(&b.file).map(|c| c.total());
         let info = match (progress, total) {
             _ if b.problem.is_some() => info,
             (Some(Progress { page: Some((n, t)), percent, .. }), _) => format!("{n} of {t} pages  •  {percent}%"),
@@ -733,12 +732,12 @@ impl<S: Storage> App<S> {
 
     fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
         reader.render(fb, &self.fonts);
-        self.render_footer(fb, b, reader.footer());
+        self.render_footer(fb, b, reader, reader.footer());
     }
 
-    /// Footer, as in the mockup: chapter on the left; percent and time left
-    /// on the right; bar below.
-    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, f: reader::Footer) {
+    /// Footer: page within the chapter ("12/36") on the left, its name in
+    /// the middle, percent and time left on the right; bar below.
+    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer) {
         let meta = self.fonts.ui.style(20);
         let y = HEIGHT as i32 - FOOTER_H + 10;
         let pct = f.percent;
@@ -746,13 +745,20 @@ impl<S: Storage> App<S> {
             Some(left) => format!("{pct}%  •  {left}"),
             None => format!("{pct}%"),
         };
-        let rw = meta.measure(&right);
-        let left = match f.chapter {
-            (0, _) => ellipsize(&b.title, &meta, READER_WIDTH - rw - 24),
-            (n, total) => format!("Ch. {n} of {total}"),
-        };
-        draw_text(fb, &left, Point::new(READER_SIDE, y), meta, Baseline::Top);
-        draw_text(fb, &right, Point::new(WIDTH as i32 - READER_SIDE - rw, y), meta, Baseline::Top);
+        let left = f.chapter_page.map(|(n, t)| format!("{n}/{t}")).unwrap_or_default();
+        let (lw, rw) = (meta.measure(&left), meta.measure(&right));
+        let (x0, x1) = (READER_SIDE, WIDTH as i32 - READER_SIDE);
+        draw_text(fb, &left, Point::new(x0, y), meta, Baseline::Top);
+        draw_text(fb, &right, Point::new(x1 - rw, y), meta, Baseline::Top);
+        // The chapter (the book's title before the first), centred on the
+        // page if it fits, else in the room between the sides.
+        const GAP: i32 = 20;
+        let (lo, hi) = (if lw > 0 { x0 + lw + GAP } else { x0 }, x1 - rw - GAP);
+        let name = if f.chapter.0 == 0 { None } else { reader.chapter_title(f.chapter.0) }.unwrap_or(&b.title);
+        let name = ellipsize(name, &meta, hi - lo);
+        let w = meta.measure(&name);
+        let x = (WIDTH as i32 / 2 - w / 2).clamp(lo, (hi - w).max(lo));
+        draw_text(fb, &name, Point::new(x, y), meta, Baseline::Top);
         let bar = Rectangle::new(Point::new(READER_SIDE, HEIGHT as i32 - 22), Size::new(READER_WIDTH as u32, 6));
         progress_bar(fb, bar, (pct as usize, 100));
     }
@@ -1080,7 +1086,7 @@ mod tests {
         let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
         let (n, total) = reader.page_number().expect("counts delivered");
         assert_eq!(n, 1);
-        assert_eq!(total as u32, a.pages["m.epub"].iter().sum::<u32>());
+        assert_eq!(total, a.pages["m.epub"].total());
     }
 
     /// Plays the runner: draw ahead and do background work while "the panel
