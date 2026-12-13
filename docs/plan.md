@@ -36,7 +36,7 @@ book detail, reader. The library tabs are placeholders.
 | `c5f4193` | Hyphenation: Liang's algorithm, US English TeX patterns, trie; 1 em maximum word gap |
 | `ae73d1e` | CSS subset: linked/`<style>`/inline sheets; element, class, id, descendant selectors; alignment, indents (hanging), margins, font style/weight/size, `display: none`, page breaks, `all: initial`; URLs break after `/` |
 | `e966c31` | Layout cache: background page counting (one document per idle tick), exact page numbers and percent, cached metadata and covers in `.inkfall/` (atomic writes, keyed by file stamp + layout fingerprint) |
-| (this commit) | Technical books: monospace (Noto Sans Mono) and sans families, per-span sizes, block spans, code listings (pre/pre-wrap, wrapped with hang), list markers, bordered boxes, rules (borders, underline backgrounds), browser-like defaults for unstyled paragraphs; fontgen gray edges from the mono-hinted outline (no shadow at large sizes) |
+| `53dd919` | Technical books: monospace (Noto Sans Mono) and sans families, per-span sizes, block spans, code listings (pre/pre-wrap, wrapped with hang), list markers, bordered boxes, rules (borders, underline backgrounds), browser-like defaults for unstyled paragraphs; fontgen gray edges from the mono-hinted outline (no shadow at large sizes) |
 
 Current numbers (Moby Dick, on the PC): 1,951 pages; whole-book layout takes
 ~117 ms; page draw ~1.8 ms. Expect the ESP32-S3 to be roughly 20-50× slower.
