@@ -12,6 +12,7 @@ use embedded_graphics::{
 use crate::{
     display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::{Font, FontStyle},
+    hyphen::Hyphenator,
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
@@ -44,6 +45,21 @@ impl Faces for Fonts {
             (false, false) => None,
         };
         pick.unwrap_or(&self.reader)
+    }
+}
+
+/// Fonts plus the hyphenator: everything book typesetting needs.
+struct Typeset<'a> {
+    fonts: &'a Fonts,
+    hyph: &'a Hyphenator,
+}
+
+impl Faces for Typeset<'_> {
+    fn face(&self, s: Style) -> &Font {
+        self.fonts.face(s)
+    }
+    fn hyphenator(&self) -> Option<&Hyphenator> {
+        Some(self.hyph)
     }
 }
 
@@ -96,6 +112,7 @@ struct Progress {
 pub struct App<S: Storage> {
     storage: S,
     fonts: Fonts,
+    hyph: Hyphenator,
     books: Vec<BookInfo>,
     screen: Screen<S::File>,
     policy: RefreshPolicy,
@@ -110,6 +127,7 @@ impl<S: Storage> App<S> {
         Self {
             storage,
             fonts,
+            hyph: Hyphenator::english(),
             books,
             screen: Screen::Library { selected: 0 },
             policy: RefreshPolicy::new(10),
@@ -176,7 +194,8 @@ impl<S: Storage> App<S> {
                         return Some(self.policy.decide(mode));
                     }
                 };
-                let moved = if forward { reader.next(&self.fonts) } else { reader.prev(&self.fonts) };
+                let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
+                let moved = if forward { reader.next(&ts) } else { reader.prev(&ts) };
                 if !moved {
                     return None;
                 }
@@ -229,7 +248,7 @@ impl<S: Storage> App<S> {
             Some(Progress { spot: Spot::Epub(p), .. }) => *p,
             _ => Position::default(),
         };
-        let reader = EpubReader::open(book, at, &self.fonts, EPUB_BOX);
+        let reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, EPUB_BOX);
         self.screen = Screen::Epub { book: i, reader: alloc::boxed::Box::new(reader) };
         Some(RefreshMode::Full)
     }
@@ -401,7 +420,7 @@ impl<S: Storage> App<S> {
             let widths: Vec<i32> = words.iter().map(|w| style.measure(w)).collect();
             let natural: i32 = widths.iter().sum();
             let gaps = words.len() as i32 - 1;
-            let loose = gaps > 0 && avail - natural - space * gaps > crate::typeset::MAX_STRETCH * space * gaps;
+            let loose = gaps > 0 && avail - natural > crate::typeset::max_gap(READER_PX) * gaps;
             let gap = if ln.justify && gaps > 0 && !loose { (avail - natural) as f32 / gaps as f32 } else { space as f32 };
             let mut x = x0 as f32;
             for (w, width) in words.iter().zip(&widths) {
