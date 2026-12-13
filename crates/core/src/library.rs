@@ -15,7 +15,13 @@ use crate::{
 
 /// Cover size on the detail screen, and in the library list.
 pub const COVER_BOX: (u32, u32) = (240, 360);
-pub const THUMB_BOX: (u32, u32) = (60, 88);
+pub const THUMB_BOX: (u32, u32) = (68, 96);
+
+/// Was `g` made for a `bx` box (fits, and fills it one way)? Cached images
+/// from before a box size changed aren't, and get made again.
+fn made_for(g: &Option<Gray>, bx: (u32, u32)) -> bool {
+    g.as_ref().is_none_or(|g| g.width <= bx.0 && g.height <= bx.1 && (g.width == bx.0 || g.height == bx.1))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -88,6 +94,7 @@ fn decode(data: &[u8], stamp: u64, file: &str) -> Option<BookInfo> {
         cover: r.opt_gray()?,
         thumb: r.opt_gray()?,
     })
+    .filter(|b| made_for(&b.cover, COVER_BOX) && made_for(&b.thumb, THUMB_BOX))
 }
 
 fn read_info<S: Storage>(storage: &mut S, file: String) -> BookInfo {

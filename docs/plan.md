@@ -117,7 +117,12 @@ Do this before hardware bring-up; the device is much slower.
   compass, folder, settings; add one by its codepoint in `icons.rs` and
   `make-fonts.sh`. The battery is drawn in code (follows its level). The
   detail page's back link uses Back.
-- Library: battery %, placeholder tabs, bottom nav, spacing as in the mockup.
+- Library: done. Battery % and icon (`App::set_battery`; also on the detail
+  page); tabs that work: Library (all), Reading (started, not finished),
+  Favorites (empty until favourites exist), by tap or Home; rows at the
+  mockup's sizes with "—" for new; bottom bar (Discover, Collections and
+  Settings drawn, no screens yet). Cached thumbnails/covers of another box
+  size are remade.
 - Detail page: "Add to Favorites"; "42% • 161 of 384 pages" order and a bar
   under it, as in the mockup (the page count itself is done).
 - Reader footer: done, deliberately unlike the mockup: page within the chapter

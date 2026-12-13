@@ -6,6 +6,7 @@
 //!   cargo run -p inkfall-sim -- --keys next,power,next --shot out.png   # headless
 //!   cargo run -p inkfall-sim -- --bw    # black/white only, as a fast refresh shows it
 //!   cargo run -p inkfall-sim -- --keys ... --turn-secs 40   # headless, 40 s between keys (reading speed)
+//!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
 //! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
@@ -219,6 +220,8 @@ fn main() -> ExitCode {
     let mut bw_only = false;
     // Headless: simulated seconds between keys (else the real clock).
     let mut turn_secs: Option<u64> = None;
+    // The desktop has no battery of its own: show this charge.
+    let mut battery: u8 = 92;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -226,6 +229,7 @@ fn main() -> ExitCode {
             match a.as_str() {
                 "--sd" => sd = args.next().ok_or("--sd needs a path")?.into(),
                 "--bw" => bw_only = true,
+                "--battery" => battery = args.next().and_then(|s| s.parse().ok()).ok_or("--battery needs a percent")?,
                 "--turn-secs" => turn_secs = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--turn-secs needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--keys" => {
@@ -233,7 +237,7 @@ fn main() -> ExitCode {
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--shot out.png] [--bw]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--battery PCT] [--shot out.png] [--bw]");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -257,6 +261,7 @@ fn main() -> ExitCode {
     let clock = Instant::now();
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
+    app.set_battery(battery);
     eprintln!("library ready in {:?}", t.elapsed());
     // Two buffers: the one on screen, and the next page drawn ahead.
     let mut fb = Box::new(Framebuffer::new());
