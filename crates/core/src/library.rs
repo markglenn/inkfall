@@ -7,7 +7,11 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::{image::Gray, storage::Storage};
+use crate::{
+    cache::{self, Reader, Writer},
+    image::Gray,
+    storage::Storage,
+};
 
 /// Cover size on the detail screen, and in the library list.
 pub const COVER_BOX: (u32, u32) = (240, 360);
@@ -40,7 +44,53 @@ pub fn scan<S: Storage>(storage: &mut S) -> Vec<BookInfo> {
     storage.list_books().into_iter().map(|file| info(storage, file)).collect()
 }
 
+/// Book info from the cache if it's current, else read from the book (and cached).
 pub fn info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
+    let stamp = storage.stamp(&file);
+    let key = cache::key(&file, "meta");
+    if let Some(stamp) = stamp
+        && let Some(data) = storage.read_cache(&key)
+        && let Some(b) = decode(&data, stamp, &file)
+    {
+        return b;
+    }
+    let b = read_info(storage, file);
+    if let Some(stamp) = stamp
+        && b.kind == Kind::Epub
+    {
+        storage.write_cache(&key, &encode(&b, stamp));
+    }
+    b
+}
+
+fn encode(b: &BookInfo, stamp: u64) -> alloc::vec::Vec<u8> {
+    let mut w = Writer::new(b"IKMD", stamp);
+    w.str(&b.title);
+    w.opt_str(b.author.as_deref());
+    w.u32(b.chapters as u32);
+    w.opt_str(b.description.as_deref());
+    w.opt_str(b.problem.as_deref());
+    w.opt_gray(b.cover.as_ref());
+    w.opt_gray(b.thumb.as_ref());
+    w.0
+}
+
+fn decode(data: &[u8], stamp: u64, file: &str) -> Option<BookInfo> {
+    let mut r = Reader::new(data, b"IKMD", stamp)?;
+    Some(BookInfo {
+        file: file.to_string(),
+        kind: Kind::Epub,
+        title: r.str()?,
+        author: r.opt_str()?,
+        chapters: r.u32()? as usize,
+        description: r.opt_str()?,
+        problem: r.opt_str()?,
+        cover: r.opt_gray()?,
+        thumb: r.opt_gray()?,
+    })
+}
+
+fn read_info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
     let mut b = BookInfo {
         title: stem(&file).to_string(),
         kind: if file.to_ascii_lowercase().ends_with(".epub") { Kind::Epub } else { Kind::Text },

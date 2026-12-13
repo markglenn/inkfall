@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod app;
 pub mod bitfont;
+pub mod cache;
 pub mod display;
 pub mod font;
 pub mod hyphen;

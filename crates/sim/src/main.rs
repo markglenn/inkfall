@@ -74,6 +74,26 @@ impl Storage for DirStorage {
     fn open(&mut self, name: &str) -> Option<HostFile> {
         fs::File::open(self.0.join(name)).ok().map(HostFile)
     }
+
+    fn stamp(&mut self, name: &str) -> Option<u64> {
+        let m = fs::metadata(self.0.join(name)).ok()?;
+        let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        Some(m.len() ^ mtime.rotate_left(32))
+    }
+
+    fn read_cache(&mut self, key: &str) -> Option<Vec<u8>> {
+        fs::read(self.0.join(".inkfall").join(key)).ok()
+    }
+
+    fn write_cache(&mut self, key: &str, data: &[u8]) {
+        // Write to a temporary file, then rename: never a half-written cache.
+        let dir = self.0.join(".inkfall");
+        let tmp = dir.join(format!("{key}.tmp"));
+        let ok = fs::create_dir_all(&dir).and_then(|_| fs::write(&tmp, data)).and_then(|_| fs::rename(&tmp, dir.join(key)));
+        if let Err(e) = ok {
+            eprintln!("cache {key}: {e}");
+        }
+    }
 }
 
 /// Simulated panel: copies the framebuffer to a simulator display and keeps
@@ -227,7 +247,9 @@ fn main() -> ExitCode {
         }
     };
     let headless = keys.is_some() || shot.is_some();
+    let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
+    eprintln!("library ready in {:?}", t.elapsed());
     let mut fb = Framebuffer::new();
     let mut panel = SimPanel {
         display: SimulatorDisplay::new(Size::new(WIDTH, HEIGHT)),
@@ -250,6 +272,15 @@ fn main() -> ExitCode {
     };
 
     if headless {
+        // Finish background work first, so screenshots don't depend on timing.
+        let t = Instant::now();
+        let busy = app.busy();
+        while app.busy() {
+            app.tick();
+        }
+        if busy {
+            eprintln!("page counts built in {:?}", t.elapsed());
+        }
         for ev in keys.unwrap_or_default() {
             step(&mut app, &mut fb, &mut panel, ev);
         }
@@ -285,6 +316,18 @@ fn main() -> ExitCode {
             if let Some(ev) = ev {
                 step(&mut app, &mut fb, &mut panel, ev);
             }
+        }
+        // Idle: background work in small slices, so input stays responsive.
+        if app.busy() {
+            let t = Instant::now();
+            while app.busy() && t.elapsed() < Duration::from_millis(30) {
+                if let Some(mode) = app.tick() {
+                    app.render(&mut fb);
+                    let _ = panel.present(&fb, mode);
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
