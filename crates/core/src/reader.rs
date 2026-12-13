@@ -98,12 +98,12 @@ pub fn count_pages<F: Source>(book: &mut Book<F>, spine: usize, faces: &impl Fac
 
 /// Typeset a chapter, sizing its images to fit the page (never enlarged).
 fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
-    // Image sizes come from the files' headers (JPEG only, for now).
+    // Image sizes come from the files' headers (JPEG and PNG).
     let mut sizes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for b in &ch.blocks {
         if let Kind::Image(path) = &b.kind
             && !sizes.contains_key(path.as_str())
-            && let Some(size) = book.read(path).ok().and_then(|bytes| Gray::jpeg_size(&bytes))
+            && let Some(size) = book.read(path).ok().and_then(|bytes| Gray::size(&bytes))
         {
             sizes.insert(path, fit(size, pbox));
         }
@@ -133,7 +133,7 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
             continue;
         }
         let Kind::Image(path) = &doc.chapter.blocks[l.block].kind else { continue };
-        let bm = book.read(path).ok().and_then(|bytes| Gray::from_jpeg(&bytes)).map(|g| g.resize(w as u32, l.height.max(1) as u32).dither());
+        let bm = book.read(path).ok().and_then(|bytes| Gray::decode(&bytes)).map(|g| g.resize(w as u32, l.height.max(1) as u32).dither());
         // An image that won't decode is left blank (its space stays).
         doc.images.insert(l.block, bm.unwrap_or_else(|| Bitmap::new(0, 0)));
     }
@@ -509,7 +509,7 @@ mod tests {
         }
     }
 
-    /// Images (JPEG) are shown, decoded at their laid-out size, with no
+    /// Images (JPEG and PNG) are shown, decoded at their laid-out size, with no
     /// placeholders: the Rails book opens on its cover and has figures.
     #[test]
     fn shows_images() {
@@ -517,13 +517,16 @@ mod tests {
         let Ok(bytes) = std::fs::read(format!("{dir}/agile-web-development-with-rails_p1_0.epub")) else { return };
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
         let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), &f, PBOX);
-        let (mut shown, mut turns) = (0, 0);
+        let (mut shown, mut turns, mut pngs) = (0, 0, 0);
         loop {
             let (doc, range) = (&r.doc, r.doc.pages[r.page].clone());
             for l in &doc.lines[range] {
-                // Only JPEG is decoded so far: other formats keep the placeholder.
-                let jpeg = matches!(&doc.chapter.blocks[l.block].kind, Kind::Image(p) if p.ends_with(".jpg"));
-                assert!(!jpeg || l.image.is_some(), "placeholder for a JPEG at {:?}", r.key());
+                // JPEG and PNG are decoded; other formats (GIF) keep the placeholder.
+                let ours = matches!(&doc.chapter.blocks[l.block].kind, Kind::Image(p) if p.ends_with(".jpg") || p.ends_with(".png"));
+                assert!(!ours || l.image.is_some(), "placeholder for {:?} at {:?}", doc.chapter.blocks[l.block].kind, r.key());
+                if l.image.is_some() && matches!(&doc.chapter.blocks[l.block].kind, Kind::Image(p) if p.ends_with(".png")) {
+                    pngs += 1;
+                }
                 if let Some((x, w)) = l.image {
                     let bm = &doc.images[&l.block];
                     assert_eq!((bm.width, bm.height), (w as u32, l.height as u32));
@@ -543,6 +546,7 @@ mod tests {
             turns += 1;
         }
         assert!(shown > 5, "{shown} images in the first 400 pages");
+        assert!(pngs > 0, "the PNG was shown");
     }
 
     #[test]
