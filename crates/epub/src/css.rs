@@ -31,6 +31,22 @@ impl Len {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Family {
+    #[default]
+    Serif,
+    Sans,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    ListItem,
+    None,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -52,6 +68,19 @@ pub struct Decls {
     /// Font size relative to the parent's.
     pub font_size: Option<f32>,
     pub display_none: Option<bool>,
+    pub display: Option<Display>,
+    pub family: Option<Family>,
+    /// `white-space: pre`, `pre-wrap` or `pre-line`: keep line breaks (and spaces).
+    pub pre: Option<bool>,
+    /// top, right, bottom, left
+    pub padding: [Option<Len>; 4],
+    /// A visible border (any side): draw a frame.
+    pub border: Option<bool>,
+    pub list_style_none: Option<bool>,
+    /// A horizontal rule above / below the element: `border-top`/`-bottom`, or
+    /// a background image repeated along the bottom (how some books draw one).
+    pub rule_above: Option<bool>,
+    pub rule_below: Option<bool>,
     pub break_before: Option<bool>,
     pub break_after: Option<bool>,
 }
@@ -62,10 +91,13 @@ impl Decls {
         macro_rules! take {
             ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f.clone(); } )* };
         }
-        take!(text_align, text_indent, italic, bold, small_caps, font_size, display_none, break_before, break_after);
+        take!(text_align, text_indent, italic, bold, small_caps, font_size, display_none, display, family, pre, border, list_style_none, rule_above, rule_below, break_before, break_after);
         for i in 0..4 {
             if other.margin[i].is_some() {
                 self.margin[i] = other.margin[i];
+            }
+            if other.padding[i].is_some() {
+                self.padding[i] = other.padding[i];
             }
         }
     }
@@ -95,16 +127,50 @@ impl Decls {
             }
             "text-indent" => self.text_indent = len(v).or(self.text_indent),
             "margin" => {
-                let vals: Vec<Option<Len>> = v.split_whitespace().map(len).collect();
-                let [t, r, b, l] = match vals.as_slice() {
-                    [a] => [*a, *a, *a, *a],
-                    [a, b] => [*a, *b, *a, *b],
-                    [a, b, c] => [*a, *b, *c, *b],
-                    [a, b, c, d, ..] => [*a, *b, *c, *d],
-                    [] => return,
-                };
-                self.margin = [t, r, b, l];
+                if let Some(m) = four(v) {
+                    self.margin = m;
+                }
             }
+            "padding" => {
+                if let Some(m) = four(v) {
+                    self.padding = m;
+                }
+            }
+            "padding-top" => self.padding[0] = len(v),
+            "padding-right" => self.padding[1] = len(v),
+            "padding-bottom" => self.padding[2] = len(v),
+            "padding-left" => self.padding[3] = len(v),
+            "border" | "border-style" | "border-left" | "border-right" | "border-top" | "border-bottom" => {
+                // White lines are invisible on paper.
+                let none = v.split_whitespace().any(|w| matches!(w, "none" | "hidden" | "0" | "0px" | "white" | "#fff" | "#ffffff"));
+                match name {
+                    "border" | "border-style" => self.border = Some(!none),
+                    "border-top" => self.rule_above = Some(!none),
+                    "border-bottom" => self.rule_below = Some(!none),
+                    _ => {}
+                }
+            }
+            "background" | "background-image" if v.contains("url(") && v.contains("repeat-x") && v.contains("bottom") => {
+                self.rule_below = Some(true);
+            }
+            "font-family" => {
+                for f in v.split(',') {
+                    let f = f.trim().trim_matches(['"', '\'']);
+                    let fam = if ["mono", "courier", "consol", "menlo", "monaco", "inconsolata", "code"].iter().any(|m| f.contains(m)) {
+                        Family::Mono
+                    } else if f.contains("sans") || ["arial", "helvetica", "verdana", "trebuchet", "tahoma", "gill"].iter().any(|m| f.contains(m)) {
+                        Family::Sans
+                    } else if f.contains("serif") || ["times", "georgia", "palatino", "garamond", "book"].iter().any(|m| f.contains(m)) {
+                        Family::Serif
+                    } else {
+                        continue; // a font we can't classify: try the next
+                    };
+                    self.family = Some(fam);
+                    break;
+                }
+            }
+            "white-space" => self.pre = Some(matches!(v, "pre" | "pre-wrap" | "pre-line" | "break-spaces")),
+            "list-style" | "list-style-type" => self.list_style_none = Some(v.split_whitespace().any(|w| w == "none")),
             "margin-top" => self.margin[0] = len(v),
             "margin-right" => self.margin[1] = len(v),
             "margin-bottom" => self.margin[2] = len(v),
@@ -119,7 +185,15 @@ impl Decls {
             }
             "font-variant" | "font-variant-caps" => self.small_caps = Some(v.contains("small-caps")),
             "font-size" => self.font_size = font_size(v).or(self.font_size),
-            "display" => self.display_none = Some(v == "none"),
+            "display" => {
+                self.display_none = Some(v == "none");
+                self.display = Some(match v {
+                    "none" => Display::None,
+                    "inline" | "inline-block" | "inline-flex" | "contents" => Display::Inline,
+                    "list-item" => Display::ListItem,
+                    _ => Display::Block,
+                });
+            }
             // `all: initial` resets what we track to its initial value
             // (`inherit` is what non-inherited properties do anyway here).
             "all" if matches!(v, "initial" | "unset" | "revert") => {
@@ -140,6 +214,18 @@ impl Decls {
             _ => {}
         }
     }
+}
+
+/// `margin`/`padding` shorthand: one to four lengths.
+fn four(v: &str) -> Option<[Option<Len>; 4]> {
+    let vals: Vec<Option<Len>> = v.split_whitespace().map(len).collect();
+    Some(match vals.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d, ..] => [*a, *b, *c, *d],
+        [] => return None,
+    })
 }
 
 fn number(s: &str) -> Option<f32> {
@@ -413,6 +499,15 @@ mod tests {
         assert_eq!(Decls::parse("font-size: x-large").font_size, Some(1.5));
         assert_eq!(Decls::parse("font-weight: 400").bold, Some(false));
         assert_eq!(Decls::parse("text-indent: banana").text_indent, None);
+        assert_eq!(Decls::parse("font-family: PPInconsolata, Monaco, Courier New, monospace").family, Some(Family::Mono));
+        assert_eq!(Decls::parse("font-family: \"Trebuchet MS\", sans-serif").family, Some(Family::Sans));
+        assert_eq!(Decls::parse("font-family: MyFancyFont, serif").family, Some(Family::Serif));
+        let sb = Decls::parse("border: 3px solid #aaa; padding: 1em; white-space: pre-wrap; display: block");
+        assert_eq!((sb.border, sb.padding[3], sb.pre, sb.display), (Some(true), Some(Len::Em(1.0)), Some(true), Some(Display::Block)));
+        assert_eq!(Decls::parse("border: none").border, Some(false));
+        assert_eq!(Decls::parse("background: url(../images/h1-underline.gif) repeat-x bottom").rule_below, Some(true));
+        assert_eq!(Decls::parse("border-bottom: 1px solid #aaa; border-top: 2px solid white").rule_below, Some(true));
+        assert_eq!(Decls::parse("border-top: 2px solid white").rule_above, Some(false));
         let reset = Decls::parse("all: initial; margin-top: 1em");
         assert_eq!((reset.margin[0], reset.margin[3], reset.bold), (Some(Len::Em(1.0)), Some(Len::Em(0.0)), Some(false)), "later declarations still apply");
     }

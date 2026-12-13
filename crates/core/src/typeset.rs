@@ -34,6 +34,25 @@ pub enum Source {
     Text { start: u32, end: u32 },
     /// Fixed text the typesetter adds (scene-break ornaments, placeholders).
     Fixed(&'static str),
+    /// The block's list marker.
+    Marker,
+}
+
+/// A bordered box's edges on one line: x of the left and right edges
+/// (relative to the text column), and whether the box opens or closes here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineFrame {
+    pub x0: i16,
+    pub x1: i16,
+    pub top: bool,
+    pub bottom: bool,
+    /// Space between the edge and the text above/below, at top and bottom.
+    pub pad: i16,
+}
+
+/// Pixel size of a span: its relative size applied to the line's.
+pub fn span_px(px: u16, style: Style) -> u16 {
+    if style.size == 0 { px } else { snap_px(px as f32 * style.size as f32 / 100.0) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +79,11 @@ pub struct TLine {
     /// Don't leave this line last on a page (headings).
     pub keep_with_next: bool,
     pub pieces: Vec<Piece>,
+    pub frame: Option<LineFrame>,
+    /// Horizontal rules: (x0, x1) relative to the column, above this line's
+    /// text / below it.
+    pub rule_above: Option<(i16, i16)>,
+    pub rule_below: Option<(i16, i16)>,
 }
 
 impl TLine {
@@ -67,6 +91,7 @@ impl TLine {
         match piece.source {
             Source::Text { start, end } => &chapter.blocks[self.block].text[start as usize..end as usize],
             Source::Fixed(s) => s,
+            Source::Marker => chapter.blocks[self.block].css.marker.as_deref().unwrap_or(""),
         }
     }
 }
@@ -179,7 +204,9 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
                 let left = left.max(-indent);
                 set_block(&mut out, cache, bi, b, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
                 if let Some(l) = out.get_mut(start) {
-                    l.gap_before = if first { 0 } else { r.gap.unwrap_or(leading(body)) };
+                    // A heading in parts ("Chapter 1" / its title) stays together.
+                    let after_heading = matches!(prev, Some(Kind::Heading(_)));
+                    l.gap_before = if first || after_heading { 0 } else { r.gap.unwrap_or(leading(body)) };
                     l.page_break_before = *level <= 2 && !matches!(prev, Some(Kind::Heading(_)));
                 }
                 for l in &mut out[start..] {
@@ -194,22 +221,37 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
                 let px = r.px.unwrap_or(body);
                 let align = r.align.unwrap_or(Align::Justify);
                 let after_para = matches!(prev, Some(k) if *k == b.kind);
+                // A book that doesn't style its paragraphs gets what a browser
+                // would show: no indent, a gap between paragraphs (half a
+                // line: the screen is small). One that does gets its CSS, with
+                // our book-typography touches.
+                let unstyled = b.css.indent.is_none();
                 // No indent on the first paragraph after a heading, break or
                 // quote (even if the CSS asks for one), and none on centred or
                 // right-aligned text; hanging (negative) indents always apply.
-                let indent = match indent_of(if b.kind == Kind::Para { em * 3 / 2 } else { 0 }) {
+                let indent = match indent_of(0) {
                     i if i < 0 => i,
                     _ if !after_para || matches!(align, Align::Center | Align::Right) => 0,
                     i => i,
                 };
                 let left = left.max(-indent);
                 set_block(&mut out, cache, bi, b, faces, g, px, g.width - left - right, indent, left, align);
-                let default_gap = if b.kind == Kind::Quote && !after_para { leading(body) / 2 } else { 0 };
+                let default_gap = match () {
+                    _ if b.css.marker.is_some() => em / 4,
+                    _ if unstyled => em / 2,
+                    _ if b.kind == Kind::Quote && !after_para => leading(body) / 2,
+                    _ => 0,
+                };
                 if let Some(l) = out.get_mut(start) {
-                    l.gap_before = if first { 0 } else { r.gap.unwrap_or(default_gap) };
+                    l.gap_before = if first { 0 } else if unstyled { r.gap.unwrap_or(0).max(default_gap) } else { r.gap.unwrap_or(default_gap) };
                 }
             }
-            Kind::Pre => set_block(&mut out, cache, bi, b, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left),
+            Kind::Pre => {
+                set_block(&mut out, cache, bi, b, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
+                if let Some(l) = out.get_mut(start) {
+                    l.gap_before = if first { 0 } else { r.gap.unwrap_or(0) };
+                }
+            }
             Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, body, g.width, leading(body) / 2)),
             Kind::Image(_) => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, body, g.width, leading(body) / 2)),
         }
@@ -217,6 +259,45 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
             && let Some(l) = out.get_mut(start)
         {
             l.page_break_before = true;
+        }
+        // A list marker hangs in the margin left of the first line.
+        if let (Some(m), Some(l)) = (b.css.marker.as_deref(), out.get_mut(start)) {
+            let style = b.spans.first().map_or(Style::default(), |s| Style { family: Default::default(), size: 0, ..s.style });
+            let mw = faces.face(style).measure(m, l.px);
+            let x = (left - mw - em * 2 / 5).max(0);
+            l.pieces.insert(0, Piece { x: x as i16, source: Source::Marker, style });
+        }
+        // Rules above and below the block, across its text width.
+        if start < out.len() && (b.css.rule_above || b.css.rule_below) {
+            let span = Some((left as i16, (g.width - right) as i16));
+            let pad = em / 4;
+            if b.css.rule_above {
+                out[start].rule_above = span;
+                out[start].gap_before += pad;
+            }
+            if b.css.rule_below {
+                let last = out.len() - 1;
+                out[last].rule_below = span;
+                out[last].height += pad;
+            }
+        }
+        // A bordered box: edges on every line, padding above and below.
+        if let Some(fr) = b.css.frame {
+            let w = g.width as f32;
+            let x0 = px_round(fr.left.to_px(em as f32, w)).clamp(0, g.width);
+            let x1 = (g.width - px_round(fr.right.to_px(em as f32, w))).clamp(x0, g.width);
+            let pad = em / 2;
+            let n = out.len();
+            for (k, l) in out[start..].iter_mut().enumerate() {
+                let (top, bottom) = (fr.first && k == 0, fr.last && start + k + 1 == n);
+                if top {
+                    l.gap_before += pad;
+                }
+                if bottom {
+                    l.height += pad;
+                }
+                l.frame = Some(LineFrame { x0: x0 as i16, x1: x1 as i16, top, bottom, pad: pad as i16 });
+            }
         }
         prev = Some(&b.kind);
     }
@@ -235,6 +316,9 @@ fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces
         page_break_before: false,
         keep_with_next: false,
         pieces: alloc::vec![Piece { x: ((width - w) / 2) as i16, source: Source::Fixed(text), style }],
+        frame: None,
+        rule_above: None,
+        rule_below: None,
     }
 }
 
@@ -261,18 +345,51 @@ fn set_block<'t>(
     margin: i32,
     align: Align,
 ) {
-    let regular = faces.face(Style::default());
-    let space = regular.measure(" ", px);
-    let ascent = regular.vertical_metrics(px).0;
+    // Spaces and the baseline come from the block's main face (a code
+    // listing is all monospace; prose, the regular face).
+    let main = b.spans.first().map_or(Style::default(), |s| Style { bold: false, italic: false, ..s.style });
+    let regular = faces.face(main);
+    let space = regular.measure(" ", span_px(px, main));
+    let ascent = regular.vertical_metrics(span_px(px, main)).0;
+    // Code is set tighter than prose, as books do (about 1.25 lines).
+    let line_h = if b.kind == Kind::Pre { px as i32 * 5 / 4 } else { leading(px) };
     let hyph = if g.hyphenate && align == Align::Justify { faces.hyphenator() } else { None };
     let mut offset = 0;
     let segments: Vec<&str> = b.text.split('\n').collect();
     for (si, seg) in segments.iter().enumerate() {
         let base = offset;
         offset += seg.len() + 1;
+        // Wrapped code hangs under its own indentation, two characters in.
+        let hang = if b.kind == Kind::Pre {
+            let lead = seg.len() - seg.trim_start_matches([' ', '\u{a0}']).len();
+            let lead_w = if lead > 0 { measure_range(b, base..base + lead, faces, px).width } else { 0 };
+            (lead_w + 2 * space).min(width / 2)
+        } else {
+            0
+        };
         let mut frags: Vec<Frag> = Vec::new();
-        for (start, w) in words(seg) {
+        if b.kind == Kind::Pre {
+            // Keep every space: each fragment runs from a word to the next
+            // (leading spaces included), joined without adding any.
+            // Long words may also wrap after '/' (paths, URLs) and, failing
+            // that, anywhere: code is never cut off at the edge.
+            let starts: Vec<usize> = words(seg).map(|(st, _)| st).collect();
+            for (k, &st) in starts.iter().enumerate() {
+                let from = if k == 0 { 0 } else { st };
+                let to = starts.get(k + 1).copied().unwrap_or(seg.trim_end().len());
+                let mut cuts: Vec<usize> = seg[st..to].match_indices('/').map(|(i, _)| st + i + 1).filter(|&c| c < to).collect();
+                cuts.push(to);
+                let mut a = from;
+                for c in cuts {
+                    pre_pieces(b, base, seg, a..c, faces, px, width - hang, &mut frags);
+                    a = c;
+                }
+            }
+        }
+        for (start, w) in words(seg).filter(|_| b.kind != Kind::Pre) {
             let breaks: &[usize] = match hyph {
+                // Never hyphenate code.
+                Some(_) if is_mono_at(b, base + start) => &[],
                 Some(h) if !w.contains('\u{ad}') => cache.entry(w).or_insert_with(|| h.breaks(w)),
                 _ => &[],
             };
@@ -280,18 +397,18 @@ fn set_block<'t>(
         }
         if frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
-            out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new() });
+            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None });
             continue;
         }
         let items: Vec<Item> = frags.iter().map(|f| Item { width: f.width, break_before: false, hard_after: false, join: f.join }).collect();
         let first_indent = if si == 0 { indent } else { 0 };
-        for (li, br) in break_items(&items, space, width - first_indent, width).iter().enumerate() {
-            let x0 = margin + if li == 0 { first_indent } else { 0 };
-            let avail = width - if li == 0 { first_indent } else { 0 };
+        for (li, br) in break_items(&items, space, width - first_indent, width - hang).iter().enumerate() {
+            let x0 = margin + if li == 0 { first_indent } else { hang };
+            let avail = width - if li == 0 { first_indent } else { hang };
             let line = &frags[br.items.clone()];
             let last = line.last().expect("lines are never empty");
             let last_style = last.pieces.last().map_or(Style::default(), |p| p.1);
-            let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", px) } else { 0 };
+            let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", span_px(px, last_style)) } else { 0 };
             // Spaces inside the line: after every fragment that ends a word, but the last.
             let gaps = line[..line.len() - 1].iter().filter(|f| f.join == Join::Space).count() as i32;
             let natural: i32 = line.iter().map(|f| f.width).sum::<i32>() + space * gaps + hyphen_w;
@@ -322,8 +439,40 @@ fn set_block<'t>(
             if br.hyphen {
                 pieces.push(Piece { x: x as i16, source: Source::Fixed("-"), style: last_style });
             }
-            out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces });
+            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None });
         }
+    }
+}
+
+/// Is the text at byte `at` of the block set in monospace?
+fn is_mono_at(b: &Block, at: usize) -> bool {
+    let i = b.spans.partition_point(|s| s.start <= at).saturating_sub(1);
+    b.spans.get(i).is_some_and(|s| s.style.family == inkfall_epub::css::Family::Mono)
+}
+
+/// Preformatted text `seg[r]` as glue-joined fragments, split at character
+/// boundaries where a piece is wider than the line.
+#[allow(clippy::too_many_arguments)]
+fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl Faces, px: u16, width: i32, out: &mut Vec<Frag>) {
+    let mut a = r.start;
+    while a < r.end {
+        let mut f = measure_range(b, base + a..base + r.end, faces, px);
+        let mut end = r.end;
+        if f.width > width {
+            // The longest prefix that fits (at least one character).
+            let mut fit = a + seg[a..].chars().next().map_or(1, char::len_utf8);
+            for (i, c) in seg[a..r.end].char_indices().skip(1) {
+                if measure_range(b, base + a..base + a + i + c.len_utf8(), faces, px).width > width {
+                    break;
+                }
+                fit = a + i + c.len_utf8();
+            }
+            end = fit;
+            f = measure_range(b, base + a..base + end, faces, px);
+        }
+        f.join = Join::Glue;
+        out.push(f);
+        a = end;
     }
 }
 
@@ -382,7 +531,7 @@ fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Fra
         let end = b.spans.get(i + 1).map_or(b.text.len(), |n| n.start);
         let (s, e) = (span.start.max(r.start), end.min(r.end));
         if s < e {
-            let w = faces.face(span.style).measure(&b.text[s..e], px);
+            let w = faces.face(span.style).measure(&b.text[s..e], span_px(px, span.style));
             pieces.push((s..e, span.style, w));
         }
     }
@@ -446,8 +595,10 @@ mod tests {
     }
 
     /// Parse a snippet; XML needs one root element, so wrap it in a body.
+    /// A chapter styled like a typical novel (indented paragraphs).
     fn chapter(html: &str) -> Chapter {
-        Chapter::parse(&alloc::format!("<body>{html}</body>"), "")
+        let css = inkfall_epub::css::Stylesheet::parse("p { text-indent: 1.5em }");
+        Chapter::parse_styled(&alloc::format!("<body>{html}</body>"), "", &css)
     }
 
     fn faces() -> One {
@@ -478,7 +629,7 @@ mod tests {
         let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
         let first_x = |block: usize| lines.iter().find(|l| l.block == block).unwrap().pieces[0].x;
         assert_eq!(first_x(0), 0, "first paragraph: no indent");
-        assert_eq!(first_x(1), 30, "following paragraph: 1.5em indent");
+        assert_eq!(first_x(1), 30, "following paragraph: the CSS indent");
         assert!(first_x(2) > 100, "heading is centred");
         assert_eq!(first_x(3), 0, "no indent after a heading");
         assert_eq!(first_x(5), 0, "no indent after a scene break");
@@ -510,6 +661,61 @@ mod tests {
         let big = of(5).next().unwrap();
         assert_eq!((big.px, big.gap_before), (30, 30), "150% of 20px; 1em at that size");
         assert!(of(6).next().unwrap().page_break_before);
+    }
+
+    #[test]
+    fn technical_book_layout() {
+        let f = faces();
+        let css = inkfall_epub::css::Stylesheet::parse(".sb { border: 1px solid; padding: 1em }");
+        let html = "<body><p>Plain one.</p><p>Plain two.</p>\
+                    <pre>a   b\n    indented</pre>\
+                    <pre>/very/long/path/that/cannot/possibly/fit/on/one/line/of/text</pre>\
+                    <ul><li>Item</li></ul><div class='sb'><p>Boxed text.</p><p>More.</p></div></body>";
+        let ch = Chapter::parse_styled(html, "", &css);
+        let g = Geometry { width: 300, px: 20, hyphenate: false };
+        let lines = typeset(&ch, &f, &g);
+        let of = |b: usize| lines.iter().filter(move |l| l.block == b);
+        // Unstyled paragraphs: no indent, a gap.
+        let p2 = of(1).next().unwrap();
+        assert_eq!((p2.pieces[0].x, p2.gap_before), (0, 10));
+        // Preformatted: spaces kept (pieces start where the text says).
+        let pre = of(2).next().unwrap();
+        let sp = f.face(Style::default()).measure(" ", span_px(pre.px, ch.blocks[2].spans[0].style));
+        assert_eq!(pre.pieces[1].x as i32 - pre.pieces[0].x as i32, f.face(Style::default()).measure("a   ", span_px(pre.px, ch.blocks[2].spans[0].style)));
+        assert_eq!(of(2).nth(1).unwrap().pieces[0].x as i32, 0, "indent is part of the first piece");
+        assert!(sp > 0);
+        // A word longer than the line wraps instead of running off.
+        let long: alloc::vec::Vec<_> = of(3).collect();
+        assert!(long.len() > 1);
+        for l in &long {
+            let last = l.pieces.last().unwrap();
+            let w = f.face(last.style).measure(l.text(last, &ch), span_px(l.px, last.style));
+            assert!(last.x as i32 + w <= 300, "fits: {}", l.text(last, &ch));
+        }
+        // List item: a marker piece left of the text.
+        let li = of(4).next().unwrap();
+        assert_eq!(li.pieces[0].source, Source::Marker);
+        assert!(li.pieces[0].x < li.pieces[1].x);
+        // Box: edges on its lines, opened on the first and closed on the last.
+        let boxed: alloc::vec::Vec<_> = lines.iter().filter(|l| l.frame.is_some()).collect();
+        assert_eq!(boxed.len(), 2);
+        assert!(boxed[0].frame.unwrap().top && boxed[1].frame.unwrap().bottom);
+        assert!(boxed[0].frame.unwrap().x0 < boxed[0].pieces[0].x, "text inside the frame");
+    }
+
+    #[test]
+    fn code_is_never_hyphenated() {
+        let f = Hyph(Font::from_bytes(TEST_FONT).unwrap(), crate::hyphen::Hyphenator::english());
+        let ch = Chapter::parse("<body><p>Set the <code>configuration</code> configuration configuration configuration value now please.</p></body>", "");
+        for width in 120..260 {
+            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: true });
+            for l in &lines {
+                if let Some(Piece { source: Source::Fixed("-"), .. }) = l.pieces.last() {
+                    let before = &l.pieces[l.pieces.len() - 2];
+                    assert_ne!(before.style.family, inkfall_epub::css::Family::Mono, "hyphenated code at width {width}");
+                }
+            }
+        }
     }
 
     #[test]

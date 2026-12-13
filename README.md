@@ -32,7 +32,9 @@ black-and-white part is the crisp hinted rendering, so text stays sharp in fast
 the source fonts in `fonts-src/` (not in git; SIL OFL, from
 <https://github.com/google/fonts>: `Literata[opsz,wght].ttf`,
 `Literata-Italic[opsz,wght].ttf`, `AtkinsonHyperlegible-Regular.ttf`,
-`AtkinsonHyperlegible-Bold.ttf`) and run:
+`AtkinsonHyperlegible-Bold.ttf`; for code, `NotoSansMono-Medium.ttf` and
+`NotoSansMono-Bold.ttf` from <https://github.com/notofonts/latin-greek-cyrillic>
+or your system's Noto package, with `LICENSE-NotoSansMono.txt`) and run:
 
 ```sh
 scripts/make-fonts.sh                    # Latin; add --charset all for Cyrillic and Greek

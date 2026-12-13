@@ -117,6 +117,8 @@ pub enum Join {
     Hyphen(i32),
     /// After a hyphen already in the text ("whale-bone"): may break, adds nothing.
     Dash,
+    /// Preformatted text: the spaces are in the items; may break, at no cost.
+    Glue,
 }
 
 /// One line chosen by [`break_items`].

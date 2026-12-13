@@ -167,6 +167,8 @@ fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
         reader_bold: optional("reader-bold")?,
         reader_italic: optional("reader-italic")?,
         reader_bold_italic: optional("reader-bold-italic")?,
+        mono: optional("mono")?,
+        mono_bold: optional("mono-bold")?,
     })
 }
 

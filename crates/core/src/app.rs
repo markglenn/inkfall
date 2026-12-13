@@ -27,7 +27,7 @@ use crate::{
     text::{self, Layout, Line},
     typeset::Faces,
 };
-use inkfall_epub::content::Style;
+use inkfall_epub::{content::Style, css::Family};
 
 /// The faces the UI uses, loaded from the SD card's `fonts/` folder. Book text
 /// styles are optional: without them, bold and italic fall back to `reader`.
@@ -38,11 +38,23 @@ pub struct Fonts {
     pub reader_bold: Option<Font>,
     pub reader_italic: Option<Font>,
     pub reader_bold_italic: Option<Font>,
+    /// Code. Without it, code falls back to the book text faces.
+    pub mono: Option<Font>,
+    pub mono_bold: Option<Font>,
 }
 
 impl Faces for Fonts {
     /// Book text font for a style, falling back to the nearest one available.
     fn face(&self, s: Style) -> &Font {
+        match s.family {
+            // Monospace has no italic here: code in italics stays upright.
+            Family::Mono if self.mono.is_some() => {
+                return if s.bold { self.mono_bold.as_ref().or(self.mono.as_ref()) } else { self.mono.as_ref() }.expect("checked");
+            }
+            // Sans-serif text (sidebars, notes) uses the interface faces.
+            Family::Sans => return if s.bold { &self.ui_bold } else { &self.ui },
+            _ => {}
+        }
         let (b, i) = (self.reader_bold.as_ref(), self.reader_italic.as_ref());
         let pick = match (s.bold, s.italic) {
             (true, true) => self.reader_bold_italic.as_ref().or(b).or(i),
@@ -104,7 +116,7 @@ enum Screen<F> {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 1;
+const LAYOUT_VERSION: u64 = 3;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {
@@ -644,8 +656,9 @@ fn layout_fingerprint(fonts: &Fonts) -> u64 {
         h = h.u64(v as u64);
     }
     const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 1234567890 — “Ahab!” fiﬂ";
-    for style in [(false, false), (true, false), (false, true), (true, true)] {
-        let f = fonts.face(Style { bold: style.0, italic: style.1, ..Style::default() });
+    let families = [Family::Serif, Family::Sans, Family::Mono];
+    for (family, style) in families.iter().flat_map(|&f| [(false, false), (true, false), (false, true), (true, true)].map(|s| (f, s))) {
+        let f = fonts.face(Style { bold: style.0, italic: style.1, family, ..Style::default() });
         for px in [16, 20, 24, 28, 32, 40] {
             let (a, d, l) = f.vertical_metrics(px);
             h = h.u64(f.measure(SAMPLE, px) as u64).u64(a as u64).u64(d as u64).u64(l as u64);
@@ -692,7 +705,7 @@ mod tests {
 
     fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
-        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None }
+        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None }
     }
 
     fn app() -> App<Mem> {

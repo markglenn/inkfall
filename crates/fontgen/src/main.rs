@@ -18,7 +18,7 @@
 
 use std::process::ExitCode;
 
-use freetype::{Library, face::LoadFlag};
+use freetype::{Library, RenderMode, face::LoadFlag};
 use inkfall_core::bitfont::{BitmapFont, Glyph, Size};
 
 /// Sizes the UI and reader use today; extra reader sizes for a font-size setting.
@@ -154,7 +154,10 @@ fn run(args: &Args) -> Result<(), String> {
 
     let auto = if args.hint == Hint::Auto { LoadFlag::FORCE_AUTOHINT } else { LoadFlag::empty() };
     let mono = LoadFlag::RENDER | LoadFlag::TARGET_MONO | auto;
-    let gray = LoadFlag::RENDER | LoadFlag::TARGET_NORMAL | auto;
+    // The soft edges come from the *same* mono-hinted outline, just rendered
+    // with anti-aliasing: a separately (normally) hinted outline sits up to a
+    // pixel off at large sizes, which shows as a gray shadow beside stems.
+    let gray = LoadFlag::TARGET_MONO | auto;
 
     let mut sizes = Vec::new();
     for &px in &args.sizes {
@@ -169,6 +172,7 @@ fn run(args: &Args) -> Result<(), String> {
             if args.bpp == 2 {
                 face.load_char(c as usize, gray).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
                 let slot = face.glyph();
+                slot.render_glyph(RenderMode::Normal).map_err(|e| format!("rendering {c:?} at {px}px: {e}"))?;
                 let g = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), false);
                 raster = merge(&m, &g);
             }
