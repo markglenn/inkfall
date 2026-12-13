@@ -1,14 +1,19 @@
-//! TrueType/OpenType text for a 1-bit panel.
+//! Text for a 1-bit panel, exposed to embedded-graphics as a `TextRenderer`, so
+//! `Text::new(..., font.style(px))` works like any other font.
 //!
-//! `fontdue` rasterizes glyph outlines; we cache each glyph per pixel size,
-//! threshold its coverage to ink/paper, and expose it to embedded-graphics as a
-//! `TextRenderer`, so `Text::new(..., font.style(px))` works like any other font.
+//! Two kinds of font file:
+//! - `.ifnt` bitmap fonts (see [`crate::bitfont`]): hinted and pre-rendered on
+//!   the PC at fixed sizes. Crisp; the normal case. `style(px)` uses the
+//!   nearest size in the file.
+//! - TrueType/OpenType outlines, rasterized by `fontdue` (unhinted) and cached
+//!   per size. A fallback for fonts that haven't been converted.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::cell::RefCell;
 
+use crate::bitfont::{self, BitmapFont};
 use embedded_graphics::{
-    pixelcolor::BinaryColor,
+    pixelcolor::Gray2,
     prelude::*,
     primitives::Rectangle,
     text::{
@@ -17,9 +22,6 @@ use embedded_graphics::{
     },
 };
 
-/// Coverage (0-255) at or above which a pixel becomes ink. Slightly below the
-/// midpoint keeps thin serifs and hairlines from vanishing at reading sizes.
-pub const DEFAULT_THRESHOLD: u8 = 110;
 
 struct Glyph {
     xmin: i32,
@@ -31,30 +33,50 @@ struct Glyph {
 }
 
 pub struct Font {
-    inner: fontdue::Font,
-    cache: RefCell<BTreeMap<(char, u16), Glyph>>,
+    kind: Kind,
+}
+
+enum Kind {
+    Outline { inner: fontdue::Font, cache: RefCell<BTreeMap<(char, u16), Glyph>> },
+    Bitmap(BitmapFont),
 }
 
 impl Font {
+    /// Load an `.ifnt` bitmap font or a TrueType/OpenType font, by content.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.starts_with(bitfont::MAGIC) {
+            return Ok(Self { kind: Kind::Bitmap(BitmapFont::parse(bytes)?) });
+        }
         let inner = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())?;
-        Ok(Self { inner, cache: RefCell::new(BTreeMap::new()) })
+        Ok(Self { kind: Kind::Outline { inner, cache: RefCell::new(BTreeMap::new()) } })
+    }
+
+    /// The bitmap size used for `px`, if this is a bitmap font.
+    fn bitmap(&self, px: u16) -> Option<&bitfont::Size> {
+        match &self.kind {
+            Kind::Bitmap(b) => Some(b.size(px)),
+            Kind::Outline { .. } => None,
+        }
     }
 
     /// Style for drawing this font at `px` pixels per em.
     pub fn style(&self, px: u16) -> FontStyle<'_> {
-        FontStyle { font: self, px, color: BinaryColor::On, threshold: DEFAULT_THRESHOLD }
+        FontStyle { font: self, px, color: crate::display::INK }
     }
 
     /// Number of cached glyphs (for diagnostics / memory budgeting).
     pub fn cached_glyphs(&self) -> usize {
-        self.cache.borrow().len()
+        match &self.kind {
+            Kind::Outline { cache, .. } => cache.borrow().len(),
+            Kind::Bitmap(_) => 0,
+        }
     }
 
     fn with_glyph<R>(&self, c: char, px: u16, f: impl FnOnce(&Glyph) -> R) -> R {
-        let mut cache = self.cache.borrow_mut();
+        let Kind::Outline { inner, cache } = &self.kind else { unreachable!("outline glyph from a bitmap font") };
+        let mut cache = cache.borrow_mut();
         let g = cache.entry((c, px)).or_insert_with(|| {
-            let (m, coverage) = self.inner.rasterize(c, px as f32);
+            let (m, coverage) = inner.rasterize(c, px as f32);
             Glyph { xmin: m.xmin, ymin: m.ymin, width: m.width, height: m.height, advance: m.advance_width, coverage }
         });
         f(g)
@@ -62,18 +84,31 @@ impl Font {
 
     /// (ascent, descent, line height) in pixels; descent is negative.
     pub fn vertical_metrics(&self, px: u16) -> (i32, i32, i32) {
-        match self.inner.horizontal_line_metrics(px as f32) {
+        let inner = match &self.kind {
+            Kind::Bitmap(b) => {
+                let s = b.size(px);
+                return (s.ascent as i32, s.descent as i32, s.line_height as i32);
+            }
+            Kind::Outline { inner, .. } => inner,
+        };
+        match inner.horizontal_line_metrics(px as f32) {
             Some(m) => (round(m.ascent), round(m.descent), round(m.new_line_size)),
             None => (px as i32, -(px as i32) / 4, px as i32 * 5 / 4),
         }
     }
 
     fn kern(&self, a: char, b: char, px: u16) -> f32 {
-        self.inner.horizontal_kern(a, b, px as f32).unwrap_or(0.0)
+        match &self.kind {
+            Kind::Outline { inner, .. } => inner.horizontal_kern(a, b, px as f32).unwrap_or(0.0),
+            Kind::Bitmap(_) => 0.0,
+        }
     }
 
     /// Advance width of `text` in pixels, including kerning.
     pub fn measure(&self, text: &str, px: u16) -> i32 {
+        if let Some(s) = self.bitmap(px) {
+            return bitmap_run(s, text, |_, _, _| {});
+        }
         let mut x = 0.0;
         let mut prev = None;
         for c in text.chars() {
@@ -87,6 +122,29 @@ impl Font {
     }
 }
 
+/// Glyph to draw for `c`: the font's own, else `?`, else nothing.
+fn bitmap_glyph(s: &bitfont::Size, c: char) -> Option<&bitfont::Glyph> {
+    s.glyph(c).or_else(|| s.glyph('?'))
+}
+
+/// Walk `text` with integer (hinted) advances and kerning, calling
+/// `f(glyph, pen_x, char)` for each glyph. Returns the total advance.
+fn bitmap_run(s: &bitfont::Size, text: &str, mut f: impl FnMut(&bitfont::Glyph, i32, char)) -> i32 {
+    let mut pen = 0;
+    let mut prev = None;
+    for c in text.chars() {
+        if let Some(p) = prev {
+            pen += s.kern(p, c) as i32;
+        }
+        if let Some(g) = bitmap_glyph(s, c) {
+            f(g, pen, c);
+            pen += g.advance as i32;
+        }
+        prev = Some(c);
+    }
+    pen
+}
+
 fn round(v: f32) -> i32 {
     // `f32::round` needs std; this is enough for pixel positions.
     if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
@@ -96,18 +154,26 @@ fn round(v: f32) -> i32 {
 pub struct FontStyle<'a> {
     pub font: &'a Font,
     pub px: u16,
-    pub color: BinaryColor,
-    pub threshold: u8,
+    /// Text color. Partly covered pixels blend toward the opposite of it, which
+    /// is the paper for black text and the ink for white text.
+    pub color: Gray2,
 }
 
 impl FontStyle<'_> {
-    pub fn with_color(mut self, color: BinaryColor) -> Self {
+    pub fn with_color(mut self, color: Gray2) -> Self {
         self.color = color;
         self
     }
 
     pub fn measure(&self, text: &str) -> i32 {
         self.font.measure(text, self.px)
+    }
+
+    /// Color for a pixel at ink `level` (1..=3) of this text.
+    fn shade(&self, level: u8) -> Gray2 {
+        let ink = self.color.luma() as i32;
+        let bg = 3 - ink;
+        Gray2::new((bg + (ink - bg) * level as i32 / 3) as u8)
     }
 
     /// y of the alphabetic baseline for text positioned at `y` with `baseline`.
@@ -123,13 +189,31 @@ impl FontStyle<'_> {
 }
 
 impl TextRenderer for FontStyle<'_> {
-    type Color = BinaryColor;
+    type Color = Gray2;
 
     fn draw_string<D>(&self, text: &str, position: Point, baseline: Baseline, target: &mut D) -> Result<Point, D::Error>
     where
-        D: DrawTarget<Color = BinaryColor>,
+        D: DrawTarget<Color = Gray2>,
     {
         let base = self.baseline_y(position.y, baseline);
+        if let Some(s) = self.font.bitmap(self.px) {
+            let mut result = Ok(());
+            let width = bitmap_run(s, text, |g, pen, _| {
+                if result.is_err() {
+                    return;
+                }
+                let (left, top) = (position.x + pen + g.left as i32, base - g.top as i32);
+                let pixels = (0..g.height as usize).flat_map(move |y| {
+                    (0..g.width as usize).filter_map(move |x| {
+                        let level = g.level(x, y);
+                        (level > 0).then(|| Pixel(Point::new(left + x as i32, top + y as i32), self.shade(level)))
+                    })
+                });
+                result = target.draw_iter(pixels);
+            });
+            result?;
+            return Ok(Point::new(position.x + width, position.y));
+        }
         let mut pen = position.x as f32;
         let mut prev = None;
         for c in text.chars() {
@@ -140,9 +224,11 @@ impl TextRenderer for FontStyle<'_> {
             let advance = self.font.with_glyph(c, self.px, |g| {
                 let top = base - g.ymin - g.height as i32;
                 let left = origin_x + g.xmin;
-                let pixels = g.coverage.iter().enumerate().filter(|(_, a)| **a >= self.threshold).map(|(i, _)| {
+                // Coverage to ink level, rounding: under 1/6 is paper.
+                let pixels = g.coverage.iter().enumerate().filter_map(|(i, &a)| {
+                    let level = ((a as u32 * 3 + 127) / 255) as u8;
                     let (x, y) = ((i % g.width) as i32, (i / g.width) as i32);
-                    Pixel(Point::new(left + x, top + y), self.color)
+                    (level > 0).then(|| Pixel(Point::new(left + x, top + y), self.shade(level)))
                 });
                 target.draw_iter(pixels).map(|_| g.advance)
             })?;
@@ -154,7 +240,7 @@ impl TextRenderer for FontStyle<'_> {
 
     fn draw_whitespace<D>(&self, width: u32, position: Point, _: Baseline, _: &mut D) -> Result<Point, D::Error>
     where
-        D: DrawTarget<Color = BinaryColor>,
+        D: DrawTarget<Color = Gray2>,
     {
         Ok(position + Point::new(width as i32, 0))
     }
@@ -200,5 +286,20 @@ pub(crate) mod tests {
         assert!(end.x > 10 + 40);
         assert!(fb.as_bytes().iter().any(|b| *b != 0xFF), "something was drawn");
         assert_eq!(f.cached_glyphs(), 4, "H, e, l, o");
+    }
+
+    #[test]
+    fn bitmap_fonts_measure_kern_and_draw() {
+        let f = Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap();
+        // A=10, V=6, kern -1; unknown chars fall back to '?' (7).
+        assert_eq!(f.measure("AV", 24), 15);
+        assert_eq!(f.measure("A~", 24), 17);
+        assert_eq!(f.vertical_metrics(22), (24, -6, 30), "nearest size");
+        let mut fb = Framebuffer::new();
+        let end = Text::with_baseline("A", Point::new(10, 30), f.style(24), Baseline::Alphabetic).draw(&mut fb).unwrap();
+        assert_eq!(end.x, 20);
+        // 'A' is an 8x8 box from x=11 (left 1), rows 22..30 (top 8 above baseline 30).
+        assert!(fb.is_ink(11, 22) && fb.is_ink(18, 29));
+        assert!(!fb.is_ink(10, 22) && !fb.is_ink(19, 29) && !fb.is_ink(11, 30));
     }
 }

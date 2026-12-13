@@ -1,0 +1,389 @@
+//! Convert a TrueType/OpenType font into an Inkfall bitmap font (`.ifnt`).
+//!
+//! FreeType renders every glyph with hinting in true black-and-white mode, so
+//! stems snap to whole pixels and every "i" has the same stem. With `--bpp 2`
+//! (the default) it also renders anti-aliased, and the two are merged: the
+//! black-and-white rendering decides which pixels are black (levels 2-3), the
+//! anti-aliased one only adds soft gray edges (levels 1-2). Fast 1-bit
+//! refreshes therefore still show the crisp rendering.
+//!
+//! Kerning comes from shaping each letter pair with rustybuzz, which reads
+//! modern GPOS kerning as well as the old `kern` table.
+//!
+//! ```text
+//! inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2]
+//!     [--axes wght=500,opsz=12] [--charset latin|latin-ext|cyrillic|greek|all]
+//!     [--hint auto|native]
+//! ```
+
+use std::process::ExitCode;
+
+use freetype::{Library, face::LoadFlag};
+use inkfall_core::bitfont::{BitmapFont, Glyph, Size};
+
+/// Sizes the UI and reader use today; extra reader sizes for a font-size setting.
+const DEFAULT_SIZES: &[u16] = &[16, 18, 20, 22, 24, 26, 28, 32, 40];
+
+/// Punctuation and symbols every character set gets.
+const COMMON: &[(u32, u32)] = &[(0x20, 0x7E), (0xA0, 0xFF), (0x2010, 0x2027), (0x2030, 0x203A), (0x20AC, 0x20AC), (0x2122, 0x2122), (0x2190, 0x2193)];
+
+/// Extra ranges per `--charset`. Characters the font lacks are skipped.
+fn charset(name: &str) -> Result<Vec<(u32, u32)>, String> {
+    let latin_ext = [(0x100, 0x17F), (0x180, 0x24F), (0x1E00, 0x1EFF)];
+    let cyrillic = [(0x400, 0x4FF)];
+    let greek = [(0x370, 0x3FF)];
+    let extra: Vec<(u32, u32)> = match name {
+        "latin" => vec![(0x100, 0x17F)],
+        "latin-ext" => latin_ext.to_vec(),
+        "cyrillic" => [&latin_ext[..1], &cyrillic].concat(),
+        "greek" => [&latin_ext[..1], &greek].concat(),
+        "all" => [&latin_ext[..], &cyrillic, &greek].concat(),
+        _ => return Err(format!("unknown charset {name:?} (latin, latin-ext, cyrillic, greek, all)")),
+    };
+    Ok([COMMON, &extra].concat())
+}
+
+/// Characters whose pairs get kerning: letters, digits and common punctuation.
+fn kerned(c: char) -> bool {
+    c.is_ascii_graphic() || matches!(c, '‘' | '’' | '“' | '”' | '–' | '—' | '…')
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hint {
+    /// FreeType's auto-hinter: consistent results for any font.
+    Auto,
+    /// The font's own TrueType hinting instructions, if it has any.
+    Native,
+}
+
+struct Args {
+    input: String,
+    output: String,
+    sizes: Vec<u16>,
+    hint: Hint,
+    bpp: u8,
+    axes: Vec<([u8; 4], f32)>,
+    ranges: Vec<(u32, u32)>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut pos = Vec::new();
+    let mut sizes = DEFAULT_SIZES.to_vec();
+    let mut hint = Hint::Auto;
+    let mut bpp = 2;
+    let mut axes = Vec::new();
+    let mut ranges = charset("latin")?;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--sizes" => {
+                let v = it.next().ok_or("--sizes needs a value")?;
+                sizes = v.split(',').map(|s| s.trim().parse().map_err(|_| format!("bad size {s:?}"))).collect::<Result<_, _>>()?;
+            }
+            "--hint" => {
+                hint = match it.next().as_deref() {
+                    Some("auto") => Hint::Auto,
+                    Some("native") => Hint::Native,
+                    _ => return Err("--hint takes auto or native".into()),
+                }
+            }
+            "--bpp" => {
+                bpp = match it.next().as_deref() {
+                    Some("1") => 1,
+                    Some("2") => 2,
+                    _ => return Err("--bpp takes 1 or 2".into()),
+                }
+            }
+            "--axes" => {
+                for kv in it.next().ok_or("--axes needs a value")?.split(',') {
+                    let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad axis {kv:?}, want tag=value"))?;
+                    let tag: [u8; 4] = format!("{k:<4}").as_bytes().try_into().map_err(|_| format!("axis tag {k:?} is longer than 4"))?;
+                    axes.push((tag, v.parse().map_err(|_| format!("bad axis value {v:?}"))?));
+                }
+            }
+            "--charset" => ranges = charset(&it.next().ok_or("--charset needs a value")?)?,
+            "-h" | "--help" => return Err(String::new()),
+            _ => pos.push(a),
+        }
+    }
+    let [input, output] = <[String; 2]>::try_from(pos).map_err(|_| "need IN.ttf and OUT.ifnt".to_string())?;
+    sizes.sort_unstable();
+    sizes.dedup();
+    Ok(Args { input, output, sizes, hint, bpp, axes, ranges })
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("error: {e}");
+            }
+            eprintln!(
+                "usage: inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2] [--axes wght=500,opsz=12]\n\
+                 \x20      [--charset latin|latin-ext|cyrillic|greek|all] [--hint auto|native]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let data = std::fs::read(&args.input).map_err(|e| format!("reading {}: {e}", args.input))?;
+    let lib = Library::init().map_err(|e| format!("FreeType: {e}"))?;
+    let mut face = lib.new_memory_face(data.clone(), 0).map_err(|e| format!("loading {}: {e}", args.input))?;
+    if !args.axes.is_empty() {
+        set_axes(&lib, &mut face, &args.axes)?;
+    }
+    let chars: Vec<char> = args
+        .ranges
+        .iter()
+        .flat_map(|&(a, b)| a..=b)
+        .filter_map(char::from_u32)
+        .filter(|&c| face.get_char_index(c as usize).is_some_and(|i| i != 0))
+        .collect();
+    let kern_units = kerning_pairs(&data, &chars, &args.axes)?;
+    let upem = face.em_size() as f32;
+
+    let auto = if args.hint == Hint::Auto { LoadFlag::FORCE_AUTOHINT } else { LoadFlag::empty() };
+    let mono = LoadFlag::RENDER | LoadFlag::TARGET_MONO | auto;
+    let gray = LoadFlag::RENDER | LoadFlag::TARGET_NORMAL | auto;
+
+    let mut sizes = Vec::new();
+    for &px in &args.sizes {
+        face.set_pixel_sizes(0, px as u32).map_err(|e| format!("size {px}: {e}"))?;
+        let m = face.size_metrics().ok_or("no size metrics")?;
+        let mut glyphs = Vec::new();
+        for &c in &chars {
+            face.load_char(c as usize, mono).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
+            let slot = face.glyph();
+            let m = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), true);
+            let (advance, mut raster) = (((slot.advance().x + 32) >> 6) as i16, m.clone());
+            if args.bpp == 2 {
+                face.load_char(c as usize, gray).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
+                let slot = face.glyph();
+                let g = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), false);
+                raster = merge(&m, &g);
+            }
+            let (w, h, bits) = raster.pack(args.bpp);
+            glyphs.push(Glyph {
+                codepoint: c as u32,
+                advance,
+                left: raster.left as i16,
+                top: raster.top as i16,
+                width: w as u16,
+                height: h as u16,
+                bpp: args.bpp,
+                bits,
+            });
+        }
+        glyphs.sort_by_key(|g| g.codepoint);
+        let scale = px as f32 / upem;
+        let mut kerning: Vec<(u32, u32, i16)> = kern_units
+            .iter()
+            .map(|&(a, b, units)| (a as u32, b as u32, (units as f32 * scale).round() as i16))
+            .filter(|k| k.2 != 0)
+            .collect();
+        kerning.sort_unstable();
+        let (ascent, descent, height) = (m.ascender >> 6, m.descender >> 6, m.height >> 6);
+        eprintln!("{px:>3}px: {} glyphs, {} kerning pairs, ascent {ascent}, descent {descent}, line {height}", glyphs.len(), kerning.len());
+        sizes.push(Size { px, ascent: ascent as i16, descent: descent as i16, line_height: height as i16, bpp: args.bpp, glyphs, kerning });
+    }
+
+    let font = BitmapFont { sizes };
+    let bytes = font.encode();
+    BitmapFont::parse(&bytes).map_err(|e| format!("self-check failed: {e}"))?;
+    std::fs::write(&args.output, &bytes).map_err(|e| format!("writing {}: {e}", args.output))?;
+    eprintln!("wrote {} ({} KB)", args.output, bytes.len().div_ceil(1024));
+    Ok(())
+}
+
+/// Kerning in font units for every pair of kerned characters, found by shaping
+/// the pair and comparing with the two glyphs' plain advances.
+fn kerning_pairs(data: &[u8], chars: &[char], axes: &[([u8; 4], f32)]) -> Result<Vec<(char, char, i32)>, String> {
+    let mut face = rustybuzz::Face::from_slice(data, 0).ok_or("rustybuzz can't read the font")?;
+    let vars: Vec<rustybuzz::Variation> = axes
+        .iter()
+        .map(|(t, v)| rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(t), value: *v })
+        .collect();
+    face.set_variations(&vars);
+    let advance = |s: &str| -> Option<(usize, i32)> {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(s);
+        let out = rustybuzz::shape(&face, &[], buf);
+        Some((out.len(), out.glyph_positions().iter().map(|p| p.x_advance).sum()))
+    };
+    let kc: Vec<char> = chars.iter().copied().filter(|&c| kerned(c)).collect();
+    let single: Vec<i32> = kc.iter().map(|c| advance(&c.to_string()).map_or(0, |a| a.1)).collect();
+    let mut out = Vec::new();
+    for (i, &a) in kc.iter().enumerate() {
+        for (j, &b) in kc.iter().enumerate() {
+            let s: String = [a, b].iter().collect();
+            // Skip pairs that became a ligature (e.g. "fi"): not a kerning pair.
+            if let Some((2, w)) = advance(&s) {
+                let k = w - single[i] - single[j];
+                if k != 0 {
+                    out.push((a, b, k));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Pick a variable font's instance: each named axis gets its value (clamped to
+/// the axis range), the rest keep their defaults.
+fn set_axes(lib: &Library, face: &mut freetype::Face, axes: &[([u8; 4], f32)]) -> Result<(), String> {
+    use freetype::ffi;
+    let raw = face.raw_mut() as *mut ffi::FT_FaceRec;
+    let mut mm: *mut ffi::FT_MM_Var = std::ptr::null_mut();
+    // SAFETY: `raw` is a live face; FreeType allocates `mm`, which we free below.
+    if unsafe { ffi::FT_Get_MM_Var(raw, &mut mm) } != 0 || mm.is_null() {
+        return Err("--axes given, but this is not a variable font".into());
+    }
+    let result = (|| {
+        // SAFETY: FreeType filled `mm` with `num_axis` axes.
+        let list = unsafe { std::slice::from_raw_parts((*mm).axis, (*mm).num_axis as usize) };
+        let mut coords: Vec<ffi::FT_Fixed> = list.iter().map(|a| a.def).collect();
+        for (tag, value) in axes {
+            let want = u32::from_be_bytes(*tag) as ffi::FT_ULong;
+            let i = list.iter().position(|a| a.tag == want).ok_or_else(|| {
+                let have: Vec<String> = list.iter().map(|a| String::from_utf8_lossy(&(a.tag as u32).to_be_bytes()).into_owned()).collect();
+                format!("font has no {:?} axis (it has {})", String::from_utf8_lossy(tag), have.join(", "))
+            })?;
+            let a = &list[i];
+            coords[i] = ((*value as f64 * 65536.0) as ffi::FT_Fixed).clamp(a.minimum, a.maximum);
+            eprintln!("axis {}: {}", String::from_utf8_lossy(tag).trim(), coords[i] as f64 / 65536.0);
+        }
+        // SAFETY: `coords` has one entry per axis.
+        if unsafe { ffi::FT_Set_Var_Design_Coordinates(raw, coords.len() as u32, coords.as_ptr()) } != 0 {
+            return Err("FreeType refused the axis values".to_string());
+        }
+        Ok(())
+    })();
+    // SAFETY: `mm` came from FT_Get_MM_Var on this library.
+    unsafe { ffi::FT_Done_MM_Var(lib.raw(), mm) };
+    result
+}
+
+/// A glyph image in ink levels (0..=3), positioned like FreeType's bitmaps.
+#[derive(Clone)]
+struct Raster {
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    levels: Vec<u8>,
+}
+
+impl Raster {
+    fn from(bm: &freetype::Bitmap, left: i32, top: i32, mono: bool) -> Self {
+        let (width, height) = (bm.width() as usize, bm.rows() as usize);
+        let pitch = bm.pitch().unsigned_abs() as usize;
+        let buf = bm.buffer();
+        let mut levels = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let row = &buf[y * pitch..];
+            for x in 0..width {
+                levels.push(if mono {
+                    (row[x / 8] >> (7 - x % 8) & 1) * 3
+                } else {
+                    ((row[x] as u32 * 3 + 127) / 255) as u8
+                });
+            }
+        }
+        Self { left, top, width, height, levels }
+    }
+
+    fn get(&self, x: i32, y: i32) -> u8 {
+        let (cx, cy) = (x - self.left, self.top - y);
+        if cx < 0 || cy < 0 || cx as usize >= self.width || cy as usize >= self.height {
+            0
+        } else {
+            self.levels[cy as usize * self.width + cx as usize]
+        }
+    }
+
+    /// Crop empty borders, then pack rows at `bpp` bits per pixel, MSB first.
+    fn pack(&mut self, bpp: u8) -> (usize, usize, Vec<u8>) {
+        let ink = |x: usize, y: usize| self.levels[y * self.width + x] > 0;
+        let rows: Vec<usize> = (0..self.height).filter(|&y| (0..self.width).any(|x| ink(x, y))).collect();
+        let cols: Vec<usize> = (0..self.width).filter(|&x| (0..self.height).any(|y| ink(x, y))).collect();
+        let (Some(&y0), Some(&y1), Some(&x0), Some(&x1)) = (rows.first(), rows.last(), cols.first(), cols.last()) else {
+            *self = Self { left: 0, top: 0, width: 0, height: 0, levels: vec![] };
+            return (0, 0, vec![]);
+        };
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        let stride = (w * bpp as usize).div_ceil(8);
+        let mut bits = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let level = self.levels[(y + y0) * self.width + x + x0];
+                if bpp == 2 {
+                    bits[y * stride + x / 4] |= level << (6 - 2 * (x % 4));
+                } else if level >= 2 {
+                    bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        self.left += x0 as i32;
+        self.top -= y0 as i32;
+        (self.width, self.height) = (w, h);
+        (w, h, bits)
+    }
+}
+
+/// Combine the black-and-white rendering `m` with the anti-aliased `g`: pixels
+/// black in `m` stay black (3, or 2 where `g` is light), the rest get at most
+/// level 1 from `g`. So levels 2-3 are exactly `m`.
+fn merge(m: &Raster, g: &Raster) -> Raster {
+    let left = m.left.min(g.left);
+    let top = m.top.max(g.top);
+    let right = (m.left + m.width as i32).max(g.left + g.width as i32);
+    let bottom = (m.top - m.height as i32).min(g.top - g.height as i32);
+    let (width, height) = ((right - left).max(0) as usize, (top - bottom).max(0) as usize);
+    let mut levels = Vec::with_capacity(width * height);
+    for row in 0..height as i32 {
+        for col in 0..width as i32 {
+            let (x, y) = (left + col, top - row);
+            let (mv, gv) = (m.get(x, y), g.get(x, y));
+            levels.push(if mv == 3 { gv.max(2) } else { gv.min(1) });
+        }
+    }
+    Raster { left, top, width, height, levels }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raster(left: i32, top: i32, width: usize, levels: &[u8]) -> Raster {
+        Raster { left, top, width, height: levels.len() / width, levels: levels.to_vec() }
+    }
+
+    #[test]
+    fn merge_keeps_mono_black_and_softens_edges() {
+        let m = raster(1, 0, 2, &[3, 3]); // black at x=1,2
+        let g = raster(0, 0, 4, &[1, 3, 1, 2]); // gray from x=0..3
+        let r = merge(&m, &g);
+        assert_eq!((r.left, r.width), (0, 4));
+        assert_eq!(r.levels, [1, 3, 2, 1], "edges at most 1, black stays >= 2");
+    }
+
+    #[test]
+    fn pack_crops_and_packs_two_bits() {
+        let mut r = raster(0, 2, 3, &[0, 0, 0, 0, 3, 1, 0, 0, 0]);
+        let (w, h, bits) = r.pack(2);
+        assert_eq!((w, h, r.left, r.top), (2, 1, 1, 1));
+        assert_eq!(bits, [0b1101_0000], "levels 3, 1, then padding");
+        let mut r = raster(0, 0, 2, &[3, 1]);
+        assert_eq!(r.pack(1).2, [0b1000_0000], "1 bpp keeps levels 2-3");
+    }
+}

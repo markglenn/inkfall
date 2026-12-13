@@ -4,14 +4,13 @@
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use embedded_graphics::{
-    pixelcolor::BinaryColor,
     prelude::*,
     primitives::{Line as GLine, PrimitiveStyle, Rectangle, RoundedRectangle},
     text::{Baseline, Text},
 };
 
 use crate::{
-    display::{Framebuffer, HEIGHT, RefreshMode, RefreshPolicy, WIDTH},
+    display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::{Font, FontStyle},
     image::Gray,
     input::Event,
@@ -20,11 +19,15 @@ use crate::{
     text::{self, Layout, Line},
 };
 
-/// The three faces the UI uses. Loaded from the SD card's `fonts/` folder.
+/// The faces the UI uses, loaded from the SD card's `fonts/` folder. Book text
+/// styles are optional: without them, bold and italic fall back to `reader`.
 pub struct Fonts {
     pub ui: Font,
     pub ui_bold: Font,
     pub reader: Font,
+    pub reader_bold: Option<Font>,
+    pub reader_italic: Option<Font>,
+    pub reader_bold_italic: Option<Font>,
 }
 
 // Library screen geometry.
@@ -175,7 +178,7 @@ impl<S: Storage> App<S> {
     }
 
     pub fn render(&self, fb: &mut Framebuffer) {
-        let _ = fb.clear(BinaryColor::Off);
+        let _ = fb.clear(PAPER);
         match &self.screen {
             Screen::Library { selected } => self.render_library(fb, *selected),
             Screen::Detail { book } => self.render_detail(fb, &self.books[*book]),
@@ -201,7 +204,7 @@ impl<S: Storage> App<S> {
             if i == selected {
                 let r = Rectangle::new(Point::new(8, top + 4), Size::new(WIDTH - 16, (ROW_H - 8) as u32));
                 let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12))
-                    .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 3))
+                    .into_styled(PrimitiveStyle::with_stroke(INK, 3))
                     .draw(fb);
             } else if i + 1 != selected && i + 1 < self.books.len() && slot + 1 < per_page {
                 hline(fb, top + ROW_H - 1, SIDE, WIDTH as i32 - SIDE, 1);
@@ -232,7 +235,7 @@ impl<S: Storage> App<S> {
         let f = &self.fonts;
         let cx = WIDTH as i32 / 2;
         // "< Library" back link.
-        let chevron = PrimitiveStyle::with_stroke(BinaryColor::On, 3);
+        let chevron = PrimitiveStyle::with_stroke(INK, 3);
         let _ = GLine::new(Point::new(SIDE + 10, 22), Point::new(SIDE, 32)).into_styled(chevron).draw(fb);
         let _ = GLine::new(Point::new(SIDE, 32), Point::new(SIDE + 10, 42)).into_styled(chevron).draw(fb);
         draw_text(fb, "Library", Point::new(SIDE + 22, 32), f.ui.style(24), Baseline::Middle);
@@ -348,13 +351,13 @@ fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u
             let off = Point::new((bx.0 - g.width) as i32 / 2, 0);
             g.dither().draw(fb, at + off);
             let _ = Rectangle::new(at + off, Size::new(g.width, g.height))
-                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 1))
+                .into_styled(PrimitiveStyle::with_stroke(INK, 1))
                 .draw(fb);
         }
         None => {
             let r = Rectangle::new(at, Size::new(bx.0, bx.1));
             let _ = RoundedRectangle::with_equal_corners(r, Size::new(6, 6))
-                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                .into_styled(PrimitiveStyle::with_stroke(INK, 2))
                 .draw(fb);
             let st = font.style(if bx.0 < 100 { 16 } else { 22 });
             let w = st.measure(label);
@@ -365,13 +368,13 @@ fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u
 
 fn hline(fb: &mut Framebuffer, y: i32, x0: i32, x1: i32, thickness: u32) {
     let _ = GLine::new(Point::new(x0, y), Point::new(x1, y))
-        .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, thickness))
+        .into_styled(PrimitiveStyle::with_stroke(INK, thickness))
         .draw(fb);
 }
 
 /// 50% gray by checkerboard dither: the 1-bit panel's stand-in for a light tone.
 fn gray_fill(fb: &mut Framebuffer, r: Rectangle) {
-    let _ = fb.draw_iter(r.points().filter(|p| (p.x + p.y) % 2 == 0).map(|p| Pixel(p, BinaryColor::On)));
+    let _ = fb.draw_iter(r.points().filter(|p| (p.x + p.y) % 2 == 0).map(|p| Pixel(p, INK)));
 }
 
 /// Dithered track with a solid fill for `done` of `total`.
@@ -379,7 +382,7 @@ fn progress_bar(fb: &mut Framebuffer, r: Rectangle, (done, total): (usize, usize
     gray_fill(fb, r);
     let w = (r.size.width as usize * done.min(total) / total.max(1)) as u32;
     let _ = Rectangle::new(r.top_left, Size::new(w, r.size.height))
-        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .into_styled(PrimitiveStyle::with_fill(INK))
         .draw(fb);
 }
 
@@ -421,7 +424,7 @@ mod tests {
 
     fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
-        Fonts { ui: f(), ui_bold: f(), reader: f() }
+        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None }
     }
 
     fn app() -> App<Mem> {

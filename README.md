@@ -9,6 +9,7 @@ GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md).
 |---|---|---|
 | `crates/core` | `no_std` + `alloc` app: framebuffer, input, text layout, UI state machine | stock Rust |
 | `crates/epub` | `no_std` EPUB container reading: zip, OPF metadata/spine/cover, nav/NCX table of contents | stock Rust |
+| `crates/fontgen` | PC tool: TTF/OTF to hinted 1-bit bitmap font (`.ifnt`) via FreeType | stock Rust + system FreeType |
 | `crates/sim` | Desktop simulator (SDL2) running the same core; a folder plays the SD card | stock Rust |
 | `firmware/` | ESP32-S3 binary (esp-hal + embassy): hardware drivers + core | Espressif `esp` toolchain (`espup`) |
 
@@ -20,14 +21,34 @@ nothing else differs between them.
 ## Develop
 
 The simulator reads fonts from the card, as the device will:
-`sdcard/fonts/ui-regular.ttf`, `ui-bold.ttf` and `reader.ttf`. Any TTF/OTF
-works. For placeholders, copy the Liberation fonts (SIL OFL) from your system:
+`sdcard/fonts/reader`, `reader-bold`, `reader-italic`, `reader-bold-italic`
+(the three styles are optional), `ui-regular` and `ui-bold`. Each one is a
+`.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`.
+
+**Bitmap fonts (`.ifnt`)** are what Inkfall uses. `inkfall-fontgen` renders a
+font with FreeType's hinting at fixed sizes (16-40 px), in 2-bit grayscale whose
+black-and-white part is the crisp hinted rendering, so text stays sharp in fast
+1-bit refreshes and gets smooth edges in grayscale ones. To build them all, put
+the source fonts in `fonts-src/` (not in git; SIL OFL, from
+<https://github.com/google/fonts>: `Literata[opsz,wght].ttf`,
+`Literata-Italic[opsz,wght].ttf`, `AtkinsonHyperlegible-Regular.ttf`,
+`AtkinsonHyperlegible-Bold.ttf`) and run:
 
 ```sh
-cp /usr/share/fonts/liberation/LiberationSans-Regular.ttf sdcard/fonts/ui-regular.ttf
-cp /usr/share/fonts/liberation/LiberationSans-Bold.ttf    sdcard/fonts/ui-bold.ttf
-cp /usr/share/fonts/liberation/LiberationSerif-Regular.ttf sdcard/fonts/reader.ttf
+scripts/make-fonts.sh                    # Latin; add --charset all for Cyrillic and Greek
 ```
+
+For other fonts, run the tool directly; `--axes` picks a variable font's weight:
+
+```sh
+cargo run --release -p inkfall-fontgen -- MyFont.ttf sdcard/fonts/reader.ifnt --axes wght=500
+```
+
+Outline fonts still work without conversion (rendered unhinted by fontdue), but
+they look noticeably rougher.
+
+`cargo run -p inkfall-sim -- --bw` shows only the black-and-white part, the way
+a fast refresh draws the screen.
 
 ```sh
 cargo test --workspace                       # unit tests (layout, paging, refresh policy)

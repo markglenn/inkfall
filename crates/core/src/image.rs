@@ -3,13 +3,13 @@
 
 use alloc::{vec, vec::Vec};
 
-use embedded_graphics::{pixelcolor::BinaryColor, prelude::*};
+use embedded_graphics::prelude::*;
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{colorspace::ColorSpace, options::DecoderOptions},
 };
 
-use crate::display::Framebuffer;
+use crate::display::{Framebuffer, INK, PAPER};
 
 /// 8-bit grayscale, row-major, 0 = black, 255 = white.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +139,7 @@ impl Bitmap {
     /// what was underneath.
     pub fn draw(&self, fb: &mut Framebuffer, at: Point) {
         let pixels = (0..self.height).flat_map(move |y| {
-            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), BinaryColor::from(self.ink(x, y))))
+            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), if self.ink(x, y) { INK } else { PAPER }))
         });
         let _ = fb.draw_iter(pixels);
     }
