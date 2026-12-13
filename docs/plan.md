@@ -1,0 +1,138 @@
+# Inkfall plan
+
+The living plan for Inkfall: what's done, what's next and why, and the
+decisions that shape the work. Update it whenever a step lands or the order
+changes.
+
+**Goal:** our own e-reader firmware for the Xteink X4 Pro (ESP32-S3), in Rust.
+Build and test locally (simulator first, QEMU for firmware), and write to the
+device only when close to final, after a verified backup of the stock firmware.
+
+**Focus:** speed, rendering quality, design polish.
+**Design target:** `../mockup.png`, with four screens: cover/sleep, library,
+book detail, reader. The library tabs are placeholders.
+
+## Ground rules
+
+- **Never flash or read flash unprompted.** Flashing is gated on a verified
+  16 MiB stock backup (`firmware/scripts/backup-stock.sh`; the
+  `flash-guard.sh` runner enforces it). Xteink publishes no restore image.
+- **Simulator-first.** Everything above the drivers lives in `no_std` crates
+  (`core`, `epub`) that run unchanged in the simulator and on the device. Check
+  that `core` still builds for `xtensa-esp32s3-none-elf` after any change to it.
+- **Verify visually.** Take simulator screenshots (`--shot`, zoomed when judging
+  pixels) and look at them before calling rendering work done.
+- **Order matters:** anything that changes layout (hyphenation, CSS) comes
+  before the layout cache (step 3), because the cache stores layout results.
+
+## Done
+
+| Commit | What |
+|---|---|
+| `0176dc0` | Workspace scaffold; simulator; library and detail screens; EPUB container (zip, OPF, nav/NCX, covers); firmware skeleton (esp-hal 1.3 + embassy) running in QEMU; X4 Pro pin map; flash guard and backup scripts |
+| `9756485` | Hinted bitmap fonts (`inkfall-fontgen`, FreeType): 2-bit glyphs whose black/white part is the crisp hinted rendering; 4-level framebuffer as two planes; Literata (500/700, plus italics) and Atkinson Hyperlegible; even (whole-paragraph) line breaking |
+| `4b17c1f` | EPUB chapters in the reader: XHTML to styled blocks; mixed-font typesetting; headings, quotes, scene breaks; pages across spine documents; chapter number and percent footer; Start/Continue Reading |
+| `3df3673` | Overly loose justified lines are set ragged |
+| `c5f4193` | Hyphenation: Liang's algorithm, US English TeX patterns, trie; 1 em maximum word gap |
+
+Current numbers (Moby Dick, on the PC): 1,951 pages; whole-book layout takes
+~117 ms; page draw ~1.8 ms. Expect the ESP32-S3 to be roughly 20-50× slower.
+
+## Next steps
+
+### 1. CSS subset
+Publishers rely on CSS for front matter, poetry, letters and centred text.
+Gutenberg's header page currently gets paragraph indents it shouldn't.
+
+- Parse the stylesheets the chapter links to, plus `style=""` attributes.
+- Selectors: element, `.class`, `element.class`, `#id`, descendant. No specificity edge cases beyond that.
+- Properties: `text-align`, `text-indent` (including negative, for hanging
+  indents), `margin-left/right/top/bottom`, `font-style`, `font-weight`,
+  `font-size` (relative), `display: none`, `page-break-before/after`,
+  `font-variant: small-caps` (approximate with smaller caps).
+- Ignore everything else silently.
+- **Done when:** Gutenberg's header page renders as its CSS intends; a centred
+  poem and a hanging-indent list from a test EPUB look right; tests cover the
+  parser and each property.
+
+### 2. Layout cache (step 3 of the original plan)
+Lay out the book once, store it on the SD card, and use it for everything
+position-related.
+
+- Cache per book, keyed by file size/mtime plus layout settings (font files,
+  size, margins): page start positions (spine, block, line) for the whole book.
+- Use it for exact page numbers ("161 of 384 pages"), exact percent, instant
+  resume, and fast chapter turns (lay out only the needed document from its start).
+- Cache dithered covers and thumbnails too (no JPEG decode at boot).
+- Build in the background on first open; until it's ready, fall back to the
+  current size-based estimates.
+- **Done when:** reopening a book shows the right page with no relayout; the
+  detail page and footer show exact page counts; the library starts without decoding covers.
+
+### 3. Saved state
+- Reading position, favourites and settings written to the card (small files, written atomically).
+- "Time left" from measured reading speed (pages per minute, smoothed).
+- **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
+
+### 4. Faster drawing
+Do this before hardware bring-up; the device is much slower.
+
+- Blit glyph rows straight into the framebuffer planes instead of drawing
+  pixel by pixel through embedded-graphics; rotate once, per glyph row.
+- Draw the next page ahead of time, while the panel refreshes.
+- Measure in the simulator with a release build and per-frame timings.
+- **Done when:** page draw is several times faster in the simulator, with identical output (test compares framebuffers).
+
+### 5. Design polish
+- Icons (a small icon font or hand-made bitmaps): back chevron, bookmark, battery, nav.
+- Library: battery %, placeholder tabs, bottom nav, spacing as in the mockup.
+- Detail page: page count ("161 of 384 pages", needs step 2), "Add to Favorites".
+- Reader footer: time left (needs step 3).
+- Cover/sleep screen: full-screen dithered cover.
+- Settings: font size (9 sizes exist), margins, line spacing, refresh frequency.
+- **Done when:** each screen matches the mockup side by side.
+
+### 6. Typography details
+- Inline images (JPEG via the existing decoder, plus PNG); full-page images.
+- Ligatures (fi, fl) when the font has them; small caps.
+- No widowed last lines; keep punctuation off the start of a line.
+- Hyphenation for the plain-text reader; more languages (pattern files only).
+
+### 7. Firmware bring-up (QEMU where possible)
+- PSRAM as the main heap.
+- Display: SPI driver, controller detection (SSD1677 / UC8179 / UC8279 via
+  VER 0x70), full and fast refresh, then the grayscale pass using the gray plane.
+- Buttons, GT911 touch, SDMMC card with the GPIO5 power sequence, battery gauge.
+- Optional: framebuffer over serial, so QEMU runs can be viewed.
+
+### 8. First flash
+- Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
+- Flash; fix rotation, touch axes and refresh timing on real hardware.
+- Verify the grayscale pass on the real panel (text falls back to crisp 1-bit if not).
+
+### 9. Power
+- Deep sleep with button wake; sleep screen.
+- Measure and tune battery life.
+
+## Decisions
+
+- **Rust, `no_std` core**, shared by the simulator and firmware. The firmware
+  uses esp-hal 1.3, embassy and the `esp` toolchain. The workspace excludes `firmware/`.
+- **Our own EPUB renderer** (a subset of HTML/CSS) rather than porting a browser engine.
+- **Fonts are pre-rendered bitmaps** (`.ifnt`), made on the PC by
+  `inkfall-fontgen` with FreeType hinting, at fixed sizes (16-40 px). Outline
+  TTF is only a fallback. Rebuild with `scripts/make-fonts.sh` from `fonts-src/`.
+- **Literata 500 for reading** (2 px stems at 24 px), auto-hinted; Atkinson
+  Hyperlegible for the UI. Both SIL OFL.
+- **2-bit glyphs:** levels 2-3 are exactly the hinted black/white rendering, so
+  fast 1-bit refreshes stay crisp; levels 1-2 only add soft edges for grayscale refreshes.
+- **Layout:** whole-paragraph line breaking (TeX-like, squared slack plus
+  hyphen penalty), 1 em maximum word gap, Liang hyphenation for English.
+- **Generated or third-party files stay out of git:** books, `.ifnt`, `fonts-src/`, backups.
+
+## Open questions
+
+- Grayscale refresh on each controller variant: how many passes, how long, and whether it ghosts.
+- Rotation direction of the framebuffer (`display.rs` `to_native`): unverified.
+- What the library tabs should become (placeholders for now).
+- Getting books onto the card: USB through the pogo dongle, or Wi-Fi upload?

@@ -1,7 +1,7 @@
 # Inkfall
 
 E-reader firmware in Rust for the **Xteink X4 Pro** (ESP32-S3, 800x480 e-paper,
-GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md).
+GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). Roadmap and status: [docs/plan.md](docs/plan.md).
 
 ## Layout
 
