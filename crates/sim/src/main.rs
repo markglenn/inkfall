@@ -5,6 +5,7 @@
 //!   cargo run -p inkfall-sim -- --sd ~/books
 //!   cargo run -p inkfall-sim -- --keys next,power,next --shot out.png   # headless
 //!   cargo run -p inkfall-sim -- --bw    # black/white only, as a fast refresh shows it
+//!   cargo run -p inkfall-sim -- --keys ... --turn-secs 40   # headless, 40 s between keys (reading speed)
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
 //! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
@@ -215,6 +216,8 @@ fn main() -> ExitCode {
     let mut keys: Option<Vec<Event>> = None;
     let mut shot: Option<PathBuf> = None;
     let mut bw_only = false;
+    // Headless: simulated seconds between keys (else the real clock).
+    let mut turn_secs: Option<u64> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -222,13 +225,14 @@ fn main() -> ExitCode {
             match a.as_str() {
                 "--sd" => sd = args.next().ok_or("--sd needs a path")?.into(),
                 "--bw" => bw_only = true,
+                "--turn-secs" => turn_secs = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--turn-secs needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--keys" => {
                     let list = args.next().ok_or("--keys needs a list")?;
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--shot out.png] [--bw]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--shot out.png] [--bw]");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -249,6 +253,7 @@ fn main() -> ExitCode {
         }
     };
     let headless = keys.is_some() || shot.is_some();
+    let clock = Instant::now();
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
     eprintln!("library ready in {:?}", t.elapsed());
@@ -298,7 +303,11 @@ fn main() -> ExitCode {
         if busy {
             eprintln!("page counts built in {:?}", t.elapsed());
         }
-        for ev in keys.unwrap_or_default() {
+        for (i, ev) in keys.unwrap_or_default().into_iter().enumerate() {
+            app.set_time(match turn_secs {
+                Some(s) => i as u64 * s * 1000,
+                None => clock.elapsed().as_millis() as u64,
+            });
             step(&mut app, &mut fb, &mut spare, &mut panel, ev);
         }
         if let Some(path) = shot {
@@ -331,6 +340,7 @@ fn main() -> ExitCode {
                 _ => None,
             };
             if let Some(ev) = ev {
+                app.set_time(clock.elapsed().as_millis() as u64);
                 step(&mut app, &mut fb, &mut spare, &mut panel, ev);
             }
         }
