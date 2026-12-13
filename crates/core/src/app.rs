@@ -2,7 +2,7 @@
 //! (and how) to repaint, then render into a framebuffer.
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::String,
     vec::Vec,
@@ -141,6 +141,42 @@ struct Progress {
     page: Option<(usize, usize)>,
 }
 
+impl Progress {
+    const MAGIC: &[u8; 4] = b"IKRD";
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = cache::Writer::state(Self::MAGIC);
+        match self.spot {
+            Spot::Page(p) => {
+                w.u8(0);
+                w.u32(p as u32);
+            }
+            Spot::Epub(p) => {
+                w.u8(1);
+                w.u32(p.spine as u32);
+                w.u32(p.block as u32);
+            }
+        }
+        w.u8(self.percent);
+        let (n, t) = self.page.unwrap_or((0, 0));
+        w.u32(n as u32);
+        w.u32(t as u32);
+        w.0
+    }
+
+    fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = cache::Reader::state(data, Self::MAGIC)?;
+        let spot = match r.u8()? {
+            0 => Spot::Page(r.u32()? as usize),
+            1 => Spot::Epub(Position { spine: r.u32()? as usize, block: r.u32()? as usize }),
+            _ => return None,
+        };
+        let percent = r.u8()?.min(100);
+        let (n, t) = (r.u32()? as usize, r.u32()? as usize);
+        r.done().then_some(Self { spot, percent, page: (t > 0).then_some((n, t)) })
+    }
+}
+
 pub struct App<S: Storage> {
     storage: S,
     fonts: Fonts,
@@ -149,8 +185,9 @@ pub struct App<S: Storage> {
     screen: Screen<S::File>,
     policy: RefreshPolicy,
     /// Where each book (by file) was left, for resuming and library progress.
-    /// In memory only for now.
     progress: BTreeMap<String, Progress>,
+    /// Books whose progress changed since it was last written to the card.
+    unsaved: BTreeSet<String>,
     /// Page counts per document, by book file (from the cache or built here).
     pages: BTreeMap<String, Vec<u32>>,
     /// Books still needing page counts, next first; and the one in progress.
@@ -168,7 +205,11 @@ impl<S: Storage> App<S> {
         let layout = layout_fingerprint(&fonts);
         let mut pages = BTreeMap::new();
         let mut queue = VecDeque::new();
+        let mut progress = BTreeMap::new();
         for (i, b) in books.iter().enumerate() {
+            if let Some(p) = storage.read_cache(&cache::key(&b.file, "read")).and_then(|d| Progress::decode(&d)) {
+                progress.insert(b.file.clone(), p);
+            }
             if b.kind != Kind::Epub || b.problem.is_some() {
                 continue;
             }
@@ -190,7 +231,8 @@ impl<S: Storage> App<S> {
             books,
             screen: Screen::Library { selected: 0 },
             policy: RefreshPolicy::new(10),
-            progress: BTreeMap::new(),
+            progress,
+            unsaved: BTreeSet::new(),
             pages,
             queue,
             job: None,
@@ -201,7 +243,10 @@ impl<S: Storage> App<S> {
 
     /// Is background work (page counting) still pending?
     pub fn busy(&self) -> bool {
-        self.job.is_some() || !self.queue.is_empty() || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
+        self.job.is_some()
+            || !self.queue.is_empty()
+            || !self.unsaved.is_empty()
+            || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
     }
 
     /// Draw the screen the next page turn will show into `spare`, while the
@@ -239,7 +284,12 @@ impl<S: Storage> App<S> {
     /// book being counted. Call when idle. Returns a refresh if what's on
     /// screen changed (page numbers became exact).
     pub fn tick(&mut self) -> Option<RefreshMode> {
-        // Reading comes first: lay out the next document before it's needed.
+        // Save where the reader is first: one small write.
+        if !self.unsaved.is_empty() {
+            self.save_progress();
+            return None;
+        }
+        // Then reading: lay out the next document before it's needed.
         if let Screen::Epub { reader, .. } = &mut self.screen
             && reader.wants_look_ahead()
         {
@@ -346,8 +396,8 @@ impl<S: Storage> App<S> {
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
                     Event::Home | Event::Power => {
                         let b = *book;
-                        let p = Progress { spot: Spot::Epub(reader.position()), percent: reader.percent(), page: reader.page_number() };
-                        self.progress.insert(self.books[b].file.clone(), p);
+                        self.note_progress();
+                        self.save_progress();
                         let mode = self.go_detail(b);
                         return Some(self.policy.decide(mode));
                     }
@@ -367,9 +417,9 @@ impl<S: Storage> App<S> {
                     // Tap zones: left third back, rest forward.
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
                     Event::Home | Event::Power => {
-                        let (b, p) = (*book, *page);
-                        let pr = Progress { spot: Spot::Page(p), percent: percent(p, pages) as u8, page: Some((p + 1, pages)) };
-                        self.progress.insert(self.books[b].file.clone(), pr);
+                        let b = *book;
+                        self.note_progress();
+                        self.save_progress();
                         let mode = self.go_library(b);
                         return Some(self.policy.decide(mode));
                     }
@@ -382,7 +432,40 @@ impl<S: Storage> App<S> {
                 RefreshMode::Fast
             }
         };
+        self.note_progress();
         Some(self.policy.decide(requested))
+    }
+
+    /// Where the open book is now, if one is open.
+    fn current_progress(&self) -> Option<(usize, Progress)> {
+        match &self.screen {
+            Screen::Epub { book, reader } => Some((*book, Progress { spot: Spot::Epub(reader.position()), percent: reader.percent(), page: reader.page_number() })),
+            Screen::Reader { book, lines, page, .. } => {
+                let pages = page_count(lines.len());
+                Some((*book, Progress { spot: Spot::Page(*page), percent: percent(*page, pages) as u8, page: Some((page + 1, pages)) }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Remember where the open book is; it's written to the card when idle
+    /// (or on leaving the book).
+    fn note_progress(&mut self) {
+        let Some((b, p)) = self.current_progress() else { return };
+        let file = &self.books[b].file;
+        if self.progress.get(file) != Some(&p) {
+            self.progress.insert(file.clone(), p);
+            self.unsaved.insert(file.clone());
+        }
+    }
+
+    /// Write every changed position to the card.
+    fn save_progress(&mut self) {
+        while let Some(file) = self.unsaved.pop_first() {
+            if let Some(p) = self.progress.get(&file) {
+                self.storage.write_cache(&cache::key(&file, "read"), &p.encode());
+            }
+        }
     }
 
     fn go_library(&mut self, selected: usize) -> RefreshMode {
@@ -735,7 +818,12 @@ mod tests {
     use crate::font::tests::TEST_FONT;
     use alloc::{borrow::ToOwned, vec};
 
-    struct Mem(Vec<(String, Vec<u8>)>);
+    /// Books in memory, and an `.inkfall/` folder shared between apps (a
+    /// restart is a new app on the same card).
+    struct Mem(Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>);
+    fn mem(books: Vec<(String, Vec<u8>)>) -> Mem {
+        Mem(books, Default::default())
+    }
     impl Storage for Mem {
         type File = Vec<u8>;
         fn list_books(&mut self) -> Vec<String> {
@@ -747,6 +835,12 @@ mod tests {
         fn open(&mut self, name: &str) -> Option<Vec<u8>> {
             self.read(name)
         }
+        fn read_cache(&mut self, key: &str) -> Option<Vec<u8>> {
+            self.1.borrow().get(key).cloned()
+        }
+        fn write_cache(&mut self, key: &str, data: &[u8]) {
+            self.1.borrow_mut().insert(key.to_owned(), data.to_vec());
+        }
     }
 
     fn fonts() -> Fonts {
@@ -757,7 +851,7 @@ mod tests {
     fn app() -> App<Mem> {
         let long = "word ".repeat(40 * ROWS * 3); // several pages
         App::new(
-            Mem(vec![
+            mem(vec![
                 ("a.txt".to_owned(), b"short".to_vec()),
                 ("b.txt".to_owned(), long.into_bytes()),
                 ("broken.epub".to_owned(), b"not a zip".to_vec()),
@@ -790,6 +884,53 @@ mod tests {
         a.handle(Event::Home);
         a.handle(Event::Power);
         assert!(matches!(a.screen, Screen::Reader { page: 2, .. }));
+    }
+
+    /// A restart: a new app on the same card.
+    fn restart(a: App<Mem>) -> App<Mem> {
+        let s = a.storage;
+        App::new(Mem(s.0, s.1), fonts())
+    }
+
+    #[test]
+    fn positions_survive_a_restart() {
+        let mut a = app();
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Home); // leaving writes at once
+        let mut a = restart(a);
+        assert_eq!(a.progress.get("b.txt").map(|p| (p.spot, p.page.map(|(n, _)| n))), Some((Spot::Page(2), Some(3))));
+        assert!(!a.busy(), "nothing left to write");
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Reader { page: 2, .. }), "resumed");
+        // A page turn is written in idle time: a power cut loses nothing.
+        a.handle(Event::Next);
+        assert!(a.busy());
+        while a.busy() {
+            a.tick();
+        }
+        let a = restart(a);
+        assert_eq!(a.progress.get("b.txt").map(|p| p.spot), Some(Spot::Page(3)));
+        assert_eq!(a.progress.get("a.txt"), None, "never opened: still new");
+    }
+
+    #[test]
+    fn progress_records_round_trip_and_reject_garbage() {
+        let ps = [
+            Progress { spot: Spot::Page(7), percent: 12, page: Some((8, 60)) },
+            Progress { spot: Spot::Epub(Position { spine: 3, block: 41 }), percent: 55, page: None },
+        ];
+        for p in ps {
+            let d = p.encode();
+            assert_eq!(Progress::decode(&d), Some(p));
+            assert_eq!(Progress::decode(&d[..d.len() - 1]), None, "truncated");
+            assert_eq!(Progress::decode(&[d.as_slice(), &[0]].concat()), None, "trailing bytes");
+        }
+        assert_eq!(Progress::decode(b"IKPGjunk"), None, "another record");
+        assert_eq!(Progress::decode(b""), None);
     }
 
     #[test]
@@ -826,7 +967,7 @@ mod tests {
         let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
             return;
         };
-        let mut a = App::new(Mem(vec![("a.txt".to_owned(), b"x".to_vec()), ("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        let mut a = App::new(mem(vec![("a.txt".to_owned(), b"x".to_vec()), ("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
         assert!(a.busy(), "the EPUB needs counting");
         a.handle(Event::Next);
         a.handle(Event::Power); // detail page
@@ -853,7 +994,7 @@ mod tests {
         let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
             return;
         };
-        let mut a = App::new(Mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        let mut a = App::new(mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
         a.handle(Event::Power);
         a.handle(Event::Power);
         let (mut fb, mut spare) = (alloc::boxed::Box::new(Framebuffer::new()), alloc::boxed::Box::new(Framebuffer::new()));
@@ -896,7 +1037,7 @@ mod tests {
     fn app_render_speed() {
         let Some(fonts) = crate::reader::speed::sd_fonts() else { return };
         let Some(path) = crate::reader::speed::sd_books().into_iter().next() else { return };
-        let mut a = App::new(Mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts);
+        let mut a = App::new(mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts);
         while a.busy() {
             a.tick();
         }
