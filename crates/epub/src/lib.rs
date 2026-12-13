@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod content;
+pub mod css;
 mod opf;
 mod path;
 mod toc;
@@ -66,6 +67,8 @@ pub struct Book<S> {
     zip: Zip<S>,
     pub package: Package,
     pub toc: Vec<TocEntry>,
+    /// Parsed stylesheets by archive path (books share one or two across all chapters).
+    sheets: Vec<(String, css::Stylesheet)>,
 }
 
 impl<S: Source> Book<S> {
@@ -76,7 +79,7 @@ impl<S: Source> Book<S> {
         let opf_bytes = zip.read(&opf_path)?;
         let package = Package::parse(&String::from_utf8_lossy(&opf_bytes), &opf_path);
         let toc = toc::load(&mut zip, &package);
-        Ok(Self { zip, package, toc })
+        Ok(Self { zip, package, toc, sheets: Vec::new() })
     }
 
     /// Raw (decompressed) bytes of a file in the archive, by resolved path.
@@ -93,7 +96,20 @@ impl<S: Source> Book<S> {
     pub fn chapter(&mut self, i: usize) -> Result<Chapter, Error> {
         let path = self.package.spine.get(i).ok_or(Error::Corrupt("spine index out of range"))?.clone();
         let bytes = self.zip.read(&path)?;
-        Ok(Chapter::parse(&String::from_utf8_lossy(&bytes), path::dir_of(&path)))
+        let xhtml = String::from_utf8_lossy(&bytes);
+        let dir = path::dir_of(&path);
+        let mut sheet = css::Stylesheet::default();
+        for link in content::stylesheet_links(&xhtml, dir) {
+            if !self.sheets.iter().any(|(p, _)| *p == link) {
+                // A missing or unreadable stylesheet just means no styles from it.
+                let parsed = self.zip.read(&link).map(|b| css::Stylesheet::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+                self.sheets.push((link.clone(), parsed));
+            }
+            if let Some((_, s)) = self.sheets.iter().find(|(p, _)| *p == link) {
+                sheet.extend(s);
+            }
+        }
+        Ok(Chapter::parse_styled(&xhtml, dir, &sheet))
     }
 
     /// Uncompressed size of each spine document: a cheap stand-in for how much
