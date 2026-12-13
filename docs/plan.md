@@ -112,7 +112,7 @@ Do this before hardware bring-up; the device is much slower.
 - **Done when:** each screen matches the mockup side by side.
 
 ### 6. Typography details
-- Inline images (JPEG via the existing decoder, plus PNG); full-page images.
+- Inline images: JPEG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next). Still open: PNG and GIF (a placeholder for now).
 - Ligatures (fi, fl) when the font has them; small caps.
 - No widowed last lines; keep punctuation off the start of a line.
 - Hyphenation for the plain-text reader; more languages (pattern files only).
