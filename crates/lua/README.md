@@ -29,7 +29,7 @@ lua.exec("print(twice(21))", "hello")?;
 | `csrc/lua_nostd_user.h` | Pulled in through `LUA_USER_H`: sends output and seeding to Rust |
 | `csrc/lua_nostd.c` | C glue: callback trampoline, traceback handler, text-only `load` |
 | `src/sys.rs` | Raw C API, written by hand (only what is used) |
-| `src/lib.rs` | Safe layer: `Lua`, `Call`, `Value`, `Error`, `Libs` |
+| `src/lib.rs` | Safe layer: `Lua`, `Call`, `Value`, `Table` (deep copies both ways), `Error`, `Libs` |
 
 ## What it guarantees
 

@@ -151,6 +151,7 @@ unsafe extern "C" {
 
     // Misc
     pub fn lua_error(L: *mut lua_State) -> c_int;
+    pub fn lua_next(L: *mut lua_State, idx: c_int) -> c_int;
 
     // Auxiliary library
     pub fn luaL_loadbufferx(

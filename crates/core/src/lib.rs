@@ -19,3 +19,7 @@ pub mod reader;
 pub mod storage;
 pub mod text;
 pub mod typeset;
+pub mod ui;
+
+/// The Lua bindings the UI scripts run on (for `set_output` and the like).
+pub use lua_nostd as lua;

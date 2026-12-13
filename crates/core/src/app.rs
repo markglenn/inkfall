@@ -3,30 +3,30 @@
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    format,
+    rc::Rc,
     string::String,
     vec::Vec,
 };
+use core::cell::RefCell;
 
-use embedded_graphics::{
-    prelude::*,
-    primitives::{Line as GLine, PrimitiveStyle, Rectangle, RoundedRectangle},
-    text::Baseline,
-};
+use embedded_graphics::{prelude::*, primitives::Rectangle, text::Baseline};
+use lua_nostd::{Integer, Table};
 
 use crate::{
     cache,
-    display::{Framebuffer, HEIGHT, INK, PAPER, RefreshMode, RefreshPolicy, WIDTH},
-    font::{Font, FontStyle},
+    display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
+    font::Font,
     hyphen::Hyphenator,
-    icons::{self, Icon},
-    image::Gray,
     input::Event,
-    library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
+    library::{self, BookInfo, Kind},
     reader::{self, EpubReader, PageBox, PageCounts, Position},
     storage::Storage,
     text::{self, Layout, Line},
     typeset::Faces,
+    ui::{
+        self, Ctx, Edges, FontId, Node,
+        script::{Origin, Ui},
+    },
 };
 use inkfall_epub::{content::Style, css::Family};
 
@@ -84,17 +84,6 @@ impl Faces for Typeset<'_> {
     }
 }
 
-// Library screen geometry: header, tabs, list, bottom bar.
-const SIDE: i32 = 24;
-const TABS_TOP: i32 = 76;
-const TABS_H: i32 = 44;
-const LIST_TOP: i32 = TABS_TOP + TABS_H + 14;
-const NAV_H: i32 = 104;
-const ROW_H: i32 = 112;
-const ROWS_PER_PAGE: usize = ((HEIGHT as i32 - NAV_H - LIST_TOP) / ROW_H) as usize;
-const THUMB_X: i32 = SIDE + 8;
-const TEXT_X: i32 = THUMB_X + THUMB_BOX.0 as i32 + 18;
-
 /// The library's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -108,12 +97,17 @@ pub enum Tab {
 impl Tab {
     const ALL: [Tab; 3] = [Tab::Library, Tab::Reading, Tab::Favorites];
 
-    fn label(self) -> &'static str {
+    /// The name the UI scripts use.
+    fn name(self) -> &'static str {
         match self {
-            Tab::Library => "Library",
-            Tab::Reading => "Reading",
-            Tab::Favorites => "Favorites",
+            Tab::Library => "library",
+            Tab::Reading => "reading",
+            Tab::Favorites => "favorites",
         }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
     }
 
     fn next(self) -> Self {
@@ -124,17 +118,6 @@ impl Tab {
         }
     }
 }
-
-/// Horizontal extent of tab `k`: thirds of the width inside the margins.
-fn tab_span(k: usize) -> (i32, i32) {
-    let w = (WIDTH as i32 - 2 * SIDE) / Tab::ALL.len() as i32;
-    (SIDE + w * k as i32, SIDE + w * (k as i32 + 1))
-}
-
-// Detail screen geometry.
-const BACK_H: i32 = 64;
-const BUTTON_H: i32 = 60;
-const BUTTON_TOP: i32 = HEIGHT as i32 - BUTTON_H - 36;
 
 // Reader geometry.
 const READER_PX: u16 = 24;
@@ -246,17 +229,13 @@ impl Speed {
         self.samples = self.samples.saturating_add(1);
     }
 
-    /// "1h 17m left" for `pages` more pages, once there's enough to go on.
-    fn time_left(&self, pages: usize) -> Option<String> {
+    /// Minutes to read `pages` more pages (rounded up), once there's
+    /// enough to go on. The footer script words it.
+    fn minutes_left(&self, pages: usize) -> Option<u64> {
         if self.samples < Self::SHOWN_AFTER || pages == 0 {
             return None;
         }
-        let min = (pages as u64 * self.ms_per_page as u64).div_ceil(60_000);
-        Some(match (min / 60, min % 60) {
-            (0, m) => format!("{m}m left"),
-            (h, 0) => format!("{h}h left"),
-            (h, m) => format!("{h}h {m}m left"),
-        })
+        Some((pages as u64 * self.ms_per_page as u64).div_ceil(60_000))
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -275,7 +254,9 @@ impl Speed {
 
 pub struct App<S: Storage> {
     storage: S,
-    fonts: Fonts,
+    fonts: Rc<Fonts>,
+    /// The screens' scripts, or why they couldn't be loaded.
+    ui: RefCell<Result<Ui, String>>,
     hyph: Hyphenator,
     books: Vec<BookInfo>,
     screen: Screen<S::File>,
@@ -313,6 +294,13 @@ impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
         let books = library::scan(&mut storage);
         let layout = layout_fingerprint(&fonts);
+        let fonts = Rc::new(fonts);
+        // Screens from the card replace the built-in ones, if they load.
+        let ui = storage
+            .read(UI_OVERRIDE)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|src| Ui::load(fonts.clone(), &src, UI_OVERRIDE, Origin::Card).ok())
+            .map_or_else(|| Ui::builtin(fonts.clone()), Ok);
         let mut pages = BTreeMap::new();
         let mut queue = VecDeque::new();
         let mut progress = BTreeMap::new();
@@ -338,6 +326,7 @@ impl<S: Storage> App<S> {
         Self {
             storage,
             fonts,
+            ui: RefCell::new(ui),
             hyph: Hyphenator::english(),
             books,
             screen: Screen::Library { selected: 0 },
@@ -380,7 +369,7 @@ impl<S: Storage> App<S> {
             return false;
         }
         let _ = spare.clear(PAPER);
-        if !reader.render_next(spare, &self.fonts) {
+        if !reader.render_next(spare, &*self.fonts) {
             return false;
         }
         if let Some(f) = reader.next_footer() {
@@ -500,20 +489,16 @@ impl<S: Storage> App<S> {
             Event::Power => self.activate(shelf[pos?]),
             // Home steps through the tabs.
             Event::Home => self.switch_tab(self.tab.next(), selected),
+            // What was tapped is whatever the screen's script put there.
             Event::Tap { x, y } => {
-                let (x, y) = (x as i32, y as i32);
-                if (TABS_TOP..TABS_TOP + TABS_H).contains(&y) {
-                    let k = Tab::ALL.iter().enumerate().position(|(k, _)| (tab_span(k).0..tab_span(k).1).contains(&x))?;
-                    return self.switch_tab(Tab::ALL[k], selected);
+                let action = self.tap_action(x, y)?;
+                if let Some(tab) = action.strip_prefix("tab:") {
+                    return self.switch_tab(Tab::from_name(tab)?, selected);
                 }
-                // Check before dividing: integer division rounds toward
-                // zero, so a tap just above the list would land on row 0.
-                if y < LIST_TOP || y >= HEIGHT as i32 - NAV_H {
-                    return None; // the bottom bar's other screens don't exist yet
+                let i: usize = action.strip_prefix("book:")?.parse().ok()?;
+                if i >= self.books.len() {
+                    return None;
                 }
-                let row = ((y - LIST_TOP) / ROW_H) as usize;
-                let first = pos.unwrap_or(0) / ROWS_PER_PAGE * ROWS_PER_PAGE;
-                let i = *shelf.get(first + row).filter(|_| row < ROWS_PER_PAGE)?;
                 self.activate(i)
             }
             _ => None,
@@ -554,9 +539,12 @@ impl<S: Storage> App<S> {
                 let b = *book;
                 match ev {
                     Event::Home => self.go_library(b),
-                    Event::Tap { y, .. } if (y as i32) < BACK_H => self.go_library(b),
                     Event::Power => self.open_epub(b)?,
-                    Event::Tap { y, .. } if (BUTTON_TOP..BUTTON_TOP + BUTTON_H).contains(&(y as i32)) => self.open_epub(b)?,
+                    Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                        "back" => self.go_library(b),
+                        "read" => self.open_epub(b)?,
+                        _ => return None,
+                    },
                     _ => return None,
                 }
             }
@@ -590,7 +578,7 @@ impl<S: Storage> App<S> {
                 // showed the old one, so redraw it if the text changed.
                 if reader.key().0 != document && self.shown_speed != self.speed {
                     let left = reader.footer().page.map(|(n, t)| t - n);
-                    if left.and_then(|l| self.shown_speed.time_left(l)) != left.and_then(|l| self.speed.time_left(l)) {
+                    if left.and_then(|l| self.shown_speed.minutes_left(l)) != left.and_then(|l| self.speed.minutes_left(l)) {
                         self.ahead = None;
                     }
                     self.shown_speed = self.speed;
@@ -720,197 +708,134 @@ impl<S: Storage> App<S> {
     pub fn render(&self, fb: &mut Framebuffer) {
         let _ = fb.clear(PAPER);
         match &self.screen {
-            Screen::Library { selected } => self.render_library(fb, *selected),
-            Screen::Detail { book } => self.render_detail(fb, &self.books[*book]),
+            Screen::Library { selected } => self.draw_screen(fb, "library", self.library_state(*selected)),
+            Screen::Detail { book } => self.draw_screen(fb, "detail", self.detail_state(*book)),
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
         }
     }
 
-    fn render_library(&self, fb: &mut Framebuffer, selected: usize) {
-        let f = &self.fonts;
-        draw_text(fb, "Inkfall", Point::new(SIDE, 16), f.ui_bold.style(40), Baseline::Top);
-        self.render_battery(fb, 38);
+    /// Replace the screens with `source` (the simulator's hot reload). If it
+    /// doesn't load, its error is what the screen shows until the next load.
+    pub fn load_ui(&mut self, source: &str, name: &str) -> Result<(), String> {
+        let ui = Ui::load(self.fonts.clone(), source, name, Origin::Dev);
+        let result = ui.as_ref().map(|_| ()).map_err(String::clone);
+        *self.ui.borrow_mut() = ui;
+        result
+    }
 
-        // Tabs: the selected one white on a black pill.
-        for (k, tab) in Tab::ALL.iter().enumerate() {
-            let (x0, x1) = tab_span(k);
-            let cx = (x0 + x1) / 2;
-            let style = if *tab == self.tab { f.ui_bold.style(24).with_color(PAPER) } else { f.ui.style(24) };
-            let w = style.measure(tab.label());
-            if *tab == self.tab {
-                let r = Rectangle::new(Point::new(cx - w / 2 - 18, TABS_TOP), Size::new((w + 36) as u32, TABS_H as u32));
-                let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12)).into_styled(PrimitiveStyle::with_fill(INK)).draw(fb);
+    /// Bytes the UI scripts are using.
+    pub fn ui_memory(&self) -> usize {
+        self.ui.borrow().as_ref().map_or(0, Ui::memory_used)
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx { fonts: &self.fonts, books: &self.books }
+    }
+
+    /// The script's tree for `name`, laid out on the whole screen. Screens
+    /// from the card that fail give way to the built-in ones.
+    fn screen_tree(&self, name: &str, state: Table) -> Result<Node, String> {
+        let mut slot = self.ui.borrow_mut();
+        let built = match slot.as_mut() {
+            Ok(ui) => ui.build(name, state.clone()),
+            Err(e) => Err(e.clone()),
+        };
+        let mut tree = match built {
+            Err(_) if matches!(slot.as_ref(), Ok(ui) if ui.origin() == Origin::Card) => {
+                *slot = Ui::builtin(self.fonts.clone());
+                slot.as_mut().map_err(|e| e.clone())?.build(name, state)?
             }
-            draw_text(fb, tab.label(), Point::new(cx - w / 2, TABS_TOP + TABS_H / 2), style, Baseline::Middle);
-        }
-        hline(fb, LIST_TOP - 6, 0, WIDTH as i32, 1);
-        self.render_nav(fb);
+            other => other?,
+        };
+        tree.layout(&self.ctx(), Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
+        Ok(tree)
+    }
 
+    /// Draw the script screen `name` (over what's there), or its error.
+    fn draw_screen(&self, fb: &mut Framebuffer, name: &str, state: Table) {
+        match self.screen_tree(name, state) {
+            Ok(tree) => tree.draw(fb, &self.ctx()),
+            Err(e) => draw_error(fb, &self.fonts, &e),
+        }
+    }
+
+    /// What the node under a tap on the current screen means, if anything.
+    fn tap_action(&self, x: u16, y: u16) -> Option<String> {
+        let tree = match &self.screen {
+            Screen::Library { selected } => self.screen_tree("library", self.library_state(*selected)),
+            Screen::Detail { book } => self.screen_tree("detail", self.detail_state(*book)),
+            _ => return None,
+        };
+        tree.ok()?.hit(x as i32, y as i32).map(String::from)
+    }
+
+    /// A book as the scripts see it. `index` is what `cover{book=}` and
+    /// `tap = "book:<index>"` take.
+    fn book_state(&self, i: usize) -> Table {
+        let b = &self.books[i];
+        let mut t = Table::new();
+        t.set("index", i as Integer)
+            .set("title", b.title.as_str())
+            .set("author", b.author.as_deref())
+            .set("problem", b.problem.as_deref())
+            .set("kind", if b.kind == Kind::Text { "text" } else { "epub" })
+            .set("chapters", b.chapters as Integer)
+            .set("description", b.description.as_deref())
+            .set("percent", self.progress.get(&b.file).map(|p| p.percent as Integer));
+        t
+    }
+
+    fn library_state(&self, selected: usize) -> Table {
         let shelf = self.shelf();
-        if shelf.is_empty() {
-            let msg = match self.tab {
-                _ if self.books.is_empty() => "No books on the SD card.",
-                Tab::Library => "No books on the SD card.",
-                Tab::Reading => "Books you've started show here.",
-                Tab::Favorites => "No favorites yet.",
-            };
-            draw_text(fb, msg, Point::new(SIDE, LIST_TOP + 24), f.ui.style(22), Baseline::Top);
-            return;
+        let mut books = Table::new();
+        for &i in &shelf {
+            books.push(self.book_state(i));
         }
+        let mut t = Table::new();
+        t.set("tab", self.tab.name())
+            .set("battery", self.battery.map(|b| b as Integer))
+            .set("no_books", self.books.is_empty())
+            .set("books", books)
+            .set("selected", shelf.iter().position(|&i| i == selected).map(|p| p as Integer + 1));
+        t
+    }
 
-        // Keep the selection on screen: scroll by whole pages of rows.
-        let pos = shelf.iter().position(|&i| i == selected).unwrap_or(0);
-        let first = pos / ROWS_PER_PAGE * ROWS_PER_PAGE;
-        let rows = &shelf[first..(first + ROWS_PER_PAGE).min(shelf.len())];
-        for (slot, &i) in rows.iter().enumerate() {
-            let b = &self.books[i];
-            let top = LIST_TOP + slot as i32 * ROW_H;
-            let next_selected = rows.get(slot + 1) == Some(&selected);
-            if i == selected {
-                let r = Rectangle::new(Point::new(8, top + 3), Size::new(WIDTH - 16, (ROW_H - 6) as u32));
-                let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12))
-                    .into_styled(PrimitiveStyle::with_stroke(INK, 3))
-                    .draw(fb);
-            } else if !next_selected && slot + 1 < rows.len() {
-                hline(fb, top + ROW_H - 1, TEXT_X, WIDTH as i32 - SIDE, 1);
+    fn detail_state(&self, book: usize) -> Table {
+        let file = &self.books[book].file;
+        let progress = self.progress.get(file).map(|p| {
+            let mut t = Table::new();
+            t.set("percent", p.percent as Integer);
+            if let Some((n, total)) = p.page {
+                t.set("page", n as Integer).set("pages", total as Integer);
             }
-
-            let thumb_at = Point::new(THUMB_X, top + (ROW_H - THUMB_BOX.1 as i32) / 2);
-            draw_cover(fb, b.thumb.as_ref(), thumb_at, THUMB_BOX, &self.fonts.ui, if b.kind == Kind::Text { "TXT" } else { "EPUB" });
-
-            // Title; author with the percent read at its right; the bar below.
-            let right = WIDTH as i32 - SIDE - 8;
-            let title = f.ui_bold.style(28);
-            draw_text(fb, &ellipsize(&b.title, &title, right - TEXT_X), Point::new(TEXT_X, top + 14), title, Baseline::Top);
-            let meta = f.ui.style(22);
-            let (label, frac) = match self.progress.get(&b.file) {
-                Some(p) => (format!("{}%", p.percent), (p.percent as usize, 100)),
-                None => (String::from("—"), (0, 1)),
-            };
-            let lw = meta.measure(&label);
-            let pct_col = meta.measure("100%");
-            draw_text(fb, &label, Point::new(right - lw, top + 50), meta, Baseline::Top);
-            let sub = b.problem.as_deref().or(b.author.as_deref()).unwrap_or(if b.kind == Kind::Text { "Plain text" } else { "Unknown author" });
-            draw_text(fb, &ellipsize(sub, &meta, right - pct_col - 12 - TEXT_X), Point::new(TEXT_X, top + 50), meta, Baseline::Top);
-            let bar_w = (right - pct_col - 12 - TEXT_X).max(20) as u32;
-            progress_bar(fb, Rectangle::new(Point::new(TEXT_X, top + 84), Size::new(bar_w, 8)), frac);
-        }
-    }
-
-    /// Battery percent and icon at the top right, centred on `cy`.
-    fn render_battery(&self, fb: &mut Framebuffer, cy: i32) {
-        let Some(p) = self.battery else { return };
-        let w = 40;
-        let x = WIDTH as i32 - SIDE - w as i32;
-        icons::draw_battery(fb, Point::new(x, cy - icons::battery_height(w) as i32 / 2), w, p, false);
-        let style = self.fonts.ui.style(24);
-        let label = format!("{p}%");
-        draw_text(fb, &label, Point::new(x - 10 - style.measure(&label), cy), style, Baseline::Middle);
-    }
-
-    /// The bottom bar: Library (where we are), Discover, Collections, Settings.
-    fn render_nav(&self, fb: &mut Framebuffer) {
-        let f = &self.fonts;
-        let top = HEIGHT as i32 - NAV_H;
-        hline(fb, top, 0, WIDTH as i32, 2);
-        let items = [(Icon::Book, "Library"), (Icon::Compass, "Discover"), (Icon::Folder, "Collections"), (Icon::Settings, "Settings")];
-        let col = WIDTH as i32 / items.len() as i32;
-        for (k, (icon, label)) in items.iter().enumerate() {
-            let cx = col * k as i32 + col / 2;
-            let here = k == 0;
-            icon.draw(fb, f.icons.as_ref(), Point::new(cx - 20, top + 12), 40, here, false);
-            let style = if here { f.ui_bold.style(22) } else { f.ui.style(22) };
-            let w = style.measure(label);
-            draw_text(fb, label, Point::new(cx - w / 2, top + 60), style, Baseline::Top);
-        }
-    }
-
-    fn render_detail(&self, fb: &mut Framebuffer, b: &BookInfo) {
-        let f = &self.fonts;
-        let cx = WIDTH as i32 / 2;
-        // "< Library" back link; battery on the right.
-        Icon::Back.draw(fb, f.icons.as_ref(), Point::new(SIDE - 6, 32 - 14), 28, false, false);
-        draw_text(fb, "Library", Point::new(SIDE + 22, 32), f.ui.style(24), Baseline::Middle);
-        self.render_battery(fb, 32);
-
-        let mut y = BACK_H + 6;
-        let cover_at = Point::new(cx - COVER_BOX.0 as i32 / 2, y);
-        draw_cover(fb, b.cover.as_ref(), cover_at, COVER_BOX, &f.ui, "No cover");
-        y += b.cover.as_ref().map_or(COVER_BOX.1, |c| c.height) as i32 + 22;
-
-        let title = f.ui_bold.style(28);
-        y = draw_centered_wrapped(fb, &b.title, title, WIDTH as i32 - 2 * SIDE, y, 2);
-        let meta = f.ui.style(22);
-        if let Some(a) = &b.author {
-            y = draw_centered_wrapped(fb, a, meta, WIDTH as i32 - 2 * SIDE, y + 4, 1);
-        }
-        let info = match (&b.problem, b.chapters) {
-            (Some(p), _) => p.clone(),
-            (None, 0) => String::from("No table of contents"),
-            (None, 1) => String::from("1 chapter"),
-            (None, n) => format!("{n} chapters"),
-        };
-        let progress = self.progress.get(&b.file);
-        let total = self.pages.get(&b.file).map(|c| c.total());
-        let info = match (progress, total) {
-            _ if b.problem.is_some() => info,
-            (Some(Progress { page: Some((n, t)), percent, .. }), _) => format!("{n} of {t} pages  •  {percent}%"),
-            (Some(p), _) => format!("{}% read  •  {info}", p.percent),
-            (None, Some(t)) => format!("{t} pages  •  {info}"),
-            (None, None) => info,
-        };
-        y = draw_centered_wrapped(fb, &info, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 10, 1);
-
-        if let Some(d) = &b.description {
-            let lines = (BUTTON_TOP - y - 30) / 26;
-            if lines > 0 {
-                draw_centered_wrapped(fb, d, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 18, lines as usize);
-            }
-        }
-
-        if b.problem.is_none() {
-            // Filled button, white label: the one action on this page.
-            let r = Rectangle::new(Point::new(SIDE, BUTTON_TOP), Size::new(WIDTH - 2 * SIDE as u32, BUTTON_H as u32));
-            let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12)).into_styled(PrimitiveStyle::with_fill(INK)).draw(fb);
-            let label = if progress.is_some() { "Continue Reading" } else { "Start Reading" };
-            let st = f.ui_bold.style(24).with_color(PAPER);
-            let w = st.measure(label);
-            draw_text(fb, label, Point::new((WIDTH as i32 - w) / 2, BUTTON_TOP + BUTTON_H / 2), st, Baseline::Middle);
-        }
+            t
+        });
+        let mut t = Table::new();
+        t.set("book", self.book_state(book))
+            .set("battery", self.battery.map(|b| b as Integer))
+            .set("progress", progress)
+            .set("total_pages", self.pages.get(file).map(|c| c.total() as Integer));
+        t
     }
 
     fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
-        reader.render(fb, &self.fonts);
+        reader.render(fb, &*self.fonts);
         self.render_footer(fb, b, reader, reader.footer());
     }
 
-    /// Footer: page within the chapter ("12/36") on the left, its name in
-    /// the middle, percent and time left on the right; bar below.
+    /// The reading footer, drawn by the `epub_footer` script screen.
     fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer) {
-        let meta = self.fonts.ui.style(20);
-        let y = HEIGHT as i32 - FOOTER_H + 10;
-        let pct = f.percent;
-        let right = match f.page.and_then(|(n, t)| self.shown_speed.time_left(t - n)) {
-            Some(left) => format!("{pct}%  •  {left}"),
-            None => format!("{pct}%"),
-        };
-        let left = f.chapter_page.map(|(n, t)| format!("{n}/{t}")).unwrap_or_default();
-        let (lw, rw) = (meta.measure(&left), meta.measure(&right));
-        let (x0, x1) = (READER_SIDE, WIDTH as i32 - READER_SIDE);
-        draw_text(fb, &left, Point::new(x0, y), meta, Baseline::Top);
-        draw_text(fb, &right, Point::new(x1 - rw, y), meta, Baseline::Top);
-        // The chapter (the book's title before the first), centred on the
-        // page if it fits, else in the room between the sides.
-        const GAP: i32 = 20;
-        let (lo, hi) = (if lw > 0 { x0 + lw + GAP } else { x0 }, x1 - rw - GAP);
-        let name = if f.chapter.0 == 0 { None } else { reader.chapter_title(f.chapter.0) }.unwrap_or(&b.title);
-        let name = ellipsize(name, &meta, hi - lo);
-        let w = meta.measure(&name);
-        let x = (WIDTH as i32 / 2 - w / 2).clamp(lo, (hi - w).max(lo));
-        draw_text(fb, &name, Point::new(x, y), meta, Baseline::Top);
-        let bar = Rectangle::new(Point::new(READER_SIDE, HEIGHT as i32 - 22), Size::new(READER_WIDTH as u32, 6));
-        progress_bar(fb, bar, (pct as usize, 100));
+        let chapter = if f.chapter.0 == 0 { None } else { reader.chapter_title(f.chapter.0) };
+        let mut t = Table::new();
+        t.set("title", b.title.as_str())
+            .set("chapter", chapter)
+            .set("percent", f.percent as Integer)
+            .set("minutes_left", f.page.and_then(|(n, total)| self.shown_speed.minutes_left(total - n)).map(|m| m as Integer));
+        if let Some((n, total)) = f.chapter_page {
+            t.set("chapter_page", n as Integer).set("chapter_pages", total as Integer);
+        }
+        self.draw_screen(fb, "epub_footer", t);
     }
 
     fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
@@ -932,27 +857,39 @@ impl<S: Storage> App<S> {
             let gap = if ln.justify && gaps > 0 && !loose { (avail - natural) as f32 / gaps as f32 } else { space as f32 };
             let mut x = x0 as f32;
             for (w, width) in words.iter().zip(&widths) {
-                draw_text(fb, w, Point::new(x as i32, baseline), style, Baseline::Alphabetic);
+                ui::draw_text(fb, w, Point::new(x as i32, baseline), style, Baseline::Alphabetic);
                 x += *width as f32 + gap;
             }
         }
 
-        // Footer: page on the left, title centred, percent on the right, progress bar below.
         let pages = page_count(lines.len());
-        let meta = self.fonts.ui.style(20);
-        let y = HEIGHT as i32 - FOOTER_H + 10;
-        let pct = format!("{}%", percent(page, pages));
-        let pw = meta.measure(&pct);
-        let left = format!("Page {} of {}", page + 1, pages);
-        draw_text(fb, &left, Point::new(READER_SIDE, y), meta, Baseline::Top);
-        let title_room = WIDTH as i32 - 2 * READER_SIDE - meta.measure(&left) - pw - 40;
-        let short = ellipsize(&b.title, &meta, title_room);
-        let tw = meta.measure(&short);
-        draw_text(fb, &short, Point::new((WIDTH as i32 - tw) / 2, y), meta, Baseline::Top);
-        draw_text(fb, &pct, Point::new(WIDTH as i32 - READER_SIDE - pw, y), meta, Baseline::Top);
-        let bar = Rectangle::new(Point::new(READER_SIDE, HEIGHT as i32 - 22), Size::new(READER_WIDTH as u32, 6));
-        progress_bar(fb, bar, (page + 1, pages));
+        let mut t = Table::new();
+        t.set("title", b.title.as_str())
+            .set("page", page as Integer + 1)
+            .set("pages", pages as Integer)
+            .set("percent", percent(page, pages) as Integer);
+        self.draw_screen(fb, "text_footer", t);
     }
+}
+
+/// Where the card's own screens live (they replace the built-in ones).
+const UI_OVERRIDE: &str = "ui/screens.lua";
+
+/// A script failed: say so, and what it said, instead of the screen.
+fn draw_error(fb: &mut Framebuffer, fonts: &Fonts, msg: &str) {
+    let _ = fb.clear(PAPER);
+    let mut root = Node::new(ui::Kind::Column);
+    root.pad = Edges { top: 24, right: 24, bottom: 24, left: 24 };
+    root.gap = 12;
+    root.children.push(Node::text("UI script error", FontId::UiBold, 24));
+    let mut body = Node::text(msg, FontId::Ui, 20);
+    if let ui::Kind::Text(t) = &mut body.kind {
+        t.wrap = true;
+    }
+    root.children.push(body);
+    let ctx = Ctx { fonts, books: &[] };
+    root.layout(&ctx, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
+    root.draw(fb, &ctx);
 }
 
 fn page_count(lines: usize) -> usize {
@@ -962,72 +899,6 @@ fn page_count(lines: usize) -> usize {
 /// Percent read when `page` (0-based) of `pages` is showing.
 fn percent(page: usize, pages: usize) -> usize {
     (page + 1) * 100 / pages.max(1)
-}
-
-fn draw_text(fb: &mut Framebuffer, s: &str, at: Point, style: FontStyle<'_>, baseline: Baseline) {
-    style.draw_fast(fb, s, at, baseline);
-}
-
-/// Word-wrap `s` to `width`, centre each line, stop after `max_lines` (ellipsizing
-/// the last). Returns the y below the block.
-fn draw_centered_wrapped(fb: &mut Framebuffer, s: &str, style: FontStyle<'_>, width: i32, top: i32, max_lines: usize) -> i32 {
-    let layout = Layout { width, indent: 0, space: style.measure(" ") };
-    let lines = layout.wrap(s, |w| style.measure(w));
-    let line_h = style.font.vertical_metrics(style.px).2;
-    let mut y = top;
-    for (i, ln) in lines.iter().take(max_lines).enumerate() {
-        let mut t = String::from(&s[ln.range.clone()]);
-        if i + 1 == max_lines && lines.len() > max_lines {
-            t.push_str(" …");
-            t = ellipsize(&t, &style, width);
-        }
-        let w = style.measure(&t);
-        draw_text(fb, &t, Point::new((WIDTH as i32 - w) / 2, y), style, Baseline::Top);
-        y += line_h;
-    }
-    y
-}
-
-/// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
-fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u32), font: &Font, label: &str) {
-    match cover {
-        Some(g) => {
-            let off = Point::new((bx.0 - g.width) as i32 / 2, 0);
-            g.dither().draw(fb, at + off);
-            let _ = Rectangle::new(at + off, Size::new(g.width, g.height))
-                .into_styled(PrimitiveStyle::with_stroke(INK, 1))
-                .draw(fb);
-        }
-        None => {
-            let r = Rectangle::new(at, Size::new(bx.0, bx.1));
-            let _ = RoundedRectangle::with_equal_corners(r, Size::new(6, 6))
-                .into_styled(PrimitiveStyle::with_stroke(INK, 2))
-                .draw(fb);
-            let st = font.style(if bx.0 < 100 { 16 } else { 22 });
-            let w = st.measure(label);
-            draw_text(fb, label, at + Point::new((bx.0 as i32 - w) / 2, bx.1 as i32 / 2), st, Baseline::Middle);
-        }
-    }
-}
-
-fn hline(fb: &mut Framebuffer, y: i32, x0: i32, x1: i32, thickness: u32) {
-    let _ = GLine::new(Point::new(x0, y), Point::new(x1, y))
-        .into_styled(PrimitiveStyle::with_stroke(INK, thickness))
-        .draw(fb);
-}
-
-/// 50% gray by checkerboard dither: the 1-bit panel's stand-in for a light tone.
-fn gray_fill(fb: &mut Framebuffer, r: Rectangle) {
-    let _ = fb.draw_iter(r.points().filter(|p| (p.x + p.y) % 2 == 0).map(|p| Pixel(p, INK)));
-}
-
-/// Dithered track with a solid fill for `done` of `total`.
-fn progress_bar(fb: &mut Framebuffer, r: Rectangle, (done, total): (usize, usize)) {
-    gray_fill(fb, r);
-    let w = (r.size.width as usize * done.min(total) / total.max(1)) as u32;
-    let _ = Rectangle::new(r.top_left, Size::new(w, r.size.height))
-        .into_styled(PrimitiveStyle::with_fill(INK))
-        .draw(fb);
 }
 
 /// Everything that decides where pages break, hashed: page box, layout
@@ -1050,26 +921,16 @@ fn layout_fingerprint(fonts: &Fonts) -> u64 {
     h.0
 }
 
-/// Shorten `s` with an ellipsis so it fits in `max` pixels.
-fn ellipsize(s: &str, style: &FontStyle<'_>, max: i32) -> String {
-    if style.measure(s) <= max {
-        return String::from(s);
-    }
-    let ell = style.measure("…");
-    let mut end = 0;
-    for (i, c) in s.char_indices() {
-        if style.measure(&s[..i + c.len_utf8()]) + ell > max {
-            break;
-        }
-        end = i + c.len_utf8();
-    }
-    format!("{}…", s[..end].trim_end())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::font::tests::TEST_FONT;
+    use crate::ui::ellipsize;
+
+    // Where the built-in screens (ui/screens.lua) put things.
+    const SIDE: i32 = 24;
+    const LIST_TOP: i32 = 134;
+    const NAV_H: i32 = 104;
     use alloc::{borrow::ToOwned, vec};
 
     /// Books in memory, and an `.inkfall/` folder shared between apps (a
@@ -1204,7 +1065,7 @@ mod tests {
     #[test]
     fn tabs_list_what_they_say() {
         let mut a = app();
-        let tab_tap = |k: usize| Event::Tap { x: ((tab_span(k).0 + tab_span(k).1) / 2) as u16, y: (TABS_TOP + TABS_H / 2) as u16 };
+        let tab_tap = |k: usize| Event::Tap { x: (SIDE + 144 * k as i32 + 72) as u16, y: 98 };
         assert_eq!(a.shelf(), [0, 1, 2], "Library: every book");
         // Start b.txt, come back: Reading lists only it.
         a.handle(Event::Next);
@@ -1360,12 +1221,12 @@ mod tests {
             s.sample(ms);
         }
         assert_eq!((s.ms_per_page, s.samples), (45_000, 4), "early samples are averaged");
-        assert_eq!(s.time_left(100), None, "not enough to go on yet");
+        assert_eq!(s.minutes_left(100), None, "not enough to go on yet");
         s.sample(45_000);
-        assert_eq!(s.time_left(100).as_deref(), Some("1h 15m left"));
-        assert_eq!(s.time_left(80).as_deref(), Some("1h left"));
-        assert_eq!(s.time_left(1).as_deref(), Some("1m left"));
-        assert_eq!(s.time_left(0), None, "the last page");
+        assert_eq!(s.minutes_left(100), Some(75));
+        assert_eq!(s.minutes_left(80), Some(60));
+        assert_eq!(s.minutes_left(1), Some(1), "rounded up");
+        assert_eq!(s.minutes_left(0), None, "the last page");
         // Later samples each count a fifth.
         s.sample(95_000);
         assert_eq!(s.ms_per_page, 55_000);
@@ -1390,7 +1251,7 @@ mod tests {
         let shown = |a: &App<Mem>| {
             let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
             let (n, t) = reader.page_number().unwrap();
-            a.shown_speed.time_left(t - n)
+            a.shown_speed.minutes_left(t - n)
         };
         assert_eq!(shown(&a), None, "no speed yet");
         // Read 40 s a page, through to the next document.
@@ -1402,7 +1263,7 @@ mod tests {
             a.handle(Event::Next);
         }
         assert_eq!(a.speed.ms_per_page, 40_000);
-        assert!(shown(&a).is_some_and(|s| s.ends_with("left")), "estimate after a new document");
+        assert!(shown(&a).is_some(), "estimate after a new document");
         // A long pause isn't reading; going back doesn't count either.
         clock += 3_600_000;
         a.set_time(clock);

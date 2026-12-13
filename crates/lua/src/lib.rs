@@ -230,7 +230,7 @@ impl Type {
 }
 
 /// A Lua value copied out of (or into) a state. Values that cannot be
-/// copied out (tables, functions…) are reported as [`Value::Other`].
+/// copied out (functions, userdata…) are reported as [`Value::Other`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Nil,
@@ -239,6 +239,8 @@ pub enum Value {
     Number(Number),
     /// Lua strings are bytes; see [`Value::as_str`].
     String(Vec<u8>),
+    /// A deep copy of a table (see [`Table`] for the limits).
+    Table(Table),
     Other(Type),
 }
 
@@ -255,6 +257,127 @@ impl Value {
             Value::Integer(i) => Some(i),
             _ => None,
         }
+    }
+
+    /// Integers, and floats with an exact integer value.
+    pub fn as_number(&self) -> Option<Number> {
+        match *self {
+            Value::Integer(i) => Some(i as Number),
+            Value::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<&Table> {
+        match self {
+            Value::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// False only for nil and false, as in Lua.
+    pub fn truthy(&self) -> bool {
+        !matches!(self, Value::Nil | Value::Boolean(false))
+    }
+
+    /// The Lua type of the value.
+    pub fn ty(&self) -> Type {
+        match self {
+            Value::Nil => Type::Nil,
+            Value::Boolean(_) => Type::Boolean,
+            Value::Integer(_) | Value::Number(_) => Type::Number,
+            Value::String(_) => Type::String,
+            Value::Table(_) => Type::Table,
+            Value::Other(t) => *t,
+        }
+    }
+}
+
+/// A table as key/value pairs, copied out of Lua or built to push into it.
+///
+/// Copies are deep, with limits: nesting deeper than [`Table::MAX_DEPTH`],
+/// or more than [`Table::MAX_ENTRIES`] entries in one copy, come out as
+/// [`Value::Other`]`(`[`Type::Table`]`)`. That also stops cycles.
+/// Lookups are linear: meant for the small tables of a UI or a config.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    pairs: Vec<(Value, Value)>,
+}
+
+impl Table {
+    pub const MAX_DEPTH: usize = 32;
+    pub const MAX_ENTRIES: usize = 100_000;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets `key` (replacing an earlier value). Nil keys are ignored.
+    pub fn set(&mut self, key: impl Into<Value>, value: impl Into<Value>) -> &mut Self {
+        let (key, value) = (key.into(), value.into());
+        if key == Value::Nil {
+            return self;
+        }
+        match self.pairs.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = value,
+            None => self.pairs.push((key, value)),
+        }
+        self
+    }
+
+    /// Appends at the end of the array part (key `len() + 1`).
+    pub fn push(&mut self, value: impl Into<Value>) -> &mut Self {
+        let n = self.len() as Integer + 1;
+        self.set(n, value)
+    }
+
+    /// The value at a string key.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.pairs.iter().find(|(k, _)| matches!(k, Value::String(s) if s == key.as_bytes())).map(|(_, v)| v)
+    }
+
+    /// The value at an integer key.
+    pub fn index(&self, i: Integer) -> Option<&Value> {
+        self.pairs.iter().find(|(k, _)| *k == Value::Integer(i)).map(|(_, v)| v)
+    }
+
+    /// Length of the array part: the largest `n` with keys `1..=n` all present.
+    pub fn len(&self) -> usize {
+        let mut n = 0;
+        while self.index(n as Integer + 1).is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// Values at integer keys from 1 up, in key order, skipping gaps: the
+    /// array part as Lua code usually means it.
+    pub fn array(&self) -> Vec<&Value> {
+        let mut keyed: Vec<(Integer, &Value)> =
+            self.pairs.iter().filter_map(|(k, v)| Some((k.as_integer().filter(|&i| i >= 1)?, v))).collect();
+        keyed.sort_by_key(|&(i, _)| i);
+        keyed.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Every key/value pair, in no particular order.
+    pub fn pairs(&self) -> impl Iterator<Item = (&Value, &Value)> {
+        self.pairs.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl From<Table> for Value {
+    fn from(t: Table) -> Self {
+        Value::Table(t)
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Value::Nil, Into::into)
     }
 }
 
@@ -358,6 +481,8 @@ unsafe fn push_bytes(l: *mut lua_State, b: &[u8]) {
     }
 }
 
+/// Pushes a copy of `v`. Nested tables past the stack's room become nil;
+/// pairs with a nil or NaN key (which `rawset` would reject) are skipped.
 unsafe fn push_value(l: *mut lua_State, v: &Value) {
     unsafe {
         match v {
@@ -366,11 +491,34 @@ unsafe fn push_value(l: *mut lua_State, v: &Value) {
             Value::Integer(i) => lua_pushinteger(l, *i),
             Value::Number(n) => lua_pushnumber(l, *n),
             Value::String(s) => push_bytes(l, s),
+            Value::Table(t) => {
+                if lua_checkstack(l, 3) == 0 {
+                    lua_pushnil(l);
+                    return;
+                }
+                let n = c_int::try_from(t.pairs.len()).unwrap_or(c_int::MAX);
+                lua_createtable(l, 0, n);
+                for (k, v) in &t.pairs {
+                    let bad_key = matches!(k, Value::Nil | Value::Other(_))
+                        || matches!(k, Value::Number(n) if n.is_nan());
+                    if bad_key {
+                        continue;
+                    }
+                    push_value(l, k);
+                    push_value(l, v);
+                    lua_rawset(l, -3);
+                }
+            }
         }
     }
 }
 
 unsafe fn value_at(l: *mut lua_State, idx: c_int) -> Value {
+    let mut budget = Table::MAX_ENTRIES;
+    unsafe { value_at_limited(l, idx, 0, &mut budget) }
+}
+
+unsafe fn value_at_limited(l: *mut lua_State, idx: c_int, depth: usize, budget: &mut usize) -> Value {
     unsafe {
         match lua_type(l, idx) {
             LUA_TNIL => Value::Nil,
@@ -380,6 +528,25 @@ unsafe fn value_at(l: *mut lua_State, idx: c_int) -> Value {
             }
             LUA_TNUMBER => Value::Number(lua_tonumberx(l, idx, ptr::null_mut())),
             LUA_TSTRING => Value::String(string_at(l, idx).unwrap_or_default().to_vec()),
+            LUA_TTABLE if depth < Table::MAX_DEPTH && lua_checkstack(l, 3) != 0 => {
+                let t = lua_absindex(l, idx);
+                let mut table = Table::new();
+                lua_pushnil(l);
+                // Raw traversal, and keys are only read (never converted in
+                // place), so `lua_next` cannot raise.
+                while lua_next(l, t) != 0 {
+                    if *budget == 0 {
+                        lua_pop(l, 2);
+                        return Value::Other(Type::Table);
+                    }
+                    *budget -= 1;
+                    let k = value_at_limited(l, -2, depth + 1, budget);
+                    let v = value_at_limited(l, -1, depth + 1, budget);
+                    table.pairs.push((k, v));
+                    lua_pop(l, 1);
+                }
+                Value::Table(table)
+            }
             t => Value::Other(Type::from_raw(t)),
         }
     }
