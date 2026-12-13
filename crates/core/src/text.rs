@@ -140,11 +140,19 @@ pub struct Break {
 /// The first line is `first_avail` wide, the rest `avail`. An item wider than
 /// the line gets a line of its own.
 pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> Vec<Break> {
+    let mut out = Vec::new();
+    break_items_into(items, space, first_avail, avail, &mut Vec::new(), &mut out);
+    out
+}
+
+/// [`break_items`] into `out`, with `best` as working space (both reused).
+pub fn break_items_into(items: &[Item], space: i32, first_avail: i32, avail: i32, best: &mut Vec<(i64, usize)>, out: &mut Vec<Break>) {
     let n = items.len();
     // A hyphen costs about as much as two spaces of slack: used when it helps.
     let hyphen_cost = 4 * (space as i64) * (space as i64);
     // best[i] = (cost of setting items i.., end of the line starting at i).
-    let mut best: Vec<(i64, usize)> = alloc::vec![(i64::MAX, n); n + 1];
+    best.clear();
+    best.resize(n + 1, (i64::MAX, n));
     best[n] = (0, n);
     for i in (0..n).rev() {
         let room = if i == 0 { first_avail } else { avail };
@@ -176,7 +184,7 @@ pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> 
             }
         }
     }
-    let mut out = Vec::new();
+    out.clear();
     let mut i = 0;
     while i < n {
         let j = best[i].1;
@@ -184,7 +192,6 @@ pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> 
         out.push(Break { items: i..j, justify: j < n && !last.hard_after, hyphen: j < n && matches!(last.join, Join::Hyphen(_)) });
         i = j;
     }
-    out
 }
 
 struct Token {

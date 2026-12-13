@@ -71,6 +71,11 @@ pub fn attr<'a>(attrs: &[Attr<'a>], local: &str) -> Option<&'a str> {
     attrs.iter().find(|a| a.local == local).map(|a| a.value)
 }
 
+/// [`unescape`], borrowing text that has no entities.
+pub fn unescape_cow(s: &str) -> alloc::borrow::Cow<'_, str> {
+    if s.contains('&') { alloc::borrow::Cow::Owned(unescape(s)) } else { alloc::borrow::Cow::Borrowed(s) }
+}
+
 /// Resolve character and the common named entities. Unknown entities are kept as written.
 pub fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

@@ -69,6 +69,9 @@ pub struct Book<S> {
     pub toc: Vec<TocEntry>,
     /// Parsed stylesheets by archive path (books share one or two across all chapters).
     sheets: Vec<(String, css::Stylesheet)>,
+    /// Combined stylesheets by the list of links a document has (usually
+    /// the same list for every chapter), so they're combined once.
+    combined: Vec<(Vec<String>, css::Stylesheet)>,
 }
 
 impl<S: Source> Book<S> {
@@ -79,7 +82,7 @@ impl<S: Source> Book<S> {
         let opf_bytes = zip.read(&opf_path)?;
         let package = Package::parse(&String::from_utf8_lossy(&opf_bytes), &opf_path);
         let toc = toc::load(&mut zip, &package);
-        Ok(Self { zip, package, toc, sheets: Vec::new() })
+        Ok(Self { zip, package, toc, sheets: Vec::new(), combined: Vec::new() })
     }
 
     /// Raw (decompressed) bytes of a file in the archive, by resolved path.
@@ -98,18 +101,26 @@ impl<S: Source> Book<S> {
         let bytes = self.zip.read(&path)?;
         let xhtml = String::from_utf8_lossy(&bytes);
         let dir = path::dir_of(&path);
-        let mut sheet = css::Stylesheet::default();
-        for link in content::stylesheet_links(&xhtml, dir) {
-            if !self.sheets.iter().any(|(p, _)| *p == link) {
-                // A missing or unreadable stylesheet just means no styles from it.
-                let parsed = self.zip.read(&link).map(|b| css::Stylesheet::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
-                self.sheets.push((link.clone(), parsed));
+        let links = content::stylesheet_links(&xhtml, dir);
+        let i = match self.combined.iter().position(|(l, _)| *l == links) {
+            Some(i) => i,
+            None => {
+                let mut sheet = css::Stylesheet::default();
+                for link in &links {
+                    if !self.sheets.iter().any(|(p, _)| p == link) {
+                        // A missing or unreadable stylesheet just means no styles from it.
+                        let parsed = self.zip.read(link).map(|b| css::Stylesheet::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
+                        self.sheets.push((link.clone(), parsed));
+                    }
+                    if let Some((_, s)) = self.sheets.iter().find(|(p, _)| p == link) {
+                        sheet.extend(s);
+                    }
+                }
+                self.combined.push((links, sheet));
+                self.combined.len() - 1
             }
-            if let Some((_, s)) = self.sheets.iter().find(|(p, _)| *p == link) {
-                sheet.extend(s);
-            }
-        }
-        Ok(Chapter::parse_styled(&xhtml, dir, &sheet))
+        };
+        Ok(Chapter::parse_styled(&xhtml, dir, &self.combined[i].1))
     }
 
     /// Uncompressed size of each spine document: a cheap stand-in for how much

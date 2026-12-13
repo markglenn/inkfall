@@ -7,6 +7,7 @@
 //! `display: none`, page breaks). Element ids are recorded so
 //! table-of-contents links (`chapter.xhtml#id`) can find their block.
 
+use alloc::borrow::Cow;
 use alloc::{string::String, vec::Vec};
 
 use crate::{
@@ -164,7 +165,7 @@ impl Chapter {
     /// Parse with `sheet` (the linked stylesheets, combined); `<style>`
     /// elements in the document are added after it.
     pub fn parse_styled(xhtml: &str, dir: &str, sheet: &Stylesheet) -> Self {
-        let mut p = Parser { sheet: sheet.clone(), ..Parser::default() };
+        let mut p = Parser { sheet: alloc::borrow::Cow::Borrowed(sheet), ..Parser::default() };
         for ev in Reader::new(xhtml) {
             match ev {
                 Event::Start { name, attrs } => {
@@ -173,11 +174,11 @@ impl Chapter {
                     {
                         p.out.anchors.push((String::from(id), p.out.blocks.len()));
                     }
-                    p.start(&name.to_ascii_lowercase(), &attrs, dir);
+                    p.start(lower(name), &attrs, dir);
                 }
-                Event::End { name } => p.end(&name.to_ascii_lowercase()),
+                Event::End { name } => p.end(&lower(name)),
                 Event::Text(t) if p.in_style => p.style_text.push_str(t),
-                Event::Text(t) if p.skip == 0 => p.text(&xml::unescape(t)),
+                Event::Text(t) if p.skip == 0 => p.text(&xml::unescape_cow(t)),
                 Event::Text(_) => {}
             }
         }
@@ -189,6 +190,11 @@ impl Chapter {
         }
         p.out
     }
+}
+
+/// An element name in lower case, borrowed when it already is (XHTML's are).
+fn lower(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) }
 }
 
 /// Inherited style of an open element.
@@ -204,8 +210,8 @@ struct Inherited {
     pre: bool,
 }
 
-struct Frame {
-    elem: Element,
+struct Frame<'x> {
+    elem: Element<'x>,
     inh: Inherited,
     decls: Decls,
     block: bool,
@@ -214,10 +220,11 @@ struct Frame {
 }
 
 #[derive(Default)]
-struct Parser {
+struct Parser<'s, 'x> {
     out: Chapter,
-    sheet: Stylesheet,
-    stack: Vec<Frame>,
+    /// The linked stylesheets; copied only if the document adds `<style>`.
+    sheet: alloc::borrow::Cow<'s, Stylesheet>,
+    stack: Vec<Frame<'x>>,
     /// Depth inside elements whose text isn't shown (head, script, display:none).
     skip: u32,
     in_style: bool,
@@ -285,13 +292,13 @@ fn user_agent(tag: &str) -> Decls {
     d
 }
 
-impl Parser {
+impl<'x> Parser<'_, 'x> {
     fn top(&self) -> Inherited {
         self.stack.last().map_or_else(Inherited::default, |f| f.inh)
     }
 
     fn has(&self, tags: &[&str]) -> Option<&str> {
-        self.stack.iter().rev().map(|f| f.elem.tag.as_str()).find(|t| tags.contains(t))
+        self.stack.iter().rev().map(|f| &*f.elem.tag).find(|t| tags.contains(t))
     }
 
     fn kind(&self) -> Kind {
@@ -303,7 +310,8 @@ impl Parser {
         }
     }
 
-    fn start(&mut self, name: &str, attrs: &[xml::Attr<'_>], dir: &str) {
+    fn start(&mut self, tag: Cow<'x, str>, attrs: &[xml::Attr<'x>], dir: &str) {
+        let name: &str = &tag;
         if name == "style" && !self.in_style {
             // Collected even inside <head> (which is otherwise skipped).
             self.in_style = true;
@@ -319,15 +327,11 @@ impl Parser {
             self.skip += 1;
             return;
         }
-        let elem = Element {
-            tag: String::from(name),
-            id: xml::attr(attrs, "id").map(String::from),
-            classes: xml::attr(attrs, "class").map_or_else(Vec::new, |c| c.split_whitespace().map(String::from).collect()),
-        };
+        let (id, class) = (xml::attr(attrs, "id"), xml::attr(attrs, "class").unwrap_or(""));
+        let elem = Element { tag, id, class };
+        let name: &str = &elem.tag;
         let mut decls = user_agent(name);
-        let mut path: Vec<Element> = self.stack.iter().map(|f| f.elem.clone()).collect();
-        path.push(elem.clone());
-        decls.apply(&self.sheet.cascade(&path));
+        decls.apply(&self.sheet.cascade_up(&elem, self.stack.iter().rev().map(|f| &f.elem)));
         if let Some(inline) = xml::attr(attrs, "style") {
             decls.apply(&Decls::parse(inline));
         }
@@ -386,10 +390,10 @@ impl Parser {
         }
         // List items: a bullet, or the next number in an <ol>.
         if decls.display == Some(Display::ListItem) {
-            let depth = self.stack.iter().filter(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")).count();
-            let none = self.stack.iter().rev().find(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")).is_some_and(|f| f.decls.list_style_none == Some(true))
+            let depth = self.stack.iter().filter(|f| matches!(&*f.elem.tag, "ul" | "ol")).count();
+            let none = self.stack.iter().rev().find(|f| matches!(&*f.elem.tag, "ul" | "ol")).is_some_and(|f| f.decls.list_style_none == Some(true))
                 || decls.list_style_none == Some(true);
-            if let Some(list) = self.stack.iter_mut().rev().find(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")) {
+            if let Some(list) = self.stack.iter_mut().rev().find(|f| matches!(&*f.elem.tag, "ul" | "ol")) {
                 list.items += 1;
                 if !none {
                     self.pending_marker = Some(if list.elem.tag == "ol" {
@@ -410,9 +414,11 @@ impl Parser {
             };
             self.pending_break |= decls.break_before == Some(true);
         }
+        // (The name moves with the element: keep what's needed below.)
+        let special = ["br", "td", "th", "hr", "img", "image"].into_iter().find(|t| *t == name).unwrap_or("");
         self.stack.push(Frame { elem, inh, decls, block, items: 0 });
 
-        match name {
+        match special {
             "br" => {
                 if !self.text.is_empty() {
                     self.push_char('\n');
@@ -442,7 +448,7 @@ impl Parser {
             if self.in_style && self.skip == self.style_depth {
                 self.in_style = false;
                 let sheet = Stylesheet::parse(&core::mem::take(&mut self.style_text));
-                self.sheet.extend(&sheet);
+                self.sheet.to_mut().extend(&sheet);
             }
             self.skip -= 1;
             return;

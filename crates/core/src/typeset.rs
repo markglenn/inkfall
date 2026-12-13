@@ -15,7 +15,7 @@ use inkfall_epub::{
 use crate::{
     font::Font,
     hyphen::Hyphenator,
-    text::{Item, Join, break_items, words},
+    text::{Item, Join, break_items_into, words},
 };
 
 /// What typesetting needs from the outside: the font for a text style
@@ -167,10 +167,10 @@ fn resolve(b: &Block, body: u16, width: i32) -> Resolved {
 
 /// Lay out a whole chapter.
 pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
-    let mut out = Vec::new();
-    // Break points per distinct word: most words repeat many times in a chapter.
-    let mut cache: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let cache = &mut cache;
+    // About one line per 60 bytes of text.
+    let mut out = Vec::with_capacity(ch.blocks.iter().map(|b| b.text.len() / 60 + 1).sum());
+    let mut scratch = Scratch::default();
+    let cache = &mut scratch;
     let mut prev: Option<&Kind> = None;
     for (bi, b) in ch.blocks.iter().enumerate() {
         let body = g.px;
@@ -322,19 +322,37 @@ fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces
     }
 }
 
-/// Part of a word between break opportunities: its style runs (byte range,
-/// style, width), total width, and what joins it to the next fragment.
+/// One style run of a fragment: byte range in the block, style, width.
+type Run = (Range<usize>, Style, i32);
+
+/// Part of a word between break opportunities: its style runs (a range of
+/// [`Scratch::runs`]), total width, and what joins it to the next fragment.
 struct Frag {
-    pieces: Vec<(Range<usize>, Style, i32)>,
+    runs: Range<u32>,
     width: i32,
     join: Join,
+}
+
+/// Buffers reused by every block of a chapter, so layout allocates little
+/// beyond the lines it returns.
+#[derive(Default)]
+struct Scratch<'t> {
+    /// Break points per distinct word: most words repeat many times in a chapter.
+    hyph: BTreeMap<&'t str, Vec<usize>>,
+    frags: Vec<Frag>,
+    runs: Vec<Run>,
+    items: Vec<Item>,
+    best: Vec<(i64, usize)>,
+    breaks: Vec<crate::text::Break>,
+    starts: Vec<usize>,
+    cuts: Vec<(usize, usize, Join)>,
 }
 
 /// Set one block's text into lines and append them. `\n` forces a break.
 #[allow(clippy::too_many_arguments)]
 fn set_block<'t>(
     out: &mut Vec<TLine>,
-    cache: &mut BTreeMap<&'t str, Vec<usize>>,
+    sc: &mut Scratch<'t>,
     bi: usize,
     b: &'t Block,
     faces: &impl Faces,
@@ -355,59 +373,64 @@ fn set_block<'t>(
     let line_h = if b.kind == Kind::Pre { px as i32 * 5 / 4 } else { leading(px) };
     let hyph = if g.hyphenate && align == Align::Justify { faces.hyphenator() } else { None };
     let mut offset = 0;
-    let segments: Vec<&str> = b.text.split('\n').collect();
-    for (si, seg) in segments.iter().enumerate() {
+    for (si, seg) in b.text.split('\n').enumerate() {
         let base = offset;
         offset += seg.len() + 1;
         // Wrapped code hangs under its own indentation, two characters in.
         let hang = if b.kind == Kind::Pre {
             let lead = seg.len() - seg.trim_start_matches([' ', '\u{a0}']).len();
-            let lead_w = if lead > 0 { measure_range(b, base..base + lead, faces, px).width } else { 0 };
+            let lead_w = if lead > 0 { range_width(b, base..base + lead, faces, px) } else { 0 };
             (lead_w + 2 * space).min(width / 2)
         } else {
             0
         };
-        let mut frags: Vec<Frag> = Vec::new();
+        sc.frags.clear();
+        sc.runs.clear();
         if b.kind == Kind::Pre {
             // Keep every space: each fragment runs from a word to the next
             // (leading spaces included), joined without adding any.
             // Long words may also wrap after '/' (paths, URLs) and, failing
             // that, anywhere: code is never cut off at the edge.
-            let starts: Vec<usize> = words(seg).map(|(st, _)| st).collect();
+            let mut starts = core::mem::take(&mut sc.starts);
+            starts.clear();
+            starts.extend(words(seg).map(|(st, _)| st));
             for (k, &st) in starts.iter().enumerate() {
                 let from = if k == 0 { 0 } else { st };
                 let to = starts.get(k + 1).copied().unwrap_or(seg.trim_end().len());
-                let mut cuts: Vec<usize> = seg[st..to].match_indices('/').map(|(i, _)| st + i + 1).filter(|&c| c < to).collect();
-                cuts.push(to);
+                let cuts = seg[st..to].match_indices('/').map(|(i, _)| st + i + 1).filter(|&c| c < to).chain(core::iter::once(to));
                 let mut a = from;
                 for c in cuts {
-                    pre_pieces(b, base, seg, a..c, faces, px, width - hang, &mut frags);
+                    pre_pieces(b, base, seg, a..c, faces, px, width - hang, &mut sc.frags, &mut sc.runs);
                     a = c;
                 }
             }
+            sc.starts = starts;
         }
         for (start, w) in words(seg).filter(|_| b.kind != Kind::Pre) {
             let breaks: &[usize] = match hyph {
                 // Never hyphenate code.
                 Some(_) if is_mono_at(b, base + start) => &[],
-                Some(h) if !w.contains('\u{ad}') => cache.entry(w).or_insert_with(|| h.breaks(w)),
+                Some(h) if !w.contains('\u{ad}') => sc.hyph.entry(w).or_insert_with(|| h.breaks(w)),
                 _ => &[],
             };
-            fragments(b, base + start, w, faces, px, breaks, &mut frags);
+            fragments(b, base + start, w, faces, px, breaks, &mut sc.frags, &mut sc.runs, &mut sc.cuts);
         }
-        if frags.is_empty() {
+        if sc.frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
             out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None });
             continue;
         }
-        let items: Vec<Item> = frags.iter().map(|f| Item { width: f.width, break_before: false, hard_after: false, join: f.join }).collect();
+        sc.items.clear();
+        sc.items.extend(sc.frags.iter().map(|f| Item { width: f.width, break_before: false, hard_after: false, join: f.join }));
         let first_indent = if si == 0 { indent } else { 0 };
-        for (li, br) in break_items(&items, space, width - first_indent, width - hang).iter().enumerate() {
+        break_items_into(&sc.items, space, width - first_indent, width - hang, &mut sc.best, &mut sc.breaks);
+        let (frags, runs) = (&sc.frags, &sc.runs);
+        for (li, br) in sc.breaks.iter().enumerate() {
             let x0 = margin + if li == 0 { first_indent } else { hang };
             let avail = width - if li == 0 { first_indent } else { hang };
             let line = &frags[br.items.clone()];
             let last = line.last().expect("lines are never empty");
-            let last_style = last.pieces.last().map_or(Style::default(), |p| p.1);
+            let last_style = runs[last.runs.start as usize..last.runs.end as usize].last().map_or(Style::default(), |p| p.1);
             let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", span_px(px, last_style)) } else { 0 };
             // Spaces inside the line: after every fragment that ends a word, but the last.
             let gaps = line[..line.len() - 1].iter().filter(|f| f.join == Join::Space).count() as i32;
@@ -421,11 +444,12 @@ fn set_block<'t>(
                 Align::Right => (x0 + extra.max(0), 0),
                 _ => (x0, 0),
             };
-            let mut pieces = Vec::new();
+            let n: usize = line.iter().map(|f| (f.runs.end - f.runs.start) as usize).sum::<usize>() + br.hyphen as usize;
+            let mut pieces = Vec::with_capacity(n);
             let mut x = start_x;
             let mut gap_i = 0;
             for (k, f) in line.iter().enumerate() {
-                for (range, style, pw) in &f.pieces {
+                for (range, style, pw) in &runs[f.runs.start as usize..f.runs.end as usize] {
                     pieces.push(Piece { x: x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
                     x += pw;
                 }
@@ -453,23 +477,22 @@ fn is_mono_at(b: &Block, at: usize) -> bool {
 /// Preformatted text `seg[r]` as glue-joined fragments, split at character
 /// boundaries where a piece is wider than the line.
 #[allow(clippy::too_many_arguments)]
-fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl Faces, px: u16, width: i32, out: &mut Vec<Frag>) {
+fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl Faces, px: u16, width: i32, out: &mut Vec<Frag>, runs: &mut Vec<Run>) {
     let mut a = r.start;
     while a < r.end {
-        let mut f = measure_range(b, base + a..base + r.end, faces, px);
         let mut end = r.end;
-        if f.width > width {
+        if range_width(b, base + a..base + end, faces, px) > width {
             // The longest prefix that fits (at least one character).
             let mut fit = a + seg[a..].chars().next().map_or(1, char::len_utf8);
             for (i, c) in seg[a..r.end].char_indices().skip(1) {
-                if measure_range(b, base + a..base + a + i + c.len_utf8(), faces, px).width > width {
+                if range_width(b, base + a..base + a + i + c.len_utf8(), faces, px) > width {
                     break;
                 }
                 fit = a + i + c.len_utf8();
             }
             end = fit;
-            f = measure_range(b, base + a..base + end, faces, px);
         }
+        let mut f = measure_range(b, base + a..base + end, faces, px, runs);
         f.join = Join::Glue;
         out.push(f);
         a = end;
@@ -480,15 +503,16 @@ fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl F
 /// break opportunities: hyphenation points, soft hyphens (which are never
 /// drawn) and after dashes already in the text. The last fragment joins the
 /// next word with a space.
-fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[usize], out: &mut Vec<Frag>) {
+#[allow(clippy::too_many_arguments)]
+fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[usize], out: &mut Vec<Frag>, runs: &mut Vec<Run>, cuts: &mut Vec<(usize, usize, Join)>) {
     const SHY: char = '\u{ad}';
     // Most words have nowhere to break: measure them whole.
     if breaks.is_empty() && !word.contains(['\u{ad}', '-', '—', '–', '/']) {
-        out.push(measure_range(b, start..start + word.len(), faces, px));
+        out.push(measure_range(b, start..start + word.len(), faces, px, runs));
         return;
     }
     // (cut offset in the word, bytes to skip there, join before the cut)
-    let mut cuts: Vec<(usize, usize, Join)> = Vec::new();
+    cuts.clear();
     if word.contains(SHY) {
         for (i, _) in word.match_indices(SHY) {
             cuts.push((i, SHY.len_utf8(), Join::Hyphen(0)));
@@ -507,11 +531,11 @@ fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, b
     cuts.dedup_by_key(|c| c.0);
 
     let mut from = 0;
-    for (at, skip, join) in cuts.into_iter().chain(core::iter::once((word.len(), 0, Join::Space))) {
+    for &(at, skip, join) in cuts.iter().chain(core::iter::once(&(word.len(), 0, Join::Space))) {
         if at > from {
-            let mut f = measure_range(b, start + from..start + at, faces, px);
+            let mut f = measure_range(b, start + from..start + at, faces, px, runs);
             f.join = match join {
-                Join::Hyphen(_) => Join::Hyphen(faces.face(f.pieces.last().map_or(Style::default(), |p| p.1)).measure("-", px)),
+                Join::Hyphen(_) => Join::Hyphen(faces.face(runs.last().map_or(Style::default(), |p| p.1)).measure("-", px)),
                 j => j,
             };
             out.push(f);
@@ -524,19 +548,31 @@ fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, b
     }
 }
 
-/// Split a byte range into its style runs and measure them.
-fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Frag {
-    let mut pieces = Vec::new();
-    for (i, span) in b.spans.iter().enumerate() {
-        let end = b.spans.get(i + 1).map_or(b.text.len(), |n| n.start);
-        let (s, e) = (span.start.max(r.start), end.min(r.end));
-        if s < e {
-            let w = faces.face(span.style).measure(&b.text[s..e], span_px(px, span.style));
-            pieces.push((s..e, span.style, w));
-        }
+/// The style runs covering a byte range: (start, end, style) for each.
+fn style_runs(b: &Block, r: Range<usize>) -> impl Iterator<Item = (usize, usize, Style)> + '_ {
+    // Spans are sorted by start: begin at the one containing r.start.
+    let first = b.spans.partition_point(|s| s.start <= r.start).saturating_sub(1);
+    b.spans[first..].iter().enumerate().map_while(move |(k, span)| {
+        let end = b.spans.get(first + k + 1).map_or(b.text.len(), |n| n.start);
+        (span.start < r.end || k == 0).then(|| (span.start.max(r.start), end.min(r.end), span.style))
+    }).filter(|(s, e, _)| s < e)
+}
+
+/// Split a byte range into its style runs (appended to `runs`) and measure them.
+fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16, runs: &mut Vec<Run>) -> Frag {
+    let from = runs.len();
+    let mut width = 0;
+    for (s, e, style) in style_runs(b, r) {
+        let w = faces.face(style).measure(&b.text[s..e], span_px(px, style));
+        runs.push((s..e, style, w));
+        width += w;
     }
-    let width = pieces.iter().map(|p| p.2).sum();
-    Frag { pieces, width, join: Join::Space }
+    Frag { runs: from as u32..runs.len() as u32, width, join: Join::Space }
+}
+
+/// Width of a byte range, without keeping its runs.
+fn range_width(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> i32 {
+    style_runs(b, r).map(|(s, e, style)| faces.face(style).measure(&b.text[s..e], span_px(px, style))).sum()
 }
 
 /// Split lines into pages of at most `height` pixels: each page is a range of
