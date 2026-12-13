@@ -1,0 +1,326 @@
+//! Typesetting EPUB chapters: styled blocks to positioned lines, then pages.
+//!
+//! Each block becomes lines of words placed at absolute x positions (already
+//! justified or centred), so drawing a page is just drawing its pieces. A word
+//! can mix styles ("*Pequod*'s"); each style run is a separate piece.
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use inkfall_epub::content::{Block, Chapter, Kind, Style};
+
+use crate::{
+    font::Font,
+    text::{Item, break_items, words},
+};
+
+/// Picks the font for a text style (falling back when a style is missing).
+pub trait Faces {
+    fn face(&self, style: Style) -> &Font;
+}
+
+/// Where a piece's text comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Byte range in the block's text.
+    Text { start: u32, end: u32 },
+    /// Fixed text the typesetter adds (scene-break ornaments, placeholders).
+    Fixed(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// Left edge, relative to the text column.
+    pub x: i16,
+    pub source: Source,
+    pub style: Style,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TLine {
+    /// Index of the block this line belongs to.
+    pub block: usize,
+    pub px: u16,
+    /// Distance from the line's top to its baseline.
+    pub ascent: i32,
+    /// Baseline-to-baseline height.
+    pub height: i32,
+    /// Extra space above, dropped at the top of a page.
+    pub gap_before: i32,
+    /// Start a new page here (chapter headings).
+    pub page_break_before: bool,
+    /// Don't leave this line last on a page (headings).
+    pub keep_with_next: bool,
+    pub pieces: Vec<Piece>,
+}
+
+impl TLine {
+    pub fn text<'a>(&self, piece: &Piece, chapter: &'a Chapter) -> &'a str {
+        match piece.source {
+            Source::Text { start, end } => &chapter.blocks[self.block].text[start as usize..end as usize],
+            Source::Fixed(s) => s,
+        }
+    }
+}
+
+pub struct Geometry {
+    /// Text column width in pixels.
+    pub width: i32,
+    /// Body text size.
+    pub px: u16,
+}
+
+fn leading(px: u16) -> i32 {
+    px as i32 * 145 / 100
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Justify,
+    Left,
+    Center,
+}
+
+/// Lay out a whole chapter.
+pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
+    let mut out = Vec::new();
+    let mut prev: Option<&Kind> = None;
+    for (bi, b) in ch.blocks.iter().enumerate() {
+        let body = g.px;
+        let em = body as i32;
+        let first = out.is_empty();
+        match &b.kind {
+            Kind::Heading(level) => {
+                let px = match level {
+                    1 => body + 8,
+                    2 => body + 4,
+                    3 => body + 2,
+                    _ => body,
+                };
+                let start = out.len();
+                set_block(&mut out, bi, b, faces, px, g.width, 0, 0, Align::Center);
+                if let Some(l) = out.get_mut(start) {
+                    l.gap_before = if first { 0 } else { leading(body) };
+                    l.page_break_before = *level <= 2 && !matches!(prev, Some(Kind::Heading(_)));
+                }
+                for l in &mut out[start..] {
+                    l.keep_with_next = true;
+                }
+                // A little air between a heading and the text after it.
+                if let Some(l) = out.last_mut() {
+                    l.height += leading(body) / 2;
+                }
+            }
+            Kind::Para => {
+                // No indent on the first paragraph after a heading, break or quote.
+                let indent = if matches!(prev, Some(Kind::Para)) { em * 3 / 2 } else { 0 };
+                set_block(&mut out, bi, b, faces, body, g.width, indent, 0, Align::Justify);
+            }
+            Kind::Quote => {
+                let start = out.len();
+                set_block(&mut out, bi, b, faces, body, g.width - 2 * em, 0, em, Align::Justify);
+                if !matches!(prev, Some(Kind::Quote))
+                    && let Some(l) = out.get_mut(start)
+                {
+                    l.gap_before = leading(body) / 2;
+                }
+            }
+            Kind::Pre => set_block(&mut out, bi, b, faces, body, g.width, 0, 0, Align::Left),
+            Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, body, g.width, leading(body) / 2)),
+            Kind::Image(_) => out.push(fixed_line(bi, "[illustration]", Style { italic: true, bold: false }, faces, body, g.width, leading(body) / 2)),
+        }
+        prev = Some(&b.kind);
+    }
+    out
+}
+
+fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces, px: u16, width: i32, gap: i32) -> TLine {
+    let f = faces.face(style);
+    let w = f.measure(text, px);
+    TLine {
+        block,
+        px,
+        ascent: f.vertical_metrics(px).0,
+        height: leading(px),
+        gap_before: gap,
+        page_break_before: false,
+        keep_with_next: false,
+        pieces: alloc::vec![Piece { x: ((width - w) / 2) as i16, source: Source::Fixed(text), style }],
+    }
+}
+
+/// A word: its pieces (byte range, style, width) and total width.
+struct Word {
+    pieces: Vec<(Range<usize>, Style, i32)>,
+    width: i32,
+}
+
+/// Set one block's text into lines and append them. `\n` forces a break.
+#[allow(clippy::too_many_arguments)]
+fn set_block(out: &mut Vec<TLine>, bi: usize, b: &Block, faces: &impl Faces, px: u16, width: i32, indent: i32, margin: i32, align: Align) {
+    let regular = faces.face(Style::default());
+    let space = regular.measure(" ", px);
+    let ascent = regular.vertical_metrics(px).0;
+    let mut offset = 0;
+    let segments: Vec<&str> = b.text.split('\n').collect();
+    for (si, seg) in segments.iter().enumerate() {
+        let base = offset;
+        offset += seg.len() + 1;
+        let ws: Vec<Word> = words(seg).map(|(start, w)| word(b, base + start..base + start + w.len(), faces, px)).collect();
+        if ws.is_empty() {
+            // An empty segment (two <br>s in a row) is a blank line.
+            out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new() });
+            continue;
+        }
+        let items: Vec<Item> = ws.iter().map(|w| Item { width: w.width, break_before: false, hard_after: false }).collect();
+        let first_indent = if si == 0 { indent } else { 0 };
+        let lines = break_items(&items, space, width - first_indent, width);
+        for (li, (r, justify)) in lines.iter().enumerate() {
+            let x0 = margin + if li == 0 { first_indent } else { 0 };
+            let avail = width - if li == 0 { first_indent } else { 0 };
+            let line = &ws[r.clone()];
+            let natural: i32 = line.iter().map(|w| w.width).sum();
+            let gaps = line.len() as i32 - 1;
+            let extra = avail - natural - space * gaps;
+            let (start_x, stretch) = match align {
+                Align::Justify if *justify && gaps > 0 => (x0, extra.max(0)),
+                Align::Center => (x0 + extra.max(0) / 2, 0),
+                _ => (x0, 0),
+            };
+            let mut pieces = Vec::new();
+            let mut x = start_x;
+            for (i, w) in line.iter().enumerate() {
+                let mut px_x = x;
+                for (range, style, pw) in &w.pieces {
+                    pieces.push(Piece { x: px_x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
+                    px_x += pw;
+                }
+                // Spread the stretch over the gaps without rounding drift.
+                let share = if gaps > 0 { stretch * (i as i32 + 1) / gaps - stretch * i as i32 / gaps } else { 0 };
+                x += w.width + space + share;
+            }
+            out.push(TLine { block: bi, px, ascent, height: leading(px), gap_before: 0, page_break_before: false, keep_with_next: false, pieces });
+        }
+    }
+}
+
+/// Split one word into its style runs and measure them.
+fn word(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> Word {
+    let mut pieces = Vec::new();
+    for (i, span) in b.spans.iter().enumerate() {
+        let end = b.spans.get(i + 1).map_or(b.text.len(), |n| n.start);
+        let (s, e) = (span.start.max(r.start), end.min(r.end));
+        if s < e {
+            let w = faces.face(span.style).measure(&b.text[s..e], px);
+            pieces.push((s..e, span.style, w));
+        }
+    }
+    let width = pieces.iter().map(|p| p.2).sum();
+    Word { pieces, width }
+}
+
+/// Split lines into pages of at most `height` pixels: each page is a range of
+/// line indices.
+pub fn paginate(lines: &[TLine], height: i32) -> Vec<Range<usize>> {
+    let mut pages = Vec::new();
+    let mut start = 0;
+    let mut y = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let gap = if i == start { 0 } else { l.gap_before };
+        let mut need = gap + l.height;
+        // Keep headings with at least two lines of what follows.
+        if l.keep_with_next {
+            need += lines[i + 1..].iter().take_while(|n| n.keep_with_next).map(|n| n.height).sum::<i32>();
+            need += lines[i + 1..].iter().skip_while(|n| n.keep_with_next).take(2).map(|n| n.height).sum::<i32>();
+        }
+        let breaks = i > start && (l.page_break_before || (y + need > height && !(i > 0 && lines[i - 1].keep_with_next)));
+        if breaks {
+            pages.push(start..i);
+            start = i;
+            y = 0;
+        }
+        y += if i == start { 0 } else { l.gap_before } + l.height;
+    }
+    if start < lines.len() || pages.is_empty() {
+        pages.push(start..lines.len());
+    }
+    pages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::tests::TEST_FONT;
+
+    struct One(Font);
+    impl Faces for One {
+        fn face(&self, _: Style) -> &Font {
+            &self.0
+        }
+    }
+
+    /// Parse a snippet; XML needs one root element, so wrap it in a body.
+    fn chapter(html: &str) -> Chapter {
+        Chapter::parse(&alloc::format!("<body>{html}</body>"), "")
+    }
+
+    fn faces() -> One {
+        One(Font::from_bytes(TEST_FONT).unwrap())
+    }
+
+    #[test]
+    fn justifies_to_the_column_and_styles_pieces() {
+        let f = faces();
+        let ch = chapter(&alloc::format!("<p>{}<i>whale</i>, the end.</p>", "word ".repeat(40)));
+        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20 });
+        assert!(lines.len() > 2);
+        // A justified middle line ends at the right edge (within rounding).
+        let mid = &lines[1];
+        let last = mid.pieces.last().unwrap();
+        let right = last.x as i32 + f.0.measure(mid.text(last, &ch), 20);
+        assert!((298..=300).contains(&right), "right edge {right}");
+        // The italic run is its own piece, and the comma after it is not italic.
+        let ch = &ch;
+        let all: Vec<_> = lines.iter().flat_map(|l| l.pieces.iter().map(move |p| (l.text(p, ch), p.style.italic))).collect();
+        assert!(all.contains(&("whale", true)) && all.contains(&(",", false)), "{all:?}");
+    }
+
+    #[test]
+    fn headings_center_break_pages_and_skip_indent() {
+        let f = faces();
+        let ch = chapter("<p>Before.</p><p>Second para.</p><h2>CHAPTER 2</h2><p>After.</p><hr/><p>Scene.</p>");
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        let first_x = |block: usize| lines.iter().find(|l| l.block == block).unwrap().pieces[0].x;
+        assert_eq!(first_x(0), 0, "first paragraph: no indent");
+        assert_eq!(first_x(1), 30, "following paragraph: 1.5em indent");
+        assert!(first_x(2) > 100, "heading is centred");
+        assert_eq!(first_x(3), 0, "no indent after a heading");
+        assert_eq!(first_x(5), 0, "no indent after a scene break");
+        let pages = paginate(&lines, 700);
+        assert_eq!(pages.len(), 2, "chapter heading starts a page");
+        assert_eq!(lines[pages[1].start].block, 2);
+    }
+
+    #[test]
+    fn pages_fill_and_keep_headings_with_text() {
+        let f = faces();
+        let html = alloc::format!("{}<h3>Section</h3><p>Text after the heading.</p>", "<p>Line.</p>".repeat(20));
+        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20 });
+        let h = lines[0].height;
+        // Room for exactly 21 lines: the heading would be last on page 1, so it moves.
+        let pages = paginate(&lines, h * 21 + 5);
+        assert_eq!(lines[pages[1].start].block, 20, "heading moved to the next page");
+        assert!(pages.iter().all(|p| !p.is_empty()));
+        assert_eq!(paginate(&[], 100), alloc::vec![0..0], "empty chapter still has a page");
+    }
+
+    #[test]
+    fn line_breaks_and_quotes() {
+        let f = faces();
+        let ch = chapter("<blockquote><p>one<br/>two</p></blockquote>");
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20 });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].pieces[0].x, 20, "quotes are inset by 1em");
+        assert_eq!(lines[1].text(&lines[1].pieces[0], &ch), "two");
+    }
+}

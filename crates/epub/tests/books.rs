@@ -163,9 +163,16 @@ fn opens_real_books_in_sdcard() {
         let p = book.package.clone();
         assert!(p.title.is_some(), "{}: no title", path.display());
         assert!(!p.spine.is_empty(), "{}: empty spine", path.display());
-        for doc in &p.spine {
-            book.read(doc).unwrap_or_else(|e| panic!("{}: {doc}: {e:?}", path.display()));
+        let (mut blocks, mut words, mut found) = (0, 0, 0);
+        for i in 0..book.spine_len() {
+            let ch = book.chapter(i).unwrap_or_else(|e| panic!("{}: spine {i}: {e:?}", path.display()));
+            blocks += ch.blocks.len();
+            words += ch.blocks.iter().map(|b| b.text.split_whitespace().count()).sum::<usize>();
+            found += book.toc.iter().filter(|t| book.spine_index(&t.path) == Some(i) && t.fragment.as_deref().is_none_or(|f| ch.anchor(f).is_some())).count();
         }
+        assert!(words > 0, "{}: no text", path.display());
+        assert_eq!(found, book.toc.len(), "{}: every TOC entry should land on a block", path.display());
+        eprintln!("  {blocks} blocks, {words} words");
         eprintln!(
             "{}: {:?} by {:?}, {} spine docs, {} toc entries, cover {:?}",
             path.file_name().unwrap().to_string_lossy(),

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod content;
 mod opf;
 mod path;
 mod toc;
@@ -14,6 +15,7 @@ mod zip;
 
 use alloc::{string::String, vec::Vec};
 
+pub use content::Chapter;
 pub use opf::Package;
 pub use toc::TocEntry;
 pub use zip::Zip;
@@ -80,6 +82,30 @@ impl<S: Source> Book<S> {
     /// Raw (decompressed) bytes of a file in the archive, by resolved path.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, Error> {
         self.zip.read(path)
+    }
+
+    /// Number of documents in reading order.
+    pub fn spine_len(&self) -> usize {
+        self.package.spine.len()
+    }
+
+    /// Parse the `i`th document in reading order.
+    pub fn chapter(&mut self, i: usize) -> Result<Chapter, Error> {
+        let path = self.package.spine.get(i).ok_or(Error::Corrupt("spine index out of range"))?.clone();
+        let bytes = self.zip.read(&path)?;
+        Ok(Chapter::parse(&String::from_utf8_lossy(&bytes), path::dir_of(&path)))
+    }
+
+    /// Uncompressed size of each spine document: a cheap stand-in for how much
+    /// text each holds, for "percent read" before the whole book is laid out.
+    pub fn spine_sizes(&self) -> Vec<u64> {
+        let entries = self.zip.entries();
+        self.package.spine.iter().map(|p| entries.iter().find(|e| &e.name == p).map_or(0, |e| e.size)).collect()
+    }
+
+    /// Spine index of a document path (as table-of-contents entries give it).
+    pub fn spine_index(&self, path: &str) -> Option<usize> {
+        self.package.spine.iter().position(|p| p == path)
     }
 
     /// The cover image bytes and media type, if the book declares one.
