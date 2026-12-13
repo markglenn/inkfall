@@ -1,0 +1,231 @@
+//! Reading an EPUB: one chapter document laid out at a time, pages turned
+//! across document boundaries, and where we are in the book.
+
+use alloc::{string::String, vec::Vec};
+use core::ops::Range;
+
+use embedded_graphics::{
+    prelude::*,
+    text::{Baseline, Text},
+};
+use inkfall_epub::{Book, Chapter, Source};
+
+use crate::{
+    display::Framebuffer,
+    typeset::{Faces, Geometry, TLine, paginate, typeset},
+};
+
+/// A place in the book that survives re-layout: document and block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub spine: usize,
+    pub block: usize,
+}
+
+/// Page geometry for book text.
+#[derive(Clone, Copy)]
+pub struct PageBox {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub px: u16,
+}
+
+pub struct EpubReader<F> {
+    book: Book<F>,
+    spine: usize,
+    chapter: Chapter,
+    lines: Vec<TLine>,
+    pages: Vec<Range<usize>>,
+    page: usize,
+    /// Uncompressed size of each document, for percent read.
+    sizes: Vec<u64>,
+    /// Top-level table-of-contents entries: document index and fragment.
+    chapters: Vec<(Option<usize>, Option<String>)>,
+    pbox: PageBox,
+}
+
+impl<F: Source> EpubReader<F> {
+    /// Start reading `book` at `at`.
+    pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
+        let sizes = book.spine_sizes();
+        let chapters = book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect();
+        let mut r = Self { book, spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], page: 0, sizes, chapters, pbox };
+        let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
+        r.load(spine, faces);
+        // The last page starting at or before the saved block.
+        r.page = r.pages.iter().rposition(|p| r.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        r
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.book.package.title.as_deref()
+    }
+
+    /// Lay out document `spine`. Unreadable documents become empty pages.
+    fn load(&mut self, spine: usize, faces: &impl Faces) {
+        self.spine = spine;
+        self.chapter = self.book.chapter(spine).unwrap_or_default();
+        self.lines = typeset(&self.chapter, faces, &Geometry { width: self.pbox.width, px: self.pbox.px });
+        self.pages = paginate(&self.lines, self.pbox.height);
+        self.page = 0;
+    }
+
+    /// Next page, moving into the next document at the end of this one.
+    /// Returns false at the end of the book.
+    pub fn next(&mut self, faces: &impl Faces) -> bool {
+        if self.page + 1 < self.pages.len() {
+            self.page += 1;
+            return true;
+        }
+        // Skip documents with nothing to show.
+        let (spine, page) = (self.spine, self.page);
+        for s in spine + 1..self.book.spine_len() {
+            self.load(s, faces);
+            if !self.lines.is_empty() {
+                return true;
+            }
+        }
+        // End of the book: stay where we were.
+        if self.spine != spine {
+            self.load(spine, faces);
+            self.page = page;
+        }
+        false
+    }
+
+    /// Previous page, moving to the end of the previous document.
+    pub fn prev(&mut self, faces: &impl Faces) -> bool {
+        if self.page > 0 {
+            self.page -= 1;
+            return true;
+        }
+        let spine = self.spine;
+        for s in (0..spine).rev() {
+            self.load(s, faces);
+            if !self.lines.is_empty() {
+                self.page = self.pages.len() - 1;
+                return true;
+            }
+        }
+        if self.spine != spine {
+            self.load(spine, faces);
+        }
+        false
+    }
+
+    pub fn position(&self) -> Position {
+        let block = self.pages.get(self.page).and_then(|p| self.lines.get(p.start)).map_or(0, |l| l.block);
+        Position { spine: self.spine, block }
+    }
+
+    /// Percent of the book read through the current page (by document size).
+    pub fn percent(&self) -> u8 {
+        let total: u64 = self.sizes.iter().sum();
+        if total == 0 {
+            return 0;
+        }
+        let before: u64 = self.sizes[..self.spine.min(self.sizes.len())].iter().sum();
+        let here = self.sizes.get(self.spine).copied().unwrap_or(0) * (self.page as u64 + 1) / self.pages.len().max(1) as u64;
+        ((before + here) * 100 / total).min(100) as u8
+    }
+
+    /// (current chapter number, chapter count) from the table of contents.
+    /// The number is 0 before the first chapter (front matter).
+    pub fn chapter_number(&self) -> (usize, usize) {
+        let pos = self.position();
+        let current = self
+            .chapters
+            .iter()
+            .filter(|(spine, frag)| match spine {
+                Some(s) if *s < pos.spine => true,
+                Some(s) if *s == pos.spine => frag.as_deref().is_none_or(|f| self.chapter.anchor(f).is_some_and(|b| b <= pos.block)),
+                _ => false,
+            })
+            .count();
+        (current, self.chapters.len())
+    }
+
+    /// Page number within the current document, and its page count.
+    pub fn page_in_document(&self) -> (usize, usize) {
+        (self.page, self.pages.len())
+    }
+
+    pub fn render(&self, fb: &mut Framebuffer, faces: &impl Faces) {
+        let Some(range) = self.pages.get(self.page) else { return };
+        let mut y = self.pbox.top;
+        for (i, l) in self.lines[range.clone()].iter().enumerate() {
+            if i > 0 {
+                y += l.gap_before;
+            }
+            let baseline = y + l.ascent;
+            for p in &l.pieces {
+                let style = faces.face(p.style).style(l.px);
+                let at = Point::new(self.pbox.left + p.x as i32, baseline);
+                let _ = Text::with_baseline(l.text(p, &self.chapter), at, style, Baseline::Alphabetic).draw(fb);
+            }
+            y += l.height;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::{Font, tests::TEST_FONT};
+    use inkfall_epub::content::Style;
+
+    struct One(Font);
+    impl Faces for One {
+        fn face(&self, _: Style) -> &Font {
+            &self.0
+        }
+    }
+
+    /// The real book, if it's in sdcard/ (the test is skipped otherwise).
+    fn moby() -> Option<Book<Vec<u8>>> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub"))?;
+        Book::open(std::fs::read(path).ok()?).ok()
+    }
+
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24 };
+
+    #[test]
+    fn pages_through_documents_and_back() {
+        let Some(book) = moby() else { return };
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
+        let mut fb = Framebuffer::new();
+        let start = r.position();
+        // Walk forward across at least one document boundary, then back again.
+        let mut turns = 0;
+        while r.position().spine == start.spine {
+            assert!(r.next(&f), "ran out of book");
+            turns += 1;
+        }
+        r.render(&mut fb, &f);
+        assert!(fb.as_bytes().iter().any(|b| *b != 0xFF), "the page has text");
+        for _ in 0..turns {
+            assert!(r.prev(&f));
+        }
+        assert_eq!(r.position(), start);
+        assert!(!r.prev(&f), "can't go before the start");
+    }
+
+    #[test]
+    fn resumes_at_a_saved_position_and_counts_chapters() {
+        let Some(book) = moby() else { return };
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
+        for _ in 0..120 {
+            r.next(&f);
+        }
+        let (pos, pct, ch) = (r.position(), r.percent(), r.chapter_number());
+        assert!(ch.0 > 0 && ch.0 <= ch.1, "{ch:?}");
+        assert!((1..100).contains(&pct), "{pct}% after 120 pages");
+        let r2 = EpubReader::open(moby().unwrap(), pos, &f, PBOX);
+        assert_eq!((r2.position(), r2.percent(), r2.chapter_number()), (pos, pct, ch));
+    }
+}

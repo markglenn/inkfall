@@ -44,48 +44,13 @@ impl Layout {
             return;
         }
 
-        // Choose all of the paragraph's breaks together (a small version of TeX's
-        // algorithm): minimise the summed squared slack of every line except the
-        // last, so spacing is even down the paragraph instead of one tight line
-        // followed by a loose one, as greedy filling gives on a narrow column.
-        // best[i] = (cost of setting tokens i.., end of the first line).
-        let n = tokens.len();
-        let mut best: Vec<(i64, usize)> = alloc::vec![(i64::MAX, n); n + 1];
-        best[n] = (0, n);
-        for i in (0..n).rev() {
-            let avail = self.width - if i == 0 { self.indent } else { 0 };
-            let mut width = 0;
-            for j in i + 1..=n {
-                let t = &tokens[j - 1];
-                if j > i + 1 && t.break_before {
-                    break;
-                }
-                width += t.width + if j > i + 1 { self.space } else { 0 };
-                if width > avail && j > i + 1 {
-                    break;
-                }
-                let last = j == n;
-                let slack = (avail - width).max(0) as i64;
-                let cost = if last || t.hard_after { 0 } else { slack * slack };
-                if best[j].0 != i64::MAX && best[j].0 + cost < best[i].0 {
-                    best[i] = (best[j].0 + cost, j);
-                }
-                if t.hard_after {
-                    break;
-                }
-            }
-        }
-
-        let mut i = 0;
-        while i < n {
-            let j = best[i].1;
-            let last_tok = &tokens[j - 1];
+        let items: Vec<Item> = tokens.iter().map(|t| Item { width: t.width, break_before: t.break_before, hard_after: t.hard_after }).collect();
+        for (r, justify) in break_items(&items, self.space, self.width - self.indent, self.width) {
             out.push(Line {
-                range: base + tokens[i].start..base + last_tok.end,
-                indent: i == 0,
-                justify: j < n && !last_tok.hard_after,
+                range: base + tokens[r.start].start..base + tokens[r.end - 1].end,
+                indent: r.start == 0,
+                justify,
             });
-            i = j;
         }
     }
 
@@ -129,6 +94,61 @@ impl Layout {
         }
         out
     }
+}
+
+/// A word to set: its width and whether it must start or end a line.
+#[derive(Clone, Copy, Debug)]
+pub struct Item {
+    pub width: i32,
+    /// Always starts a line.
+    pub break_before: bool,
+    /// Always ends a line (and that line isn't justified).
+    pub hard_after: bool,
+}
+
+/// Choose all of a paragraph's line breaks together (a small version of TeX's
+/// algorithm): minimise the summed squared slack of every line except the
+/// last, so spacing is even down the paragraph instead of one tight line
+/// followed by a loose one, as greedy filling gives on a narrow column.
+///
+/// The first line is `first_avail` wide, the rest `avail`. Returns each line's
+/// item range and whether to justify it (not the last line or a forced break).
+/// An item wider than the line gets a line of its own.
+pub fn break_items(items: &[Item], space: i32, first_avail: i32, avail: i32) -> Vec<(Range<usize>, bool)> {
+    let n = items.len();
+    // best[i] = (cost of setting items i.., end of the line starting at i).
+    let mut best: Vec<(i64, usize)> = alloc::vec![(i64::MAX, n); n + 1];
+    best[n] = (0, n);
+    for i in (0..n).rev() {
+        let room = if i == 0 { first_avail } else { avail };
+        let mut width = 0;
+        for j in i + 1..=n {
+            let t = &items[j - 1];
+            if j > i + 1 && t.break_before {
+                break;
+            }
+            width += t.width + if j > i + 1 { space } else { 0 };
+            if width > room && j > i + 1 {
+                break;
+            }
+            let slack = (room - width).max(0) as i64;
+            let cost = if j == n || t.hard_after { 0 } else { slack * slack };
+            if best[j].0 != i64::MAX && best[j].0 + cost < best[i].0 {
+                best[i] = (best[j].0 + cost, j);
+            }
+            if t.hard_after {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let j = best[i].1;
+        out.push((i..j, j < n && !items[j - 1].hard_after));
+        i = j;
+    }
+    out
 }
 
 struct Token {

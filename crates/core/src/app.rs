@@ -15,9 +15,12 @@ use crate::{
     image::Gray,
     input::Event,
     library::{self, BookInfo, COVER_BOX, Kind, THUMB_BOX},
+    reader::{EpubReader, PageBox, Position},
     storage::Storage,
     text::{self, Layout, Line},
+    typeset::Faces,
 };
+use inkfall_epub::content::Style;
 
 /// The faces the UI uses, loaded from the SD card's `fonts/` folder. Book text
 /// styles are optional: without them, bold and italic fall back to `reader`.
@@ -30,6 +33,20 @@ pub struct Fonts {
     pub reader_bold_italic: Option<Font>,
 }
 
+impl Faces for Fonts {
+    /// Book text font for a style, falling back to the nearest one available.
+    fn face(&self, s: Style) -> &Font {
+        let (b, i) = (self.reader_bold.as_ref(), self.reader_italic.as_ref());
+        let pick = match (s.bold, s.italic) {
+            (true, true) => self.reader_bold_italic.as_ref().or(b).or(i),
+            (true, false) => b,
+            (false, true) => i,
+            (false, false) => None,
+        };
+        pick.unwrap_or(&self.reader)
+    }
+}
+
 // Library screen geometry.
 const SIDE: i32 = 24;
 const HEADER_H: i32 = 84;
@@ -39,6 +56,8 @@ const TEXT_X: i32 = THUMB_X + THUMB_BOX.0 as i32 + 16;
 
 // Detail screen geometry.
 const BACK_H: i32 = 64;
+const BUTTON_H: i32 = 60;
+const BUTTON_TOP: i32 = HEIGHT as i32 - BUTTON_H - 36;
 
 // Reader geometry.
 const READER_PX: u16 = 24;
@@ -50,20 +69,39 @@ const FOOTER_H: i32 = 64;
 const READER_WIDTH: i32 = WIDTH as i32 - 2 * READER_SIDE;
 pub const ROWS: usize = ((HEIGHT as i32 - READER_TOP - FOOTER_H) / READER_LEADING) as usize;
 
-enum Screen {
+/// Text page box for EPUBs: the same margins as plain text.
+const EPUB_BOX: PageBox =
+    PageBox { left: READER_SIDE, top: READER_TOP, width: READER_WIDTH, height: HEIGHT as i32 - READER_TOP - FOOTER_H, px: READER_PX };
+
+enum Screen<F> {
     Library { selected: usize },
     Detail { book: usize },
     Reader { book: usize, body: String, lines: Vec<Line>, page: usize },
+    Epub { book: usize, reader: alloc::boxed::Box<EpubReader<F>> },
+}
+
+/// Where a reader left a book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spot {
+    Page(usize),
+    Epub(Position),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Progress {
+    spot: Spot,
+    percent: u8,
 }
 
 pub struct App<S: Storage> {
     storage: S,
     fonts: Fonts,
     books: Vec<BookInfo>,
-    screen: Screen,
+    screen: Screen<S::File>,
     policy: RefreshPolicy,
-    /// Last page and page count per book file, for library progress. In memory only for now.
-    progress: BTreeMap<String, (usize, usize)>,
+    /// Where each book (by file) was left, for resuming and library progress.
+    /// In memory only for now.
+    progress: BTreeMap<String, Progress>,
 }
 
 impl<S: Storage> App<S> {
@@ -118,10 +156,31 @@ impl<S: Storage> App<S> {
             Screen::Detail { book } => {
                 let b = *book;
                 match ev {
-                    Event::Home | Event::Power => self.go_library(b),
+                    Event::Home => self.go_library(b),
                     Event::Tap { y, .. } if (y as i32) < BACK_H => self.go_library(b),
+                    Event::Power => self.open_epub(b)?,
+                    Event::Tap { y, .. } if (BUTTON_TOP..BUTTON_TOP + BUTTON_H).contains(&(y as i32)) => self.open_epub(b)?,
                     _ => return None,
                 }
+            }
+            Screen::Epub { book, reader } => {
+                let forward = match ev {
+                    Event::Next => true,
+                    Event::Prev => false,
+                    Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
+                    Event::Home | Event::Power => {
+                        let b = *book;
+                        let p = Progress { spot: Spot::Epub(reader.position()), percent: reader.percent() };
+                        self.progress.insert(self.books[b].file.clone(), p);
+                        let mode = self.go_detail(b);
+                        return Some(self.policy.decide(mode));
+                    }
+                };
+                let moved = if forward { reader.next(&self.fonts) } else { reader.prev(&self.fonts) };
+                if !moved {
+                    return None;
+                }
+                RefreshMode::Fast
             }
             Screen::Reader { book, lines, page, .. } => {
                 let pages = page_count(lines.len());
@@ -132,7 +191,8 @@ impl<S: Storage> App<S> {
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
                     Event::Home | Event::Power => {
                         let (b, p) = (*book, *page);
-                        self.progress.insert(self.books[b].file.clone(), (p, pages));
+                        let pr = Progress { spot: Spot::Page(p), percent: percent(p, pages) as u8 };
+                        self.progress.insert(self.books[b].file.clone(), pr);
                         let mode = self.go_library(b);
                         return Some(self.policy.decide(mode));
                     }
@@ -153,8 +213,29 @@ impl<S: Storage> App<S> {
         RefreshMode::Full
     }
 
+    fn go_detail(&mut self, book: usize) -> RefreshMode {
+        self.screen = Screen::Detail { book };
+        RefreshMode::Full
+    }
+
+    /// Start or continue reading an EPUB from its detail page.
+    fn open_epub(&mut self, i: usize) -> Option<RefreshMode> {
+        if self.books[i].problem.is_some() {
+            return None;
+        }
+        let file = self.storage.open(&self.books[i].file)?;
+        let book = inkfall_epub::Book::open(file).ok()?;
+        let at = match self.progress.get(&self.books[i].file) {
+            Some(Progress { spot: Spot::Epub(p), .. }) => *p,
+            _ => Position::default(),
+        };
+        let reader = EpubReader::open(book, at, &self.fonts, EPUB_BOX);
+        self.screen = Screen::Epub { book: i, reader: alloc::boxed::Box::new(reader) };
+        Some(RefreshMode::Full)
+    }
+
     /// Open the book at `i`: plain text goes straight to the reader; EPUBs show
-    /// their detail page (chapter rendering is the next step).
+    /// their detail page first.
     fn activate(&mut self, i: usize) -> Option<RefreshMode> {
         match self.books[i].kind {
             Kind::Epub => {
@@ -172,7 +253,11 @@ impl<S: Storage> App<S> {
         let font = &self.fonts.reader;
         let layout = Layout { width: READER_WIDTH, indent: READER_PX as i32 * 3 / 2, space: font.measure(" ", READER_PX) };
         let lines = layout.wrap(&body, |s| font.measure(s, READER_PX));
-        let page = self.progress.get(&file).map(|p| p.0).unwrap_or(0).min(page_count(lines.len()) - 1);
+        let saved = match self.progress.get(&file) {
+            Some(Progress { spot: Spot::Page(p), .. }) => *p,
+            _ => 0,
+        };
+        let page = saved.min(page_count(lines.len()) - 1);
         self.screen = Screen::Reader { book: i, body, lines, page };
         Some(RefreshMode::Full)
     }
@@ -183,6 +268,7 @@ impl<S: Storage> App<S> {
             Screen::Library { selected } => self.render_library(fb, *selected),
             Screen::Detail { book } => self.render_detail(fb, &self.books[*book]),
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
+            Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
         }
     }
 
@@ -221,7 +307,7 @@ impl<S: Storage> App<S> {
             draw_text(fb, &ellipsize(sub, &meta, text_w), Point::new(TEXT_X, top + 46), meta, Baseline::Top);
 
             let (label, frac) = match self.progress.get(&b.file) {
-                Some(&(page, pages)) => (format!("{}%", percent(page, pages)), (page + 1, pages)),
+                Some(p) => (format!("{}%", p.percent), (p.percent as usize, 100)),
                 None => (String::from("New"), (0, 1)),
             };
             let lw = meta.measure(&label);
@@ -257,14 +343,47 @@ impl<S: Storage> App<S> {
             (None, 1) => String::from("1 chapter"),
             (None, n) => format!("{n} chapters"),
         };
+        let progress = self.progress.get(&b.file);
+        let info = match progress {
+            Some(p) if b.problem.is_none() => format!("{}% read  •  {info}", p.percent),
+            _ => info,
+        };
         y = draw_centered_wrapped(fb, &info, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 10, 1);
 
         if let Some(d) = &b.description {
-            let lines = (HEIGHT as i32 - y - 24) / 26;
+            let lines = (BUTTON_TOP - y - 30) / 26;
             if lines > 0 {
                 draw_centered_wrapped(fb, d, f.ui.style(20), WIDTH as i32 - 2 * SIDE, y + 18, lines as usize);
             }
         }
+
+        if b.problem.is_none() {
+            // Filled button, white label: the one action on this page.
+            let r = Rectangle::new(Point::new(SIDE, BUTTON_TOP), Size::new(WIDTH - 2 * SIDE as u32, BUTTON_H as u32));
+            let _ = RoundedRectangle::with_equal_corners(r, Size::new(12, 12)).into_styled(PrimitiveStyle::with_fill(INK)).draw(fb);
+            let label = if progress.is_some() { "Continue Reading" } else { "Start Reading" };
+            let st = f.ui_bold.style(24).with_color(PAPER);
+            let w = st.measure(label);
+            draw_text(fb, label, Point::new((WIDTH as i32 - w) / 2, BUTTON_TOP + BUTTON_H / 2), st, Baseline::Middle);
+        }
+    }
+
+    fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
+        reader.render(fb, &self.fonts);
+        // Footer, as in the mockup: chapter on the left, percent on the right, bar below.
+        let meta = self.fonts.ui.style(20);
+        let y = HEIGHT as i32 - FOOTER_H + 10;
+        let pct = reader.percent();
+        let right = format!("{pct}%");
+        let rw = meta.measure(&right);
+        let left = match reader.chapter_number() {
+            (0, _) => ellipsize(&b.title, &meta, READER_WIDTH - rw - 24),
+            (n, total) => format!("Ch. {n} of {total}"),
+        };
+        draw_text(fb, &left, Point::new(READER_SIDE, y), meta, Baseline::Top);
+        draw_text(fb, &right, Point::new(WIDTH as i32 - READER_SIDE - rw, y), meta, Baseline::Top);
+        let bar = Rectangle::new(Point::new(READER_SIDE, HEIGHT as i32 - 22), Size::new(READER_WIDTH as u32, 6));
+        progress_bar(fb, bar, (pct as usize, 100));
     }
 
     fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
@@ -449,7 +568,7 @@ mod tests {
         a.render(&mut Framebuffer::new());
         assert_eq!(a.handle(Event::Home), Some(RefreshMode::Full));
         a.render(&mut Framebuffer::new());
-        assert_eq!(a.progress.get("b.txt").map(|p| p.0), Some(1));
+        assert_eq!(a.progress.get("b.txt").map(|p| p.spot), Some(Spot::Page(1)));
         assert!(matches!(a.screen, Screen::Library { selected: 1 }), "returns to the same row");
     }
 
