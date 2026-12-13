@@ -13,8 +13,10 @@
 //! ```text
 //! inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2]
 //!     [--axes wght=500,opsz=12] [--charset latin|latin-ext|cyrillic|greek|all]
-//!     [--hint auto|native]
+//!     [--chars e06e,e060,...] [--hint auto|native]
 //! ```
+//!
+//! `--chars` takes exactly the listed codepoints (hex), for icon fonts.
 
 use std::process::ExitCode;
 
@@ -102,6 +104,13 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--charset" => ranges = charset(&it.next().ok_or("--charset needs a value")?)?,
+            "--chars" => {
+                let v = it.next().ok_or("--chars needs a list of hex codepoints")?;
+                ranges = v
+                    .split(',')
+                    .map(|h| u32::from_str_radix(h.trim().trim_start_matches("0x"), 16).map(|c| (c, c)).map_err(|_| format!("bad codepoint {h:?}")))
+                    .collect::<Result<_, _>>()?;
+            }
             "-h" | "--help" => return Err(String::new()),
             _ => pos.push(a),
         }
@@ -121,7 +130,7 @@ fn main() -> ExitCode {
             }
             eprintln!(
                 "usage: inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2] [--axes wght=500,opsz=12]\n\
-                 \x20      [--charset latin|latin-ext|cyrillic|greek|all] [--hint auto|native]"
+                 \x20      [--charset latin|latin-ext|cyrillic|greek|all] [--chars e06e,e060] [--hint auto|native]"
             );
             return ExitCode::from(2);
         }

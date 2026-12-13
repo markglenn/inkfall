@@ -110,11 +110,18 @@ Do this before hardware bring-up; the device is much slower.
 - Measure in the simulator with a release build and per-frame timings.
 - **Done when:** page draw is several times faster in the simulator, with identical output (test compares framebuffers).
 
-### 5. Design polish
-- Icons (a small icon font or hand-made bitmaps): back chevron, bookmark, battery, nav.
+### 5. Design polish (icons done; detail page count and footer time left done)
+- Icons: done. Lucide (ISC) through `inkfall-fontgen --chars` into
+  `fonts/icons.ifnt` (unhinted: the auto-hinter bends the curves), sizes
+  20-40; filled variants ink what the outline encloses. Back, bookmark, book,
+  compass, folder, settings; add one by its codepoint in `icons.rs` and
+  `make-fonts.sh`. The battery is drawn in code (follows its level). The
+  detail page's back link uses Back.
 - Library: battery %, placeholder tabs, bottom nav, spacing as in the mockup.
-- Detail page: page count ("161 of 384 pages", needs step 2), "Add to Favorites".
-- Reader footer: time left (needs step 3).
+- Detail page: "Add to Favorites"; "42% • 161 of 384 pages" order and a bar
+  under it, as in the mockup (the page count itself is done).
+- Reader footer: done, deliberately unlike the mockup: page within the chapter
+  ("12/36"), chapter name centred, percent and time left. To be configurable.
 - Cover/sleep screen: full-screen dithered cover.
 - Settings: font size (9 sizes exist), margins, line spacing, refresh frequency.
 - **Done when:** each screen matches the mockup side by side.
