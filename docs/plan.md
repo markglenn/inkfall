@@ -34,7 +34,7 @@ book detail, reader. The library tabs are placeholders.
 | `4b17c1f` | EPUB chapters in the reader: XHTML to styled blocks; mixed-font typesetting; headings, quotes, scene breaks; pages across spine documents; chapter number and percent footer; Start/Continue Reading |
 | `3df3673` | Overly loose justified lines are set ragged |
 | `c5f4193` | Hyphenation: Liang's algorithm, US English TeX patterns, trie; 1 em maximum word gap |
-| `61b807c` | CSS subset: linked/`<style>`/inline sheets; element, class, id, descendant selectors; alignment, indents (hanging), margins, font style/weight/size, `display: none`, page breaks, `all: initial`; URLs break after `/` |
+| `ae73d1e` | CSS subset: linked/`<style>`/inline sheets; element, class, id, descendant selectors; alignment, indents (hanging), margins, font style/weight/size, `display: none`, page breaks, `all: initial`; URLs break after `/` |
 
 Current numbers (Moby Dick, on the PC): 1,951 pages; whole-book layout takes
 ~117 ms; page draw ~1.8 ms. Expect the ESP32-S3 to be roughly 20-50× slower.
