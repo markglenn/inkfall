@@ -87,12 +87,17 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - **Done when:** the Rails book's install section matches a desktop viewer in
   structure (code in mono, bullets, boxed sidebar).
 
-### 3. Saved state (positions done; still open: time left; favourites and settings wait for their UI in step 5)
+### 3. Saved state (positions and time left done; favourites and settings wait for their UI in step 5)
 - Reading position, favourites and settings written to the card (small files, written atomically).
   Positions: `.inkfall/<book>.read`, own format version and no book stamp (a
   cache change or re-copied book keeps it); noted on every turn, written when
   idle and on leaving the book. Resume is to the page holding the saved block.
 - "Time left" from measured reading speed (pages per minute, smoothed).
+  Done: `App::set_time` (the runner's monotonic clock); forward turns 2 s-10 min
+  apart are samples, averaged then smoothed (1/5 weight); one speed for all
+  books in `.inkfall/speed`, written on leaving a book; shown after 5 samples
+  with exact page counts. The footer's speed catches up only at a new document,
+  so pages drawn ahead stay right. Firmware must call `set_time`.
 - **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
 
 ### 4. Faster drawing (done: column blits, pixel-identical; draw-ahead of the next page and look-ahead layout of the next document; layout allocations cut 3-8x and CSS rules indexed, output identical; still open: device measurements)

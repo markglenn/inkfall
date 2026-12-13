@@ -177,6 +177,59 @@ impl Progress {
     }
 }
 
+/// Reading speed, measured from page turns: smoothed time per page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Speed {
+    ms_per_page: u32,
+    samples: u32,
+}
+
+impl Speed {
+    const MAGIC: &[u8; 4] = b"IKSP";
+    const FILE: &str = "speed";
+    /// Turns faster than this are skimming; slower, the reader stepped away.
+    const SAMPLE: core::ops::RangeInclusive<u64> = 2_000..=600_000;
+    /// Samples before an estimate is shown.
+    const SHOWN_AFTER: u32 = 5;
+
+    /// One page read in `ms`. The first samples are averaged; after that,
+    /// each counts a fifth, so the estimate follows the current book.
+    fn sample(&mut self, ms: u64) {
+        if !Self::SAMPLE.contains(&ms) {
+            return;
+        }
+        let n = (self.samples as u64 + 1).min(5);
+        self.ms_per_page = ((self.ms_per_page as u64 * (n - 1) + ms) / n) as u32;
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    /// "1h 17m left" for `pages` more pages, once there's enough to go on.
+    fn time_left(&self, pages: usize) -> Option<String> {
+        if self.samples < Self::SHOWN_AFTER || pages == 0 {
+            return None;
+        }
+        let min = (pages as u64 * self.ms_per_page as u64).div_ceil(60_000);
+        Some(match (min / 60, min % 60) {
+            (0, m) => format!("{m}m left"),
+            (h, 0) => format!("{h}h left"),
+            (h, m) => format!("{h}h {m}m left"),
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = cache::Writer::state(Self::MAGIC);
+        w.u32(self.ms_per_page);
+        w.u32(self.samples);
+        w.0
+    }
+
+    fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = cache::Reader::state(data, Self::MAGIC)?;
+        let s = Self { ms_per_page: r.u32()?, samples: r.u32()? };
+        r.done().then_some(s)
+    }
+}
+
 pub struct App<S: Storage> {
     storage: S,
     fonts: Fonts,
@@ -188,6 +241,16 @@ pub struct App<S: Storage> {
     progress: BTreeMap<String, Progress>,
     /// Books whose progress changed since it was last written to the card.
     unsaved: BTreeSet<String>,
+    speed: Speed,
+    /// The speed the footer's estimate uses: caught up with `speed` when a
+    /// book opens and at each new document, so between those the estimate
+    /// changes only with the page (and pages drawn ahead stay right).
+    shown_speed: Speed,
+    /// The clock, in milliseconds (from [`set_time`](Self::set_time)).
+    now: Option<u64>,
+    /// When the page showing was turned to, if it was a forward turn
+    /// (the next forward turn measures how long it took to read).
+    turned_at: Option<u64>,
     /// Page counts per document, by book file (from the cache or built here).
     pages: BTreeMap<String, Vec<u32>>,
     /// Books still needing page counts, next first; and the one in progress.
@@ -224,6 +287,7 @@ impl<S: Storage> App<S> {
                 None => queue.push_back(i),
             }
         }
+        let speed = storage.read_cache(Speed::FILE).and_then(|d| Speed::decode(&d)).unwrap_or_default();
         Self {
             storage,
             fonts,
@@ -231,8 +295,12 @@ impl<S: Storage> App<S> {
             books,
             screen: Screen::Library { selected: 0 },
             policy: RefreshPolicy::new(10),
+            speed,
+            shown_speed: speed,
             progress,
             unsaved: BTreeSet::new(),
+            now: None,
+            turned_at: None,
             pages,
             queue,
             job: None,
@@ -343,6 +411,13 @@ impl<S: Storage> App<S> {
         self.queue.push_front(i);
     }
 
+    /// Tell the app the time: a monotonic clock in milliseconds, before each
+    /// [`handle`](Self::handle). It measures reading speed for "time left";
+    /// without it there is no estimate.
+    pub fn set_time(&mut self, ms: u64) {
+        self.now = Some(ms);
+    }
+
     pub fn books(&self) -> &[BookInfo] {
         &self.books
     }
@@ -398,14 +473,31 @@ impl<S: Storage> App<S> {
                         let b = *book;
                         self.note_progress();
                         self.save_progress();
+                        self.storage.write_cache(Speed::FILE, &self.speed.encode());
+                        self.turned_at = None;
                         let mode = self.go_detail(b);
                         return Some(self.policy.decide(mode));
                     }
                 };
                 let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
+                let document = reader.key().0;
                 let moved = if forward { reader.next(&ts) } else { reader.prev(&ts) };
                 if !moved {
                     return None;
+                }
+                // Reading speed: how long the page just left took to read.
+                if let (true, Some(t0), Some(now)) = (forward, self.turned_at, self.now) {
+                    self.speed.sample(now.saturating_sub(t0));
+                }
+                self.turned_at = if forward { self.now } else { None };
+                // A new document: the estimate catches up. A page drawn ahead
+                // showed the old one, so redraw it if the text changed.
+                if reader.key().0 != document && self.shown_speed != self.speed {
+                    let left = reader.footer().page.map(|(n, t)| t - n);
+                    if left.and_then(|l| self.shown_speed.time_left(l)) != left.and_then(|l| self.speed.time_left(l)) {
+                        self.ahead = None;
+                    }
+                    self.shown_speed = self.speed;
                 }
                 RefreshMode::Fast
             }
@@ -490,6 +582,8 @@ impl<S: Storage> App<S> {
             _ => Position::default(),
         };
         let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, EPUB_BOX);
+        self.turned_at = self.now;
+        self.shown_speed = self.speed;
         match self.pages.get(&self.books[i].file) {
             Some(c) => reader.set_page_counts(c.clone()),
             None => self.prioritize(i),
@@ -642,12 +736,16 @@ impl<S: Storage> App<S> {
         self.render_footer(fb, b, reader.footer());
     }
 
-    /// Footer, as in the mockup: chapter on the left, percent on the right, bar below.
+    /// Footer, as in the mockup: chapter on the left; percent and time left
+    /// on the right; bar below.
     fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, f: reader::Footer) {
         let meta = self.fonts.ui.style(20);
         let y = HEIGHT as i32 - FOOTER_H + 10;
         let pct = f.percent;
-        let right = format!("{pct}%");
+        let right = match f.page.and_then(|(n, t)| self.shown_speed.time_left(t - n)) {
+            Some(left) => format!("{pct}%  •  {left}"),
+            None => format!("{pct}%"),
+        };
         let rw = meta.measure(&right);
         let left = match f.chapter {
             (0, _) => ellipsize(&b.title, &meta, READER_WIDTH - rw - 24),
@@ -994,7 +1092,16 @@ mod tests {
         let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
             return;
         };
-        let mut a = App::new(mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        // A reader with a known speed and a clock: footers show time left,
+        // and every turn changes the measured speed.
+        let card = mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]);
+        card.1.borrow_mut().insert(Speed::FILE.to_owned(), Speed { ms_per_page: 45_000, samples: 9 }.encode());
+        let mut a = App::new(card, fonts());
+        while a.busy() {
+            a.tick(); // page counts, for the estimate
+        }
+        let mut clock = 0;
+        a.set_time(clock);
         a.handle(Event::Power);
         a.handle(Event::Power);
         let (mut fb, mut spare) = (alloc::boxed::Box::new(Framebuffer::new()), alloc::boxed::Box::new(Framebuffer::new()));
@@ -1009,6 +1116,8 @@ mod tests {
                 Screen::Epub { reader, .. } => reader.key().0,
                 _ => unreachable!(),
             };
+            clock += 20_000 + 7_000 * (turns % 5);
+            a.set_time(clock);
             if a.handle(Event::Next).is_none() {
                 break;
             }
@@ -1029,6 +1138,75 @@ mod tests {
         assert!(boundaries >= 2, "crossed documents: {boundaries}");
         assert!(hits * 10 >= turns * 9, "{hits} of {turns} turns drawn ahead");
         std::eprintln!("drawn ahead: {hits} of {turns} turns, {boundaries} document boundaries");
+    }
+
+    #[test]
+    fn reading_speed_samples_and_estimates() {
+        let mut s = Speed::default();
+        s.sample(500);
+        s.sample(3_600_000);
+        assert_eq!(s.samples, 0, "skims and breaks don't count");
+        for ms in [30_000, 60_000, 30_000, 60_000] {
+            s.sample(ms);
+        }
+        assert_eq!((s.ms_per_page, s.samples), (45_000, 4), "early samples are averaged");
+        assert_eq!(s.time_left(100), None, "not enough to go on yet");
+        s.sample(45_000);
+        assert_eq!(s.time_left(100).as_deref(), Some("1h 15m left"));
+        assert_eq!(s.time_left(80).as_deref(), Some("1h left"));
+        assert_eq!(s.time_left(1).as_deref(), Some("1m left"));
+        assert_eq!(s.time_left(0), None, "the last page");
+        // Later samples each count a fifth.
+        s.sample(95_000);
+        assert_eq!(s.ms_per_page, 55_000);
+        assert_eq!(Speed::decode(&s.encode()), Some(s));
+        assert_eq!(Speed::decode(&s.encode()[..10]), None);
+    }
+
+    #[test]
+    fn time_left_is_measured_and_kept() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let Some(path) = std::fs::read_dir(dir).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub")) else {
+            return;
+        };
+        let mut a = App::new(mem(vec![("m.epub".to_owned(), std::fs::read(path).unwrap())]), fonts());
+        while a.busy() {
+            a.tick();
+        }
+        let mut clock = 1_000;
+        a.set_time(clock);
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        let shown = |a: &App<Mem>| {
+            let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
+            let (n, t) = reader.page_number().unwrap();
+            a.shown_speed.time_left(t - n)
+        };
+        assert_eq!(shown(&a), None, "no speed yet");
+        // Read 40 s a page, through to the next document.
+        let Screen::Epub { reader, .. } = &a.screen else { panic!() };
+        let start = reader.key().0;
+        while matches!(&a.screen, Screen::Epub { reader, .. } if reader.key().0 <= start + 1) {
+            clock += 40_000;
+            a.set_time(clock);
+            a.handle(Event::Next);
+        }
+        assert_eq!(a.speed.ms_per_page, 40_000);
+        assert!(shown(&a).is_some_and(|s| s.ends_with("left")), "estimate after a new document");
+        // A long pause isn't reading; going back doesn't count either.
+        clock += 3_600_000;
+        a.set_time(clock);
+        a.handle(Event::Next);
+        a.handle(Event::Prev);
+        clock += 5_000;
+        a.set_time(clock);
+        a.handle(Event::Next);
+        assert_eq!(a.speed.ms_per_page, 40_000);
+        // Kept across a restart.
+        a.handle(Event::Home);
+        let a = restart(a);
+        assert_eq!(a.speed.ms_per_page, 40_000);
+        assert!(a.speed.samples >= Speed::SHOWN_AFTER);
     }
 
     /// `cargo test --release -p inkfall-core -- --ignored app_render_speed --nocapture`
