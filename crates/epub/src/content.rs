@@ -10,7 +10,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::{
-    css::{Decls, Element, Len, Stylesheet, TextAlign},
+    css::{Decls, Display, Element, Family, Len, Stylesheet, TextAlign},
     xml::{self, Event, Reader},
 };
 
@@ -19,6 +19,9 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub small_caps: bool,
+    pub family: Family,
+    /// Size relative to the block's, in percent; 0 means the same.
+    pub size: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +84,23 @@ pub struct BlockStyle {
     pub font_size: Option<f32>,
     /// Start a new page before this block.
     pub break_before: bool,
+    /// List marker ("•", "3.") drawn in the margin before the first line.
+    pub marker: Option<String>,
+    /// Inside a bordered box (outermost only).
+    pub frame: Option<FrameBox>,
+    /// Draw a horizontal rule above the first line / below the last.
+    pub rule_above: bool,
+    pub rule_below: bool,
+}
+
+/// A bordered box (`border` in CSS) around a run of blocks: where its edges
+/// go, and whether this block opens or closes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameBox {
+    pub left: Margin,
+    pub right: Margin,
+    pub first: bool,
+    pub last: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,12 +200,17 @@ struct Inherited {
     font_size: Option<f32>,
     margin_left: Margin,
     margin_right: Margin,
+    /// Keep line breaks and spaces (`<pre>`, `white-space: pre`).
+    pre: bool,
 }
 
 struct Frame {
     elem: Element,
     inh: Inherited,
     decls: Decls,
+    block: bool,
+    /// List items seen so far (for `<ol>` numbers).
+    items: u32,
 }
 
 #[derive(Default)]
@@ -207,6 +232,13 @@ struct Parser {
     pending_break: bool,
     /// Bottom margin of the block that just ended.
     last_bottom: Option<Len>,
+    /// The current block has text set in `pre` mode.
+    block_pre: bool,
+    /// Marker for the next block (the first in a list item).
+    pending_marker: Option<String>,
+    /// The open bordered box: edges, stack depth of its element, and whether
+    /// no block has been emitted in it yet.
+    frame: Option<(Margin, Margin, usize, bool)>,
 }
 
 fn is_block(name: &str) -> bool {
@@ -227,10 +259,27 @@ fn user_agent(tag: &str) -> Decls {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             d.bold = Some(true);
             d.text_align = Some(TextAlign::Center);
+            d.font_size = Some(match tag {
+                "h1" => 4.0 / 3.0,
+                "h2" => 7.0 / 6.0,
+                "h3" => 13.0 / 12.0,
+                _ => 1.0,
+            });
         }
         "center" => d.text_align = Some(TextAlign::Center),
         "blockquote" => d.margin = [None, Some(Len::Em(1.0)), None, Some(Len::Em(1.0))],
-        "pre" => d.text_align = Some(TextAlign::Left),
+        "pre" => {
+            d.text_align = Some(TextAlign::Left);
+            d.pre = Some(true);
+            d.family = Some(Family::Mono);
+            d.font_size = Some(0.85);
+        }
+        "code" | "kbd" | "samp" | "tt" => {
+            d.family = Some(Family::Mono);
+            d.font_size = Some(0.85);
+        }
+        "ul" | "ol" => d.margin[3] = Some(Len::Em(1.5)),
+        "li" => d.display = Some(Display::ListItem),
         _ => {}
     }
     d
@@ -246,9 +295,9 @@ impl Parser {
     }
 
     fn kind(&self) -> Kind {
-        match self.has(&["h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"]) {
+        match self.has(&["h1", "h2", "h3", "h4", "h5", "h6", "blockquote"]) {
             Some(h) if h.starts_with('h') => Kind::Heading(h.as_bytes()[1] - b'0'),
-            Some("pre") => Kind::Pre,
+            _ if self.block_pre => Kind::Pre,
             Some(_) => Kind::Quote,
             None => Kind::Para,
         }
@@ -286,35 +335,82 @@ impl Parser {
             self.skip += 1;
             return;
         }
-        let block = is_block(name);
+        let block = match decls.display {
+            Some(Display::Block | Display::ListItem) => true,
+            Some(Display::Inline) => false,
+            _ => is_block(name),
+        };
         if block {
             self.flush();
         }
         let parent = self.top();
+        // Padding (and a border's width) moves the text in, like a margin.
+        let framed = block && decls.border == Some(true) && self.frame.is_none();
+        let pad = |i: usize| match (decls.padding[i], framed) {
+            (Some(p), true) => Some(p),
+            (None, true) => Some(Len::Em(0.5)),
+            (p, false) => p,
+        };
+        let border = if framed { Some(Len::Em(0.25)) } else { None };
         // The reader owns page margins: ignore the book's body/html margins.
         let page = matches!(name, "body" | "html");
         let inh = Inherited {
             align: decls.text_align.or(parent.align),
             indent: decls.text_indent.or(parent.indent),
-            style: Style {
-                bold: decls.bold.unwrap_or(parent.style.bold),
-                italic: decls.italic.unwrap_or(parent.style.italic),
-                small_caps: decls.small_caps.unwrap_or(parent.style.small_caps),
-            },
             font_size: match (decls.font_size, parent.font_size) {
                 (Some(f), p) => Some(f * p.unwrap_or(1.0)),
                 (None, p) => p,
             },
+            style: Style {
+                bold: decls.bold.unwrap_or(parent.style.bold),
+                italic: decls.italic.unwrap_or(parent.style.italic),
+                small_caps: decls.small_caps.unwrap_or(parent.style.small_caps),
+                family: decls.family.unwrap_or(parent.style.family),
+                size: 0, // set below, from font_size
+            },
             margin_left: if page || !block { parent.margin_left } else { parent.margin_left.add(decls.margin[3]) },
             margin_right: if page || !block { parent.margin_right } else { parent.margin_right.add(decls.margin[1]) },
+            pre: decls.pre.unwrap_or(parent.pre),
         };
+        let mut inh = inh;
+        // While building, span sizes are absolute (percent of body text);
+        // push_block makes them relative to their block.
+        inh.style.size = (inh.font_size.unwrap_or(1.0) * 100.0).clamp(1.0, 255.0) as u8;
+        if framed {
+            self.frame = Some((inh.margin_left, inh.margin_right, self.stack.len() + 1, true));
+            self.pending_top = Some(decls.margin[0].unwrap_or(Len::Em(0.5)));
+        }
         if block && !page {
-            if decls.margin[0].is_some() {
-                self.pending_top = decls.margin[0];
+            inh.margin_left = inh.margin_left.add(border).add(pad(3));
+            inh.margin_right = inh.margin_right.add(border).add(pad(1));
+        }
+        // List items: a bullet, or the next number in an <ol>.
+        if decls.display == Some(Display::ListItem) {
+            let depth = self.stack.iter().filter(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")).count();
+            let none = self.stack.iter().rev().find(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")).is_some_and(|f| f.decls.list_style_none == Some(true))
+                || decls.list_style_none == Some(true);
+            if let Some(list) = self.stack.iter_mut().rev().find(|f| matches!(f.elem.tag.as_str(), "ul" | "ol")) {
+                list.items += 1;
+                if !none {
+                    self.pending_marker = Some(if list.elem.tag == "ol" {
+                        alloc::format!("{}.", list.items)
+                    } else if depth <= 1 {
+                        String::from("•")
+                    } else {
+                        String::from("–")
+                    });
+                }
             }
+        }
+        if block && !page {
+            // Nested openings' top margins collapse to the largest.
+            self.pending_top = match (self.pending_top, decls.margin[0]) {
+                (Some(Len::Em(a)), Some(Len::Em(b))) => Some(Len::Em(a.max(b))),
+                (a, b) => b.or(a),
+            };
             self.pending_break |= decls.break_before == Some(true);
         }
-        self.stack.push(Frame { elem, inh, decls });
+        self.stack.push(Frame { elem, inh, decls, block, items: 0 });
 
         match name {
             "br" => {
@@ -323,7 +419,8 @@ impl Parser {
                     self.space = false;
                 }
             }
-            "td" | "th" => self.space = true,
+            // Cells in a row are separated by a space (none before the first).
+            "td" | "th" => self.space = !self.text.is_empty(),
             "hr" => {
                 self.flush();
                 self.push_block(Kind::Break, String::new(), Vec::new());
@@ -350,13 +447,25 @@ impl Parser {
             self.skip -= 1;
             return;
         }
-        if is_block(name) {
+        let Some(i) = self.stack.iter().rposition(|f| f.elem.tag == name) else { return };
+        if self.stack[i].block {
             self.flush();
         }
         // Pop to the matching element (tolerating sloppy nesting).
-        if let Some(i) = self.stack.iter().rposition(|f| f.elem.tag == name) {
+        {
+            if self.frame.is_some_and(|f| f.2 > i) {
+                // The bordered box closes: its last block gets the bottom edge.
+                let (.., start) = self.frame.take().unwrap();
+                if !start
+                    && let Some(b) = self.out.blocks.last_mut()
+                    && let Some(fr) = &mut b.css.frame
+                {
+                    fr.last = true;
+                }
+                self.last_bottom = Some(Len::Em(0.5));
+            }
             let f = &self.stack[i];
-            if is_block(name) && !matches!(name, "body" | "html") {
+            if f.block && !matches!(name, "body" | "html") {
                 if f.decls.margin[2].is_some() {
                     self.last_bottom = f.decls.margin[2];
                 }
@@ -367,7 +476,9 @@ impl Parser {
     }
 
     fn push_char(&mut self, c: char) {
-        let style = self.top().style;
+        let inh = self.top();
+        let style = inh.style;
+        self.block_pre |= inh.pre && c != '\n';
         if self.spans.last().is_none_or(|s| s.style != style) {
             // A style change right where the previous span began replaces it.
             if self.spans.last().is_some_and(|s| s.start == self.text.len()) {
@@ -381,9 +492,13 @@ impl Parser {
     }
 
     fn text(&mut self, t: &str) {
-        if self.has(&["pre"]).is_some() {
-            for c in t.chars() {
-                self.push_char(c);
+        if self.top().pre {
+            // A pending collapsed space (between table cells) only between text.
+            if core::mem::take(&mut self.space) && !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            for c in t.chars().filter(|&c| c != '\r') {
+                self.push_char(if c == '\t' { ' ' } else { c });
             }
             return;
         }
@@ -403,8 +518,29 @@ impl Parser {
     }
 
     /// Emit a block with the current element's style and the pending margins.
-    fn push_block(&mut self, kind: Kind, text: String, spans: Vec<Span>) {
+    fn push_block(&mut self, kind: Kind, text: String, mut spans: Vec<Span>) {
         let inh = self.top();
+        // The block takes the size of most of its text (a code row's text is
+        // smaller than the row element); spans are relative to that.
+        let mut by_size: Vec<(u8, usize)> = Vec::new();
+        for (i, s) in spans.iter().enumerate() {
+            let len = spans.get(i + 1).map_or(text.len(), |n| n.start) - s.start;
+            match by_size.iter_mut().find(|e| e.0 == s.style.size) {
+                Some(e) => e.1 += len,
+                None => by_size.push((s.style.size, len)),
+            }
+        }
+        let main = by_size.iter().max_by_key(|e| e.1).map(|e| e.0 as f32 / 100.0);
+        let font_size = main.or(inh.font_size).filter(|f| (*f - 1.0).abs() > 0.005);
+        let block_size = (font_size.unwrap_or(1.0) * 100.0).clamp(1.0, 255.0);
+        for s in &mut spans {
+            let rel = (s.style.size as f32 * 100.0 / block_size + 0.5) as u32;
+            s.style.size = if rel == 100 { 0 } else { rel.min(255) as u8 };
+        }
+        let frame = self.frame.as_mut().map(|f| {
+            let first = core::mem::take(&mut f.3);
+            FrameBox { left: f.0, right: f.1, first, last: false }
+        });
         let css = BlockStyle {
             align: inh.align,
             indent: inh.indent,
@@ -416,19 +552,22 @@ impl Parser {
                 (a, b) => b.or(a),
             },
             margin_bottom: None,
-            font_size: inh.font_size,
+            font_size,
             break_before: core::mem::take(&mut self.pending_break),
+            marker: self.pending_marker.take(),
+            frame,
+            // Rules belong to the element this block is (it ends here).
+            rule_above: self.stack.last().is_some_and(|f| f.block && f.decls.rule_above == Some(true)),
+            rule_below: self.stack.last().is_some_and(|f| f.block && f.decls.rule_below == Some(true)),
         };
         self.out.blocks.push(Block { kind, text, spans, css });
     }
 
     fn flush(&mut self) {
         self.space = false;
-        if self.has(&["pre"]).is_none() {
-            let trimmed = self.text.trim_end().len();
-            self.text.truncate(trimmed);
-            self.spans.retain(|s| s.start < trimmed);
-        }
+        let trimmed = if self.block_pre { self.text.trim_end_matches('\n').len() } else { self.text.trim_end().len() };
+        self.text.truncate(trimmed);
+        self.spans.retain(|s| s.start < trimmed);
         if !self.text.trim().is_empty() {
             let kind = self.kind();
             let text = core::mem::take(&mut self.text);
@@ -437,6 +576,7 @@ impl Parser {
         }
         self.text.clear();
         self.spans.clear();
+        self.block_pre = false;
     }
 }
 
@@ -531,6 +671,57 @@ mod tests {
         assert_eq!(b[1].css.margin_top, Some(Len::Em(0.25)));
         assert!(b[4].css.break_before && b[4].kind == Kind::Heading(2));
         assert_eq!(b[4].css.align, Some(TextAlign::Center), "headings centre by default");
+    }
+
+    #[test]
+    fn technical_book_markup() {
+        // Patterns from a real programming book (and its stylesheet).
+        let css = Stylesheet::parse(
+            "tt, code { font-family: PPInconsolata, Monaco, monospace; font-size: 80% }
+             h1.chapter-title .chapter-number { display: block; font-size: 90% }
+             h1.chapter-title .chapter-name { display: block; font-size: 120% }
+             .sidebar { padding: 1em; font-family: sans; border: 3px solid #aaa; margin-top: 2em }",
+        );
+        let c = Chapter::parse_styled(
+            r#"<body><h1 class="chapter-title"><span class="chapter-number">Chapter 1</span><br/><span class="chapter-name">Preface</span></h1>
+               <p>Run <code class="cf">gem  -v</code> now.</p>
+               <table><tr><td> </td><td><code style="white-space: pre-wrap;">sudo  gem update</code></td></tr>
+               <tr><td> </td><td><code style="white-space: pre-wrap;">  indented</code></td></tr></table>
+               <div class="sidebar"><div>Title</div><p>Inside.</p><ul><li><p>One</p></li><li>Two</li></ul></div>
+               <ol><li>First</li><li>Second</li></ol><p>After.</p></body>"#,
+            "",
+            &css,
+        );
+        let b = &c.blocks;
+        let texts: Vec<&str> = b.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, ["Chapter 1", "Preface", "Run gem -v now.", "sudo  gem update", "  indented", "Title", "Inside.", "One", "Two", "First", "Second", "After."]);
+        // Block spans in a heading: separate lines, each with its size (UA h1 4/3 x CSS).
+        assert_eq!((b[0].kind.clone(), b[1].kind.clone()), (Kind::Heading(1), Kind::Heading(1)));
+        assert!((b[0].css.font_size.unwrap() - 1.2).abs() < 0.01 && (b[1].css.font_size.unwrap() - 1.6).abs() < 0.01);
+        // Inline code: monospace, 80% of the paragraph.
+        let code = b[2].spans.iter().find(|s| s.style.family == Family::Mono).expect("mono span");
+        assert_eq!(code.style.size, 80);
+        assert_eq!(b[2].spans[0].style.size, 0, "body text: same size as its block");
+        // Code listing rows: preformatted, spaces kept.
+        assert_eq!((b[3].kind.clone(), b[4].kind.clone()), (Kind::Pre, Kind::Pre));
+        // The bordered sidebar: frame on its blocks, first and last marked, text moved in.
+        let framed: Vec<_> = b.iter().map(|b| b.css.frame.map(|f| (f.first, f.last))).collect();
+        assert_eq!(&framed[5..9], [Some((true, false)), Some((false, false)), Some((false, false)), Some((false, true))]);
+        assert_eq!(framed[9], None);
+        assert!(b[6].css.margin_left.em > b[6].css.frame.unwrap().left.em, "padding inside the frame");
+        assert!(b[6].spans[0].style.family == Family::Sans);
+        // Lists: bullets and numbers, on the first block of each item.
+        let markers: Vec<_> = b.iter().map(|b| b.css.marker.as_deref()).collect();
+        assert_eq!(&markers[7..11], [Some("•"), Some("•"), Some("1."), Some("2.")]);
+        assert!(b[9].css.margin_left.em >= 1.5, "lists are indented");
+        let ruled = Chapter::parse_styled(
+            r#"<body><h1><span class="n">Chapter 2</span><span class="t">Thanks</span></h1><p>x</p></body>"#,
+            "",
+            &Stylesheet::parse(".n, .t { display: block } .t { background: url(u.gif) repeat-x bottom }"),
+        );
+        let r: Vec<_> = ruled.blocks.iter().map(|b| b.css.rule_below).collect();
+        assert_eq!(r, [false, true, false], "rule under the title part only");
+        assert_eq!(markers[11], None);
     }
 
     #[test]

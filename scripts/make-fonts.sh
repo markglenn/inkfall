@@ -23,4 +23,7 @@ mkdir -p "$out"
 # Interface: Atkinson Hyperlegible.
 "$gen" "$src/AtkinsonHyperlegible-Regular.ttf" "$out/ui-regular.ifnt" "$@"
 "$gen" "$src/AtkinsonHyperlegible-Bold.ttf"    "$out/ui-bold.ifnt"    "$@"
+# Code: Noto Sans Mono, Medium to match Literata 500's stems.
+"$gen" "$src/NotoSansMono-Medium.ttf" "$out/mono.ifnt"      "$@"
+"$gen" "$src/NotoSansMono-Bold.ttf"   "$out/mono-bold.ifnt" "$@"
 cp "$src"/LICENSE-*.txt "$out"/

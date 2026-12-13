@@ -12,7 +12,8 @@ use inkfall_epub::{Book, Chapter, Source};
 
 use crate::{
     display::Framebuffer,
-    typeset::{Faces, Geometry, TLine, paginate, typeset},
+    display::DARK,
+    typeset::{Faces, Geometry, TLine, paginate, span_px, typeset},
 };
 
 /// A place in the book that survives re-layout: document and block.
@@ -197,8 +198,42 @@ impl<F: Source> EpubReader<F> {
                 y += l.gap_before;
             }
             let baseline = y + l.ascent;
+            if let Some(fr) = l.frame {
+                // Box edges: down the sides of every line (and the gap above
+                // it), across the top and bottom where the box opens and closes.
+                let gap = if i > 0 { l.gap_before } else { 0 };
+                let (x0, x1) = (self.pbox.left + fr.x0 as i32, self.pbox.left + fr.x1 as i32 - 2);
+                let top = if fr.top { y - fr.pad as i32 } else { y - gap };
+                let bottom = y + l.height - if fr.bottom { 2 } else { 0 };
+                let edge = |fb: &mut Framebuffer, x: i32, y0: i32, w: u32, h: u32| {
+                    let _ = embedded_graphics::primitives::Rectangle::new(Point::new(x, y0), Size::new(w, h))
+                        .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
+                        .draw(fb);
+                };
+                let h = (bottom - top).max(0) as u32;
+                edge(fb, x0, top, 2, h);
+                edge(fb, x1, top, 2, h);
+                if fr.top {
+                    edge(fb, x0, top, (x1 - x0 + 2) as u32, 2);
+                }
+                if fr.bottom {
+                    edge(fb, x0, bottom, (x1 - x0 + 2) as u32, 2);
+                }
+            }
+            // Rules: just above the text, and just under its descenders.
+            let rule = |fb: &mut Framebuffer, (x0, x1): (i16, i16), y: i32| {
+                let _ = embedded_graphics::primitives::Rectangle::new(Point::new(self.pbox.left + x0 as i32, y), Size::new((x1 - x0).max(0) as u32, 2))
+                    .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(DARK))
+                    .draw(fb);
+            };
+            if let Some(r) = l.rule_above {
+                rule(fb, r, y - l.px as i32 / 8);
+            }
+            if let Some(r) = l.rule_below {
+                rule(fb, r, baseline + l.px as i32 / 3);
+            }
             for p in &l.pieces {
-                let style = faces.face(p.style).style(l.px);
+                let style = faces.face(p.style).style(span_px(l.px, p.style));
                 let at = Point::new(self.pbox.left + p.x as i32, baseline);
                 let _ = Text::with_baseline(l.text(p, &self.chapter), at, style, Baseline::Alphabetic).draw(fb);
             }
@@ -287,3 +322,6 @@ mod tests {
         assert_eq!((r2.position(), r2.percent(), r2.chapter_number()), (pos, pct, ch));
     }
 }
+
+
+
