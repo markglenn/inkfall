@@ -64,7 +64,7 @@ fn globals_round_trip() {
     assert_eq!(lua.global("f"), Value::Number(1.5));
     assert_eq!(lua.global("b"), Value::Boolean(true));
     assert_eq!(lua.global("s").as_str(), Some("text"));
-    assert_eq!(lua.global("t"), Value::Other(Type::Table));
+    assert_eq!(lua.global("t"), Value::Table(lua_nostd::Table::new()));
     assert_eq!(lua.global("missing"), Value::Nil);
 }
 
@@ -179,4 +179,57 @@ fn chosen_libraries_only() {
 fn version() {
     let mut lua = lua();
     lua.exec("assert(_VERSION == 'Lua 5.5', _VERSION)", "t").unwrap();
+}
+
+#[test]
+fn tables_cross_both_ways() {
+    use lua_nostd::Table;
+    let mut lua = lua();
+    lua.exec(
+        "function shape(s)
+           return { kind = 'row', gap = s.gap * 2, s.items[2], s.items[1], nested = { deep = true } }
+         end",
+        "t",
+    )
+    .unwrap();
+    let mut items = Table::new();
+    items.push("a").push("b");
+    let mut s = Table::new();
+    s.set("gap", 5 as lua_nostd::Integer).set("items", items);
+    let r = lua.call("shape", &[s.into()]).unwrap();
+    let t = r[0].as_table().unwrap();
+    assert_eq!(t.get("kind").and_then(Value::as_str), Some("row"));
+    assert_eq!(t.get("gap"), Some(&Value::Integer(10)));
+    let arr: Vec<_> = t.array().into_iter().filter_map(Value::as_str).collect();
+    assert_eq!(arr, ["b", "a"]);
+    let nested = t.get("nested").and_then(Value::as_table).unwrap();
+    assert_eq!(nested.get("deep"), Some(&Value::Boolean(true)));
+}
+
+#[test]
+fn cyclic_tables_are_cut_off() {
+    let mut lua = lua();
+    lua.exec("t = {} t.self = t", "t").unwrap();
+    let mut v = lua.global("t");
+    let mut depth = 0;
+    while let Value::Table(t) = v {
+        v = t.get("self").cloned().unwrap();
+        depth += 1;
+    }
+    assert_eq!(v, Value::Other(Type::Table));
+    assert_eq!(depth, lua_nostd::Table::MAX_DEPTH);
+}
+
+#[test]
+fn callbacks_receive_tables() {
+    let mut lua = lua();
+    lua.register("sum", |c| {
+        let t = c.value(0);
+        let total: lua_nostd::Integer =
+            t.as_table().map(|t| t.array().iter().filter_map(|v| v.as_integer()).sum()).unwrap_or(0);
+        c.push_integer(total);
+        Ok(())
+    });
+    lua.exec("n = sum({1, 2, 3, 4})", "t").unwrap();
+    assert_eq!(lua.global("n"), Value::Integer(10));
 }

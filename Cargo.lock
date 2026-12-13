@@ -254,6 +254,7 @@ dependencies = [
  "embedded-graphics",
  "fontdue",
  "inkfall-epub",
+ "lua-nostd",
  "png",
  "zune-jpeg",
  "zune-png",

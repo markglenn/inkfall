@@ -7,13 +7,18 @@
 //!   cargo run -p inkfall-sim -- --bw    # black/white only, as a fast refresh shows it
 //!   cargo run -p inkfall-sim -- --keys ... --turn-secs 40   # headless, 40 s between keys (reading speed)
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
+//!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
+//!
+//! In a window, the screens script (`crates/core/ui/screens.lua`, or `--ui`)
+//! is watched: save it and the screen redraws with the new version. A script
+//! error shows on screen. `print` from scripts goes to the terminal.
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
 //! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread,
     time::{Duration, Instant},
@@ -222,6 +227,8 @@ fn main() -> ExitCode {
     let mut turn_secs: Option<u64> = None;
     // The desktop has no battery of its own: show this charge.
     let mut battery: u8 = 92;
+    // Screens script to load and watch (window mode defaults to the repo's).
+    let mut ui_path: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -232,12 +239,13 @@ fn main() -> ExitCode {
                 "--battery" => battery = args.next().and_then(|s| s.parse().ok()).ok_or("--battery needs a percent")?,
                 "--turn-secs" => turn_secs = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--turn-secs needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
+                "--ui" => ui_path = Some(args.next().ok_or("--ui needs a path")?.into()),
                 "--keys" => {
                     let list = args.next().ok_or("--keys needs a list")?;
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--battery PCT] [--shot out.png] [--bw]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -258,11 +266,22 @@ fn main() -> ExitCode {
         }
     };
     let headless = keys.is_some() || shot.is_some();
+    inkfall_core::lua::set_output(|_, bytes| eprint!("[lua] {}", String::from_utf8_lossy(bytes)));
     let clock = Instant::now();
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
     app.set_battery(battery);
     eprintln!("library ready in {:?}", t.elapsed());
+    // While developing, the screens come from the repo's file, not the copy
+    // compiled in, so edits show without rebuilding.
+    if ui_path.is_none() && !headless {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/ui/screens.lua");
+        ui_path = repo.exists().then_some(repo);
+    }
+    let mut ui_stamp = None;
+    if let Some(p) = &ui_path {
+        ui_stamp = load_ui(&mut app, p);
+    }
     // Two buffers: the one on screen, and the next page drawn ahead.
     let mut fb = Box::new(Framebuffer::new());
     let mut spare = Box::new(Framebuffer::new());
@@ -350,6 +369,14 @@ fn main() -> ExitCode {
                 step(&mut app, &mut fb, &mut spare, &mut panel, ev);
             }
         }
+        // Hot reload: a saved screens file redraws the screen.
+        if let Some(p) = &ui_path
+            && modified(p) != ui_stamp
+        {
+            ui_stamp = load_ui(&mut app, p);
+            app.render(&mut fb);
+            let _ = panel.present(&fb, RefreshMode::Fast);
+        }
         // Idle: background work in small slices, so input stays responsive.
         if app.busy() {
             let t = Instant::now();
@@ -364,4 +391,23 @@ fn main() -> ExitCode {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Load the screens at `p` into the app (an error shows on screen); returns
+/// the file's stamp, to notice the next save.
+fn load_ui(app: &mut App<DirStorage>, p: &Path) -> Option<std::time::SystemTime> {
+    let stamp = modified(p);
+    let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match fs::read_to_string(p) {
+        Ok(src) => match app.load_ui(&src, &name) {
+            Ok(()) => eprintln!("screens loaded from {} ({} KB in Lua)", p.display(), app.ui_memory() / 1024),
+            Err(e) => eprintln!("screens: {e}"),
+        },
+        Err(e) => eprintln!("screens: reading {}: {e}", p.display()),
+    }
+    stamp
 }

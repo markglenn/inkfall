@@ -111,6 +111,15 @@ Do this before hardware bring-up; the device is much slower.
 - **Done when:** page draw is several times faster in the simulator, with identical output (test compares framebuffers).
 
 ### 5. Design polish (icons done; detail page count and footer time left done)
+- Screens are Lua: done. Library, detail and both reading footers are built
+  by `crates/core/ui/screens.lua` as trees that `ui/mod.rs` lays out and
+  draws (flexbox subset; taps resolve against the laid-out tree). Rendered
+  pixel-identical to the old Rust screens (one divider pixel aside). The
+  simulator reloads the file on save and shows script errors on screen;
+  `ui/screens.lua` on the card replaces the built-in screens, falling back
+  to them if it fails. Wording (empty states, "time left", info line) lives
+  in the script. Still Rust: the reader page itself, navigation and events.
+  Next for scripts: input handling (menus, settings) and a `stack` node.
 - Icons: done. Lucide (ISC) through `inkfall-fontgen --chars` into
   `fonts/icons.ifnt` (unhinted: the auto-hinter bends the curves), sizes
   20-40; filled variants ink what the outline encloses. Back, bookmark, book,
@@ -147,8 +156,9 @@ Do this before hardware bring-up; the device is much slower.
 - Optional: framebuffer over serial, so QEMU runs can be viewed.
 - Lua on the device: link the toolchain's newlib (`libc.a`, `libm.a`) with
   syscall stubs, build `lua-nostd` with `lua32`, and run its example in QEMU.
-  Needs the PSRAM heap first (a state is ~14 KB before any script runs). The
-  symbols it needs are listed in `crates/lua/README.md`.
+  Needs the PSRAM heap first (the screens' state is ~50 KB). The symbols it
+  needs are listed in `crates/lua/README.md`. Required as soon as the
+  firmware uses `inkfall-core`, which now depends on Lua for its screens.
 
 ### 8. First flash
 - Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
@@ -177,6 +187,12 @@ Do this before hardware bring-up; the device is much slower.
   reference implementation, vendored unmodified (not a submodule), with our
   own hand-written bindings. Generic crate, no Inkfall dependencies, so it can
   move out later. Safe libraries only by default; `load` is text-only.
+- **Screens are described in Lua, laid out in Rust.** A screen is a function
+  from a state table to a tree of nodes (`column`, `row`, `text`, `icon`,
+  `cover`, `progress`, …); Rust does the layout, drawing and hit testing.
+  Chosen over a static layout file (the screens have too much logic) and over
+  Lua drawing pixels (slow, and Rust would lose track of what's on screen).
+  Performance-critical drawing (the reader page) stays in Rust.
 - **What goes in git:** open-licence sources we build from are tracked, each
   with its licence next to it: `fonts-src/` and the vendored Lua in
   `crates/lua/vendor/lua/`. Generated files, books and backups stay out:
@@ -213,6 +229,5 @@ hardware yet (QEMU doesn't model timing).
 - Grayscale refresh on each controller variant: how many passes, how long, and whether it ghosts.
 - Rotation direction of the framebuffer (`display.rs` `to_native`): unverified.
 - What the library tabs should become (placeholders for now).
-- What Lua scripts are for (plugins, layout/theme rules, …): decides the API
-  Inkfall exposes and whether a state lives for the whole session.
+- Beyond screens, what else should scripts do (plugins, input handling)?
 - Getting books onto the card: USB through the pogo dongle, or Wi-Fi upload?
