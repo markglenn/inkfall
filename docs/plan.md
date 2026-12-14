@@ -153,7 +153,7 @@ Do this before hardware bring-up; the device is much slower.
   refresh, turned a quarter left (the display is capped at 800x600). The card
   is `sdcard/` baked into the image by `build.rs` (files up to 4 MB;
   `.inkfall/` in RAM); serial keys are the buttons. QEMU timings so far: fonts
-  parsed 30 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
+  opened 1 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
   magnitude only: QEMU is not cycle-accurate.
 - PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Still
   open: hot data (glyphs of the size in use) in internal SRAM; today small
@@ -178,7 +178,22 @@ Do this before hardware bring-up; the device is much slower.
     thumbnails are now shrunk from the cover-sized image (a few pixels of
     dither differ). Progressive and RGB/CMYK JPEGs and PNGs still decode
     whole, under the budget.
-  - Later: load font faces on first use (bold italic and mono are rare).
+  - Fonts on first use: done. A bitmap font (`bitfont::LazyFont`) reads
+    only its size headers when opened and each size's glyphs the first time
+    that size is drawn or measured; vertical metrics need no glyphs. The
+    layout fingerprint no longer measures every face at six sizes: `.ifnt`
+    v3 stores a layout hash (sizes, metrics, advances, kerning; not pixels)
+    in its header (rerun `make-fonts.sh` after pulling; v1/v2 files are
+    refused). In QEMU: fonts open in 1 ms instead of 27, heap after the
+    library 0.47 MB instead of 3.35 MB, after counting both books 1.34 MB
+    instead of 3.55 MB; internal SRAM is no longer full. Simulator screens
+    are byte-identical. Glyph images (`font_memory`, an ignored test): none
+    at boot, 123 KB for the library, 364 KB after 20 pages of the Rails
+    book, 866 KB of 1,667 KB once it is counted (its CSS uses many sizes).
+  - Next for fonts: counting only needs advances and kerning, so load a
+    size's metrics apart from its glyph images, and keep each size's images
+    in one block (no per-glyph `Vec`), ready to place in internal SRAM.
+    Loaded sizes are never dropped yet.
 - Lua on the device: done in QEMU. The firmware links the toolchain's newlib
   (`-lc -lm -lgcc`) with stubs in `firmware/src/libc.rs` (allocator hooks to
   esp-alloc, one shared `struct _reent`, files that fail, abort as a panic)

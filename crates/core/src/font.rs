@@ -11,7 +11,8 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::cell::RefCell;
 
-use crate::bitfont::{self, BitmapFont};
+use crate::bitfont::{self, LazyFont};
+use inkfall_epub::Source;
 use embedded_graphics::{
     pixelcolor::Gray2,
     prelude::*,
@@ -38,17 +39,50 @@ pub struct Font {
 
 enum Kind {
     Outline { inner: fontdue::Font, cache: RefCell<BTreeMap<(char, u16), Glyph>> },
-    Bitmap(BitmapFont),
+    Bitmap(LazyFont),
 }
 
 impl Font {
     /// Load an `.ifnt` bitmap font or a TrueType/OpenType font, by content.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.starts_with(bitfont::MAGIC) {
-            return Ok(Self { kind: Kind::Bitmap(BitmapFont::parse(bytes)?) });
+            return Self::open(bytes.to_vec());
         }
         let inner = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())?;
         Ok(Self { kind: Kind::Outline { inner, cache: RefCell::new(BTreeMap::new()) } })
+    }
+
+    /// Open a font file, by content. A bitmap font keeps `src` and reads each
+    /// size from it on first use (see [`LazyFont`]); an outline font is read
+    /// whole.
+    pub fn open(mut src: impl Source + 'static) -> Result<Self, &'static str> {
+        let mut magic = [0u8; 4];
+        src.read_at(0, &mut magic).map_err(|_| "cannot read font file")?;
+        if &magic == bitfont::MAGIC {
+            return Ok(Self { kind: Kind::Bitmap(LazyFont::open(src)?) });
+        }
+        let len = src.size().map_err(|_| "cannot read font file")?;
+        let mut bytes = alloc::vec![0u8; usize::try_from(len).map_err(|_| "font file too large")?];
+        src.read_at(0, &mut bytes).map_err(|_| "cannot read font file")?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// For bitmap fonts, a hash of everything in the file that decides where
+    /// text breaks (see [`bitfont::BitmapFont::layout_hash`]).
+    pub fn layout_hash(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Bitmap(b) => Some(b.layout_hash()),
+            Kind::Outline { .. } => None,
+        }
+    }
+
+    /// For bitmap fonts: sizes read so far, and the bytes of glyph images
+    /// they hold.
+    pub fn loaded(&self) -> Option<(usize, usize)> {
+        match &self.kind {
+            Kind::Bitmap(b) => Some(b.loaded()),
+            Kind::Outline { .. } => None,
+        }
     }
 
     /// The bitmap size used for `px`, if this is a bitmap font.
@@ -92,8 +126,8 @@ impl Font {
     pub fn vertical_metrics(&self, px: u16) -> (i32, i32, i32) {
         let inner = match &self.kind {
             Kind::Bitmap(b) => {
-                let s = b.size(px);
-                return (s.ascent as i32, s.descent as i32, s.line_height as i32);
+                let (a, d, l) = b.metrics(px);
+                return (a as i32, d as i32, l as i32);
             }
             Kind::Outline { inner, .. } => inner,
         };

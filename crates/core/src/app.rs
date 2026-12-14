@@ -902,7 +902,9 @@ fn percent(page: usize, pages: usize) -> usize {
 }
 
 /// Everything that decides where pages break, hashed: page box, layout
-/// version, and the fonts (by the widths and heights they give a sample).
+/// version, and the face each text style uses. Bitmap faces by the layout
+/// hash in their header (measuring would load every size of every face);
+/// outline faces by the widths and heights they give a sample.
 fn layout_fingerprint(fonts: &Fonts) -> u64 {
     let b = EPUB_BOX;
     let mut h = cache::Hash::default().u64(LAYOUT_VERSION);
@@ -913,6 +915,10 @@ fn layout_fingerprint(fonts: &Fonts) -> u64 {
     let families = [Family::Serif, Family::Sans, Family::Mono];
     for (family, style) in families.iter().flat_map(|&f| [(false, false), (true, false), (false, true), (true, true)].map(|s| (f, s))) {
         let f = fonts.face(Style { bold: style.0, italic: style.1, family, ..Style::default() });
+        if let Some(fh) = f.layout_hash() {
+            h = h.u64(fh);
+            continue;
+        }
         for px in [16, 20, 24, 28, 32, 40] {
             let (a, d, l) = f.vertical_metrics(px);
             h = h.u64(f.measure(SAMPLE, px) as u64).u64(a as u64).u64(d as u64).u64(l as u64);
@@ -961,6 +967,60 @@ mod tests {
     fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
         Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None }
+    }
+
+    /// Glyph memory after boot, the library, and pages of a real book, against
+    /// all of every face: `cargo test -p inkfall-core -- --ignored font_memory --nocapture`.
+    /// Needs the books and built fonts in sdcard/.
+    #[test]
+    #[ignore]
+    fn font_memory() {
+        let Some(fonts) = crate::reader::speed::sd_fonts() else { return };
+        let books: Vec<(String, Vec<u8>)> = crate::reader::speed::sd_books()
+            .iter()
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(p).unwrap()))
+            .collect();
+        let all: usize = [
+            "ui-regular", "ui-bold", "reader", "reader-bold", "reader-italic", "reader-bold-italic", "mono", "mono-bold", "icons",
+        ]
+        .iter()
+        .map(|n| crate::bitfont::BitmapFont::parse(&std::fs::read(alloc::format!("{}/../../sdcard/fonts/{n}.ifnt", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap())
+        .map(|f| f.sizes.iter().map(|s| s.bitmap_bytes()).sum::<usize>())
+        .sum();
+        let mut a = App::new(mem(books), fonts);
+        let report = |a: &App<Mem>, when: &str| {
+            let f = &*a.fonts;
+            let faces = [
+                ("ui", Some(&f.ui)), ("ui-bold", Some(&f.ui_bold)), ("reader", Some(&f.reader)), ("reader-bold", f.reader_bold.as_ref()),
+                ("reader-italic", f.reader_italic.as_ref()), ("reader-bold-italic", f.reader_bold_italic.as_ref()),
+                ("mono", f.mono.as_ref()), ("mono-bold", f.mono_bold.as_ref()), ("icons", f.icons.as_ref()),
+            ];
+            let (mut n, mut bytes, mut detail) = (0, 0, String::new());
+            for (name, face) in faces {
+                if let Some((sn, sb)) = face.and_then(|f| f.loaded()).filter(|l| l.0 > 0) {
+                    n += sn;
+                    bytes += sb;
+                    detail += &alloc::format!(" {name}:{sn}");
+                }
+            }
+            std::eprintln!("{when}: {n} sizes, {} KB of {} KB ({detail} )", bytes / 1024, all / 1024);
+        };
+        report(&a, "boot");
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        report(&a, "library");
+        a.handle(Event::Power); // detail page of the first book
+        a.render(&mut fb);
+        a.handle(Event::Power); // read
+        for _ in 0..20 {
+            a.render(&mut fb);
+            a.handle(Event::Next);
+        }
+        report(&a, "20 pages");
+        while a.busy() {
+            a.tick();
+        }
+        report(&a, "whole book counted");
     }
 
     fn app() -> App<Mem> {
