@@ -122,13 +122,14 @@ fn new_framebuffer() -> Box<Framebuffer> {
     fb
 }
 
-/// The same fonts, from the same paths, as the simulator.
+/// The same fonts, from the same paths, as the simulator. Only the size
+/// headers are read here; each size is copied to RAM on first use.
 fn load_fonts() -> Result<Fonts, String> {
     let load = |name: &str| -> Result<Option<Font>, String> {
         let path = alloc::format!("fonts/{name}.ifnt");
         match card::file(&path) {
             None => Ok(None),
-            Some(bytes) => Font::from_bytes(bytes).map(Some).map_err(|e| alloc::format!("{path}: {e}")),
+            Some(bytes) => Font::open(bytes).map(Some).map_err(|e| alloc::format!("{path}: {e}")),
         }
     };
     let required = |name: &str| load(name)?.ok_or_else(|| alloc::format!("fonts/{name}.ifnt is not on the card (run make-fonts.sh, then rebuild)"));

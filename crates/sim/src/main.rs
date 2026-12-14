@@ -159,8 +159,9 @@ fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
             .map(|ext| dir.join(format!("{name}.{ext}")))
             .find(|p| p.exists())
             .ok_or_else(|| format!("no {name}.ifnt, .ttf or .otf in {}", dir.display()))?;
-        let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        Font::from_bytes(&bytes).map_err(|e| format!("parsing {}: {e}", path.display()))
+        // Bitmap fonts keep the file open and read each size on first use.
+        let file = fs::File::open(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        Font::open(HostFile(file)).map_err(|e| format!("parsing {}: {e}", path.display()))
     };
     let optional = |name: &str| match load(name) {
         Ok(f) => Ok(Some(f)),
