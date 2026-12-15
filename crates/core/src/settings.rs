@@ -1,5 +1,5 @@
-//! Reader settings: font size, margins, line spacing and how often the panel
-//! does a full refresh. Saved on the card (`.inkfall/settings`) as
+//! Reader settings: font size, margins, line spacing, what the footer
+//! shows and how often the panel does a full refresh. Saved on the card (`.inkfall/settings`) as
 //! `key=value` lines, so a newer or older file still reads: unknown keys
 //! are skipped, and values snap to the nearest option.
 
@@ -13,11 +13,12 @@ pub enum Setting {
     FontSize,
     Margins,
     LineSpacing,
+    Footer,
     Refresh,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 4] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Refresh];
+    pub const ALL: [Setting; 5] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh];
 
     /// The name the UI scripts and the settings file use.
     pub fn key(self) -> &'static str {
@@ -25,6 +26,7 @@ impl Setting {
             Setting::FontSize => "font_size",
             Setting::Margins => "margins",
             Setting::LineSpacing => "line_spacing",
+            Setting::Footer => "footer",
             Setting::Refresh => "refresh",
         }
     }
@@ -42,14 +44,42 @@ impl Setting {
             Setting::Margins => &[(16, "Narrow"), (28, "Normal"), (44, "Wide")],
             // Baseline to baseline, in percent of the font size.
             Setting::LineSpacing => &[(125, "Tight"), (NORMAL_LEADING, "Normal"), (165, "Relaxed"), (185, "Loose")],
+            // What the reading footer shows (see `Footer`).
+            Setting::Footer => &[(0, "Chapter"), (1, "Book"), (2, "Minimal"), (3, "Off")],
             // A full refresh (clears ghosting, flashes) every this many pages.
             Setting::Refresh => &[(1, "Each page"), (5, "5 pages"), (10, "10 pages"), (20, "20 pages")],
         }
     }
 
-    /// Whether it changes where pages break (and so the page counts).
+    /// Whether it changes where pages break (and so the page counts). The
+    /// footer does only when it's turned off or back on.
     pub fn changes_layout(self) -> bool {
         self != Setting::Refresh
+    }
+}
+
+/// What the reading footer shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Footer {
+    /// The page within the chapter, the chapter's name, percent and time left.
+    Chapter,
+    /// The page within the book instead.
+    Book,
+    /// Percent and the bar only.
+    Minimal,
+    /// Nothing: the text gets the room.
+    Off,
+}
+
+impl Footer {
+    /// The name the UI scripts use.
+    pub fn key(self) -> &'static str {
+        match self {
+            Footer::Chapter => "chapter",
+            Footer::Book => "book",
+            Footer::Minimal => "minimal",
+            Footer::Off => "off",
+        }
     }
 }
 
@@ -61,13 +91,15 @@ pub struct Settings {
     pub margin: u16,
     /// Line spacing in percent of the font size.
     pub leading: u16,
+    /// What the footer shows: an option of [`Setting::Footer`].
+    pub footer: u16,
     /// Pages between full refreshes.
     pub full_every: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, full_every: 10 }
+        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10 }
     }
 }
 
@@ -79,6 +111,7 @@ impl Settings {
             Setting::FontSize => self.font_px,
             Setting::Margins => self.margin,
             Setting::LineSpacing => self.leading,
+            Setting::Footer => self.footer,
             Setting::Refresh => self.full_every,
         }
     }
@@ -90,6 +123,7 @@ impl Settings {
             Setting::FontSize => self.font_px = v,
             Setting::Margins => self.margin = v,
             Setting::LineSpacing => self.leading = v,
+            Setting::Footer => self.footer = v,
             Setting::Refresh => self.full_every = v,
         }
     }
@@ -113,6 +147,15 @@ impl Settings {
     pub fn cycle(&mut self, s: Setting) {
         let i = (self.index(s) + 1) % s.options().len();
         self.set(s, s.options()[i].0);
+    }
+
+    pub fn footer(&self) -> Footer {
+        match self.footer {
+            0 => Footer::Chapter,
+            1 => Footer::Book,
+            2 => Footer::Minimal,
+            _ => Footer::Off,
+        }
     }
 
     pub fn label(&self, s: Setting) -> &'static str {

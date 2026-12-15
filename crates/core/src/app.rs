@@ -147,10 +147,12 @@ impl Tab {
 const READER_TOP: i32 = 30;
 const FOOTER_H: i32 = 64;
 
-/// The text page for `s`: EPUBs and plain text alike.
+/// The text page for `s`: EPUBs and plain text alike. With the footer off,
+/// the text goes down to a margin the size of the top one.
 fn page_box(s: &Settings) -> PageBox {
     let margin = s.margin as i32;
-    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - FOOTER_H, px: s.font_px, leading: s.leading }
+    let bottom = if s.footer() == crate::settings::Footer::Off { READER_TOP } else { FOOTER_H };
+    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - bottom, px: s.font_px, leading: s.leading }
 }
 
 /// Plain text's baseline-to-baseline distance (rounded: 35 at 24 px, 145%).
@@ -191,13 +193,19 @@ enum Screen<F> {
     /// turned a quarter to fit a wide one bigger. The picture itself is
     /// [`App::picture`].
     Image { images: Vec<String>, index: usize, sideways: bool, reading: alloc::boxed::Box<Screen<F>> },
+    /// Go to a page (or, before page counts are known, a percent): `value`
+    /// is the one chosen; `typing` once a digit was typed (the next one
+    /// adds to it rather than starting over).
+    GoTo { value: usize, typing: bool, reading: alloc::boxed::Box<Screen<F>> },
+    /// The open book's bookmarks; `selected` has the focus.
+    Bookmarks { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
 }
 
 /// The reading screen underneath `screen`: itself, or the book a menu,
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Sleep { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
@@ -209,7 +217,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Sleep { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -221,20 +229,33 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
 /// book has a table of contents, the page's images when it shows any, Text
 /// settings, then leaving the book for its detail page (EPUB) or the
 /// library (plain text).
-fn menu_items<F: inkfall_epub::Source>(reading: &Screen<F>) -> Vec<&'static str> {
+fn menu_items<F: inkfall_epub::Source>(reading: &Screen<F>, marks: &[Bookmark]) -> Vec<&'static str> {
     match reading {
         Screen::Epub { reader, .. } => {
-            let mut items = Vec::with_capacity(4);
-            if reader.chapter_number().1 > 0 {
+            let mut items = Vec::with_capacity(7);
+            if reader.contents_len() > 0 {
                 items.push("contents");
+            }
+            if !marks.is_empty() {
+                items.push("bookmarks");
             }
             if !reader.page_images().is_empty() {
                 items.push("image");
             }
-            items.extend(["settings", "details"]);
+            let marked = marks.iter().any(|m| reader.holds(m.at, false));
+            items.extend(["goto", if marked { "unbookmark" } else { "bookmark" }, "settings", "details"]);
             items
         }
         _ => alloc::vec!["settings", "library"],
+    }
+}
+
+/// What Go to page counts in for `reader`: pages (from 1) once their
+/// counts are known, else percent (from 0).
+fn goto_range<F: inkfall_epub::Source>(reader: &EpubReader<F>) -> (usize, usize) {
+    match reader.page_number() {
+        Some((_, total)) => (1, total),
+        None => (0, 100),
     }
 }
 
@@ -274,6 +295,9 @@ fn viewer_picture(bytes: &[u8], sideways: bool) -> Option<Gray> {
 /// Entries of the table of contents shown at a time.
 const CONTENTS_ROWS: usize = 10;
 
+/// Stretches the Go to page bar is tapped in (`seek:0` to `seek:19`).
+const SEEK_STEPS: usize = 20;
+
 /// A tap in the middle of a page opens the book's menu (the left third
 /// turns back, the rest forward).
 fn menu_zone(x: u16, y: u16) -> bool {
@@ -288,7 +312,7 @@ fn centre_column(x: u16) -> bool {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 6;
+const LAYOUT_VERSION: u64 = 7;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {
@@ -347,6 +371,57 @@ impl Progress {
         let (n, t) = (r.u32()? as usize, r.u32()? as usize);
         r.done().then_some(Self { spot, percent, page: (t > 0).then_some((n, t)) })
     }
+}
+
+/// A page the reader marked in a book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bookmark {
+    at: Position,
+    percent: u8,
+    /// (page, total pages), when page counts were known.
+    page: Option<(usize, usize)>,
+    /// The words the page starts with.
+    label: String,
+}
+
+impl Bookmark {
+    const MAGIC: &[u8; 4] = b"IKBM";
+
+    fn encode_all(marks: &[Bookmark]) -> Vec<u8> {
+        let mut w = cache::Writer::state(Self::MAGIC);
+        w.u32(marks.len() as u32);
+        for m in marks {
+            w.u32(m.at.spine as u32);
+            w.u32(m.at.block as u32);
+            w.u8(m.percent);
+            let (n, t) = m.page.unwrap_or((0, 0));
+            w.u32(n as u32);
+            w.u32(t as u32);
+            w.str(&m.label);
+        }
+        w.0
+    }
+
+    fn decode_all(data: &[u8]) -> Option<Vec<Bookmark>> {
+        let mut r = cache::Reader::state(data, Self::MAGIC)?;
+        let n = r.u32()? as usize;
+        let mut out = Vec::with_capacity(n.min(1000));
+        for _ in 0..n.min(10_000) {
+            let at = Position { spine: r.u32()? as usize, block: r.u32()? as usize };
+            let percent = r.u8()?.min(100);
+            let (n, t) = (r.u32()? as usize, r.u32()? as usize);
+            out.push(Bookmark { at, percent, page: (t > 0).then_some((n, t)), label: r.str()? });
+        }
+        r.done().then_some(out)
+    }
+}
+
+/// Bookmarks listed a page at a time.
+const MARK_ROWS: usize = 8;
+
+/// A tap in the page's top right corner bookmarks it (or takes the mark off).
+fn mark_zone(x: u16, y: u16) -> bool {
+    x as u32 >= WIDTH - 72 && y < 72
 }
 
 /// Reading speed, measured from page turns: smoothed time per page.
@@ -443,6 +518,8 @@ pub struct App<S: Storage> {
     sleep_cover: Option<Gray>,
     /// The image viewer's picture, while it's open.
     picture: Option<Gray>,
+    /// The open EPUB's bookmarks, in reading order.
+    marks: Vec<Bookmark>,
 }
 
 impl<S: Storage> App<S> {
@@ -498,6 +575,7 @@ impl<S: Storage> App<S> {
             recent,
             sleep_cover: None,
             picture: None,
+            marks: Vec::new(),
         }
     }
 
@@ -527,7 +605,8 @@ impl<S: Storage> App<S> {
             return false;
         }
         if let Some(f) = reader.next_footer() {
-            self.render_footer(spare, &self.books[*book], reader, f);
+            let marked = self.marks.iter().any(|m| reader.holds(m.at, true));
+            self.render_footer(spare, &self.books[*book], reader, f, marked);
         }
         self.fonts.trim(GLYPH_BUDGET);
         self.ahead = Some(key);
@@ -582,7 +661,7 @@ impl<S: Storage> App<S> {
         // numbers redraw.
         let shown = match &self.screen {
             Screen::Detail { book, .. } => *book == job.book,
-            Screen::Epub { .. } | Screen::Menu { .. } | Screen::Contents { .. } => reading_book(&self.screen) == Some(job.book),
+            Screen::Epub { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::GoTo { .. } => reading_book(&self.screen) == Some(job.book),
             _ => false,
         };
         if let Screen::Epub { book, reader } = underneath(&mut self.screen)
@@ -590,6 +669,14 @@ impl<S: Storage> App<S> {
         {
             reader.set_page_counts(job.counts.clone());
             self.ahead = None; // its footer had no page numbers
+        }
+        // Go to page was choosing a percent: now it's a page.
+        if let Screen::GoTo { value, reading, .. } = &mut self.screen
+            && let Screen::Epub { book, reader } = &**reading
+            && *book == job.book
+            && let Some((_, total)) = reader.page_number()
+        {
+            *value = (total * (*value).min(100) / 100).clamp(1, total);
         }
         self.pages.insert(file, job.counts);
         shown.then(|| self.policy.decide(RefreshMode::Fast))
@@ -617,7 +704,14 @@ impl<S: Storage> App<S> {
         self.battery = p;
         matches!(
             self.screen,
-            Screen::Library { .. } | Screen::Detail { .. } | Screen::Settings { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::Image { .. }
+            Screen::Library { .. }
+                | Screen::Detail { .. }
+                | Screen::Settings { .. }
+                | Screen::Menu { .. }
+                | Screen::Contents { .. }
+                | Screen::Image { .. }
+                | Screen::GoTo { .. }
+                | Screen::Bookmarks { .. }
         )
             .then(|| self.policy.decide(RefreshMode::Fast))
     }
@@ -734,7 +828,7 @@ impl<S: Storage> App<S> {
                 }
             }
             Screen::Menu { selected, reading } => {
-                let (sel, items) = (*selected, menu_items(&**reading));
+                let (sel, items) = (*selected, menu_items(&**reading, &self.marks));
                 match ev {
                     Event::Home => self.resume(None),
                     Event::Next => self.focus_item((sel + 1) % items.len()),
@@ -769,21 +863,77 @@ impl<S: Storage> App<S> {
                     _ => return None,
                 }
             }
+            Screen::Bookmarks { selected, .. } => {
+                let (sel, n) = (*selected, self.marks.len());
+                if n == 0 {
+                    return Some(self.back_to_menu());
+                }
+                match ev {
+                    Event::Home => self.back_to_menu(),
+                    Event::Next => self.focus_mark((sel + 1) % n),
+                    Event::Prev => self.focus_mark((sel + n - 1) % n),
+                    Event::Power => self.go_to_mark(sel)?,
+                    Event::Tap { x, y } => {
+                        let action = self.tap_action(x, y)?;
+                        match action.as_str() {
+                            "back" => self.back_to_menu(),
+                            "page:-1" if sel >= MARK_ROWS => self.focus_mark(sel / MARK_ROWS * MARK_ROWS - MARK_ROWS),
+                            "page:1" if (sel / MARK_ROWS + 1) * MARK_ROWS < n => self.focus_mark((sel / MARK_ROWS + 1) * MARK_ROWS),
+                            a if a.starts_with("remove:") => self.remove_mark(a[7..].parse().ok()?),
+                            a => self.go_to_mark(a.strip_prefix("mark:")?.parse().ok()?)?,
+                        }
+                    }
+                    Event::Sleep => unreachable!("handled above"),
+                }
+            }
+            Screen::GoTo { value, typing, reading } => {
+                let Screen::Epub { reader, .. } = &**reading else { return None };
+                let (lo, hi) = goto_range(reader);
+                let (v, typing) = (*value, *typing);
+                // Buttons step a hundredth of the book.
+                let step = ((hi - lo + 1) / 100).max(1);
+                match ev {
+                    Event::Home => self.back_to_menu(),
+                    Event::Next => self.set_goto((v + step).min(hi), false),
+                    Event::Prev => self.set_goto(v.saturating_sub(step).max(lo), false),
+                    Event::Power => self.go_to_value()?,
+                    Event::Tap { x, y } => {
+                        let action = self.tap_action(x, y)?;
+                        match action.as_str() {
+                            "back" => self.back_to_menu(),
+                            "go" => self.go_to_value()?,
+                            "del" => self.set_goto(if typing { v / 10 } else { 0 }, true),
+                            a if a.starts_with("digit:") => {
+                                let d: usize = a[6..].parse().ok()?;
+                                let n = if typing { v * 10 + d } else { d };
+                                self.set_goto(n.min(hi), true)
+                            }
+                            a if a.starts_with("seek:") => {
+                                // One of SEEK_STEPS stretches of the bar: its middle.
+                                let k: usize = a[5..].parse().ok()?;
+                                self.set_goto(lo + (hi - lo) * (2 * k + 1) / (2 * SEEK_STEPS), false)
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Event::Sleep => unreachable!("handled above"),
+                }
+            }
             Screen::Contents { selected, reading } => {
                 let Screen::Epub { reader, .. } = &**reading else { return None };
-                let (sel, n) = (*selected, reader.chapter_number().1);
+                let (sel, n) = (*selected, reader.contents_len());
                 match ev {
                     Event::Home => self.resume(None),
                     Event::Next => self.focus_entry((sel + 1) % n),
                     Event::Prev => self.focus_entry((sel + n - 1) % n),
-                    Event::Power => self.go_to_chapter(sel)?,
+                    Event::Power => self.go_to_entry(sel)?,
                     Event::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         match action.as_str() {
                             "back" => self.back_to_menu(),
                             "page:-1" if sel >= CONTENTS_ROWS => self.focus_entry(sel / CONTENTS_ROWS * CONTENTS_ROWS - CONTENTS_ROWS),
                             "page:1" if (sel / CONTENTS_ROWS + 1) * CONTENTS_ROWS < n => self.focus_entry((sel / CONTENTS_ROWS + 1) * CONTENTS_ROWS),
-                            a => self.go_to_chapter(a.strip_prefix("chapter:")?.parse().ok()?)?,
+                            a => self.go_to_entry(a.strip_prefix("chapter:")?.parse().ok()?)?,
                         }
                     }
                     Event::Sleep => unreachable!("handled above"),
@@ -827,6 +977,10 @@ impl<S: Storage> App<S> {
                     Event::Prev => false,
                     Event::Power => {
                         let mode = self.open_menu();
+                        return Some(self.policy.decide(mode));
+                    }
+                    Event::Tap { x, y } if mark_zone(x, y) => {
+                        let mode = self.toggle_bookmark();
                         return Some(self.policy.decide(mode));
                     }
                     Event::Tap { x, y }
@@ -1012,7 +1166,9 @@ impl<S: Storage> App<S> {
                 self.picture = None;
                 Some(*reading)
             }
-            Screen::Menu { reading, .. } | Screen::Contents { reading, .. } => Some(*reading),
+            Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } => {
+                Some(*reading)
+            }
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
                 self.screen = other;
@@ -1053,12 +1209,31 @@ impl<S: Storage> App<S> {
         match item {
             "contents" => {
                 let Screen::Epub { reader, .. } = &reading else { unreachable!("only EPUBs list contents") };
-                let current = reader.chapter_number().0.saturating_sub(1);
+                let current = reader.current_entry().unwrap_or(0);
                 self.screen = Screen::Contents { selected: current, reading: alloc::boxed::Box::new(reading) };
             }
             "image" => {
                 self.screen = reading;
                 return self.view_images(0);
+            }
+            "bookmark" | "unbookmark" => {
+                self.screen = reading;
+                return self.toggle_bookmark();
+            }
+            "bookmarks" => {
+                // The focus on the bookmark at or before the page showing.
+                let Screen::Epub { reader, .. } = &reading else { unreachable!("only EPUBs have bookmarks") };
+                let here = reader.position();
+                let selected = self.marks.iter().rposition(|m| (m.at.spine, m.at.block) <= (here.spine, here.block)).unwrap_or(0);
+                self.screen = Screen::Bookmarks { selected, reading: alloc::boxed::Box::new(reading) };
+            }
+            "goto" => {
+                let Screen::Epub { reader, .. } = &reading else { unreachable!("only EPUBs go to pages") };
+                let value = match reader.page_number() {
+                    Some((n, _)) => n,
+                    None => reader.percent() as usize,
+                };
+                self.screen = Screen::GoTo { value, typing: false, reading: alloc::boxed::Box::new(reading) };
             }
             "settings" => {
                 let library = reading_book(&reading).unwrap_or(0);
@@ -1116,11 +1291,92 @@ impl<S: Storage> App<S> {
         RefreshMode::Full
     }
 
-    /// Jump to chapter `i` of the contents and read on from there.
-    fn go_to_chapter(&mut self, i: usize) -> Option<RefreshMode> {
+    /// Bookmark the page showing, or take its bookmark off (the reader is
+    /// the screen); saved at once. Back to the page.
+    fn toggle_bookmark(&mut self) -> RefreshMode {
+        let Screen::Epub { book, reader } = &self.screen else { return RefreshMode::Full };
+        let before = self.marks.len();
+        self.marks.retain(|m| !reader.holds(m.at, false));
+        if self.marks.len() == before {
+            let at = reader.position();
+            let f = reader.footer();
+            let mark = Bookmark { at, percent: f.percent, page: f.page, label: reader.page_snippet(70) };
+            let i = self.marks.partition_point(|m| (m.at.spine, m.at.block) < (at.spine, at.block));
+            self.marks.insert(i, mark);
+        }
+        let file = &self.books[*book].file;
+        self.storage.write_cache(&cache::key(file, "marks"), &Bookmark::encode_all(&self.marks));
+        self.ahead = None;
+        RefreshMode::Fast
+    }
+
+    fn focus_mark(&mut self, i: usize) -> RefreshMode {
+        let Screen::Bookmarks { selected, .. } = &mut self.screen else { return RefreshMode::Fast };
+        let same_page = *selected / MARK_ROWS == i / MARK_ROWS;
+        *selected = i;
+        if same_page { RefreshMode::Fast } else { RefreshMode::Full }
+    }
+
+    /// Take bookmark `i` off the list (saved at once); with none left, back
+    /// to the menu.
+    fn remove_mark(&mut self, i: usize) -> RefreshMode {
+        let Some(book) = reading_book(&self.screen) else { return RefreshMode::Full };
+        if i >= self.marks.len() {
+            return RefreshMode::Fast;
+        }
+        self.marks.remove(i);
+        self.storage.write_cache(&cache::key(&self.books[book].file, "marks"), &Bookmark::encode_all(&self.marks));
+        if self.marks.is_empty() {
+            return self.back_to_menu();
+        }
+        if let Screen::Bookmarks { selected, .. } = &mut self.screen {
+            *selected = (*selected).min(self.marks.len() - 1);
+        }
+        RefreshMode::Full
+    }
+
+    /// Open the book at bookmark `i`.
+    fn go_to_mark(&mut self, i: usize) -> Option<RefreshMode> {
+        let at = self.marks.get(i)?.at;
+        let Screen::Bookmarks { reading, .. } = &mut self.screen else { return None };
+        let Screen::Epub { reader, .. } = &mut **reading else { return None };
+        reader.go_to(at, &Typeset { fonts: &self.fonts, hyph: &self.hyph });
+        self.resume(None);
+        self.note_progress();
+        Some(RefreshMode::Full)
+    }
+
+    /// Change the page (or percent) Go to page has chosen.
+    fn set_goto(&mut self, v: usize, typed: bool) -> RefreshMode {
+        if let Screen::GoTo { value, typing, .. } = &mut self.screen {
+            *value = v;
+            *typing = typed;
+        }
+        RefreshMode::Fast
+    }
+
+    /// Go to the page (or percent) chosen and read on from there.
+    fn go_to_value(&mut self) -> Option<RefreshMode> {
+        let Screen::GoTo { value, reading, .. } = &mut self.screen else { return None };
+        let Screen::Epub { reader, .. } = &mut **reading else { return None };
+        let (lo, hi) = goto_range(reader);
+        let v = (*value).clamp(lo, hi);
+        let faces = Typeset { fonts: &self.fonts, hyph: &self.hyph };
+        if lo == 1 {
+            reader.go_to_page(v - 1, &faces);
+        } else {
+            reader.go_to_percent(v as u8, &faces);
+        }
+        self.resume(None);
+        self.note_progress();
+        Some(RefreshMode::Full)
+    }
+
+    /// Jump to entry `i` of the contents and read on from there.
+    fn go_to_entry(&mut self, i: usize) -> Option<RefreshMode> {
         let Screen::Contents { reading, .. } = &mut self.screen else { return None };
         let Screen::Epub { reader, .. } = &mut **reading else { return None };
-        if !reader.go_to_chapter(i, &Typeset { fonts: &self.fonts, hyph: &self.hyph }) {
+        if !reader.go_to_entry(i, &Typeset { fonts: &self.fonts, hyph: &self.hyph }) {
             return None;
         }
         self.resume(None);
@@ -1150,6 +1406,7 @@ impl<S: Storage> App<S> {
         let from_book = reading.is_some();
         if self.settings != before {
             self.storage.write_cache(Settings::FILE, &self.settings.encode());
+            self.ahead = None; // drawn with the old settings
         }
         let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
         let changed = layout != self.layout;
@@ -1222,6 +1479,7 @@ impl<S: Storage> App<S> {
             _ => Position::default(),
         };
         let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, page_box(&self.settings));
+        self.marks = self.storage.read_cache(&cache::key(&self.books[i].file, "marks")).and_then(|d| Bookmark::decode_all(&d)).unwrap_or_default();
         self.set_recent(i);
         self.turned_at = self.now;
         self.shown_speed = self.speed;
@@ -1285,6 +1543,8 @@ impl<S: Storage> App<S> {
             Screen::Menu { selected, reading } => self.draw_screen(fb, "menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.draw_screen(fb, "contents", self.contents_state(*selected, reading)),
             Screen::Image { images, index, sideways, .. } => self.draw_screen(fb, "image", self.image_state(images.len(), *index, *sideways)),
+            Screen::GoTo { value, typing, reading } => self.draw_screen(fb, "go_to", self.goto_state(*value, *typing, reading)),
+            Screen::Bookmarks { selected, reading } => self.draw_screen(fb, "bookmarks", self.bookmarks_state(*selected, reading)),
         }
         self.fonts.trim(GLYPH_BUDGET);
     }
@@ -1336,6 +1596,11 @@ impl<S: Storage> App<S> {
 
     /// What the node under a tap on the current screen means, if anything.
     fn tap_action(&self, x: u16, y: u16) -> Option<String> {
+        self.current_tree()?.hit(x as i32, y as i32).map(String::from)
+    }
+
+    /// The tree of the script screen showing; `None` while reading.
+    fn current_tree(&self) -> Option<Node> {
         let tree = match &self.screen {
             Screen::Library { selected } => self.screen_tree("library", self.library_state(*selected)),
             Screen::Detail { book, favorite } => self.screen_tree("detail", self.detail_state(*book, *favorite)),
@@ -1343,9 +1608,11 @@ impl<S: Storage> App<S> {
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
             Screen::Image { images, index, sideways, .. } => self.screen_tree("image", self.image_state(images.len(), *index, *sideways)),
+            Screen::GoTo { value, typing, reading } => self.screen_tree("go_to", self.goto_state(*value, *typing, reading)),
+            Screen::Bookmarks { selected, reading } => self.screen_tree("bookmarks", self.bookmarks_state(*selected, reading)),
             _ => return None,
         };
-        tree.ok()?.hit(x as i32, y as i32).map(String::from)
+        tree.ok()
     }
 
     /// A book as the scripts see it. `index` is what `cover{book=}` and
@@ -1450,7 +1717,7 @@ impl<S: Storage> App<S> {
             _ => {}
         }
         let mut items = Table::new();
-        for (i, &key) in menu_items(reading).iter().enumerate() {
+        for (i, &key) in menu_items(reading, &self.marks).iter().enumerate() {
             let mut it = Table::new();
             it.set("key", key).set("selected", i == selected);
             items.push(it);
@@ -1465,14 +1732,15 @@ impl<S: Storage> App<S> {
         t.set("battery", self.battery.map(|b| b as Integer));
         let Screen::Epub { reader, .. } = reading else { return t };
         let all = reader.contents();
-        let current = reader.chapter_number().0.checked_sub(1);
+        let current = reader.current_entry();
         let first = selected / CONTENTS_ROWS * CONTENTS_ROWS;
         let mut entries = Table::new();
-        for (i, (title, page)) in all.iter().enumerate().skip(first).take(CONTENTS_ROWS) {
+        for (i, entry) in all.iter().enumerate().skip(first).take(CONTENTS_ROWS) {
             let mut e = Table::new();
             e.set("index", i as Integer)
-                .set("title", title.as_str())
-                .set("page", page.map(|p| p as Integer))
+                .set("title", entry.title.as_str())
+                .set("depth", entry.depth as Integer)
+                .set("page", entry.page.map(|p| p as Integer))
                 .set("current", current == Some(i))
                 .set("selected", i == selected);
             entries.push(e);
@@ -1481,6 +1749,53 @@ impl<S: Storage> App<S> {
             .set("list_page", (first / CONTENTS_ROWS + 1) as Integer)
             .set("list_pages", all.len().div_ceil(CONTENTS_ROWS) as Integer)
             .set("title", reader.title());
+        t
+    }
+
+    fn bookmarks_state(&self, selected: usize, reading: &Screen<S::File>) -> Table {
+        let mut t = Table::new();
+        t.set("battery", self.battery.map(|b| b as Integer));
+        let Screen::Epub { reader, .. } = reading else { return t };
+        let total = reader.page_number().map(|(_, t)| t);
+        let first = selected / MARK_ROWS * MARK_ROWS;
+        let mut entries = Table::new();
+        for (i, m) in self.marks.iter().enumerate().skip(first).take(MARK_ROWS) {
+            // Its page if it was marked with the counts in use now; else percent.
+            let page = m.page.filter(|&(_, t)| Some(t) == total).map(|(n, _)| n);
+            let mut e = Table::new();
+            e.set("index", i as Integer)
+                .set("label", m.label.as_str())
+                .set("chapter", page.and_then(|n| reader.chapter_at_page(n - 1)))
+                .set("page", page.map(|n| n as Integer))
+                .set("percent", m.percent as Integer)
+                .set("current", reader.holds(m.at, false))
+                .set("selected", i == selected);
+            entries.push(e);
+        }
+        t.set("entries", entries)
+            .set("list_page", (first / MARK_ROWS + 1) as Integer)
+            .set("list_pages", self.marks.len().div_ceil(MARK_ROWS) as Integer);
+        t
+    }
+
+    fn goto_state(&self, value: usize, typing: bool, reading: &Screen<S::File>) -> Table {
+        let mut t = Table::new();
+        t.set("battery", self.battery.map(|b| b as Integer)).set("value", value as Integer).set("typing", typing);
+        let Screen::Epub { reader, .. } = reading else { return t };
+        let (lo, hi) = goto_range(reader);
+        let target = value.clamp(lo, hi);
+        t.set("unit", if lo == 1 { "page" } else { "percent" })
+            .set("total", hi as Integer)
+            .set("fraction", ((target - lo) * 1000 / (hi - lo).max(1)) as Integer)
+            .set("steps", SEEK_STEPS as Integer);
+        match reader.page_number() {
+            Some((n, _)) => {
+                t.set("current", n as Integer).set("chapter", reader.chapter_at_page(target - 1));
+            }
+            None => {
+                t.set("current", reader.percent() as Integer);
+            }
+        }
         t
     }
 
@@ -1502,15 +1817,20 @@ impl<S: Storage> App<S> {
 
     fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
         reader.render(fb, &*self.fonts);
-        self.render_footer(fb, b, reader, reader.footer());
+        let marked = self.marks.iter().any(|m| reader.holds(m.at, false));
+        self.render_footer(fb, b, reader, reader.footer(), marked);
     }
 
     /// The reading footer, drawn by the `epub_footer` script screen.
-    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer) {
+    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer, marked: bool) {
         let chapter = if f.chapter.0 == 0 { None } else { reader.chapter_title(f.chapter.0) };
         let mut t = Table::new();
         t.set("title", b.title.as_str())
             .set("chapter", chapter)
+            .set("bookmarked", marked)
+            .set("style", self.settings.footer().key())
+            .set("page", f.page.map(|p| p.0 as Integer))
+            .set("pages", f.page.map(|p| p.1 as Integer))
             .set("percent", f.percent as Integer)
             .set("minutes_left", f.page.and_then(|(n, total)| self.shown_speed.minutes_left(total - n)).map(|m| m as Integer));
         if let Some((n, total)) = f.chapter_page {
@@ -1548,6 +1868,7 @@ impl<S: Storage> App<S> {
         let pages = page_count(lines.len(), rows);
         let mut t = Table::new();
         t.set("title", b.title.as_str())
+            .set("style", self.settings.footer().key())
             .set("page", page as Integer + 1)
             .set("pages", pages as Integer)
             .set("percent", percent(page, pages) as Integer);
@@ -1927,9 +2248,9 @@ mod tests {
         // Buttons: Power steps the focused setting (font size); Next moves on.
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Fast));
         assert_eq!(a.settings.font_px, 26);
-        a.handle(Event::Next);
-        a.handle(Event::Next);
-        a.handle(Event::Next);
+        for _ in 0..4 {
+            a.handle(Event::Next);
+        }
         a.handle(Event::Power);
         assert_eq!((a.settings.full_every, a.policy.full_every), (20, 20), "refresh applies at once");
         // A tap on +: line spacing.
@@ -1981,7 +2302,7 @@ mod tests {
         // Power opens the menu; plain text has no contents.
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Full));
         let Screen::Menu { selected: 0, reading } = &a.screen else { panic!("no menu") };
-        assert_eq!(menu_items(reading), ["settings", "library"]);
+        assert_eq!(menu_items(reading, &a.marks), ["settings", "library"]);
         assert!(a.unsaved.is_empty(), "the position is saved on opening it");
         a.render(&mut Framebuffer::new());
         // Home goes back to the same page.
@@ -2053,7 +2374,7 @@ mod tests {
         a.handle(Event::Power); // menu
         let Screen::Menu { reading, .. } = &a.screen else { panic!("no menu") };
         // (Its first page may be a cover: "image" comes second then.)
-        let items = menu_items(reading);
+        let items = menu_items(reading, &a.marks);
         assert_eq!((items[0], &items[items.len() - 2..]), ("contents", &["settings", "details"][..]));
         a.handle(Event::Power); // contents
         let Screen::Contents { selected, .. } = a.screen else { panic!("no contents") };
@@ -2065,7 +2386,7 @@ mod tests {
         }
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Full));
         let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
-        assert_eq!(reader.chapter_number().0, target + 1, "at the chapter chosen");
+        assert_eq!(reader.current_entry(), Some(target), "at the entry chosen");
         assert!(a.progress.contains_key("m.epub"));
         // The contents open again on that entry; the list pages by tap.
         a.handle(Event::Power);
@@ -2073,7 +2394,7 @@ mod tests {
         assert!(matches!(a.screen, Screen::Contents { selected, .. } if selected == target));
         let n = match &a.screen {
             Screen::Contents { reading, .. } => match &**reading {
-                Screen::Epub { reader, .. } => reader.chapter_number().1,
+                Screen::Epub { reader, .. } => reader.contents_len(),
                 _ => unreachable!(),
             },
             _ => unreachable!(),
@@ -2154,6 +2475,212 @@ mod tests {
         stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("c.xhtml", chapter), ("wide.png", &wide), ("tall.png", &tall)])
     }
 
+    /// Three chapters of a dozen paragraphs; the first has two sections
+    /// (nested contents entries).
+    fn epub_with_chapters() -> Vec<u8> {
+        epub_with_chapters_of(12)
+    }
+
+    /// The same with `paragraphs` paragraphs a chapter.
+    fn epub_with_chapters_of(paragraphs: usize) -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Chapters</dc:title></metadata><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/><item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>"#;
+        let ncx = br#"<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+<navPoint id="a"><navLabel><text>One</text></navLabel><content src="c1.xhtml"/>
+  <navPoint id="a1"><navLabel><text>One, first part</text></navLabel><content src="c1.xhtml#s1"/></navPoint>
+  <navPoint id="a2"><navLabel><text>One, second part</text></navLabel><content src="c1.xhtml#s2"/></navPoint>
+</navPoint>
+<navPoint id="b"><navLabel><text>Two</text></navLabel><content src="c2.xhtml"/></navPoint>
+<navPoint id="c"><navLabel><text>Three</text></navLabel><content src="c3.xhtml"/></navPoint>
+</navMap></ncx>"#;
+        let para = "<p>".to_owned() + &"Words enough to fill a few lines of the page, over and over again. ".repeat(6) + "</p>";
+        let chapter = |name: &str, sections: bool| {
+            let mut body = format!("<h1>{name}</h1>");
+            for i in 0..paragraphs {
+                if sections && (i == 2 || i == 8) {
+                    body += &format!("<h2 id=\"s{}\">Part</h2>", if i == 2 { 1 } else { 2 });
+                }
+                body += &para;
+            }
+            format!("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>{body}</body></html>").into_bytes()
+        };
+        let (c1, c2, c3) = (chapter("One", true), chapter("Two", false), chapter("Three", false));
+        stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("toc.ncx", ncx), ("c1.xhtml", &c1), ("c2.xhtml", &c2), ("c3.xhtml", &c3)])
+    }
+
+    /// A reader of [`epub_with_chapters`], its page counts done.
+    fn reading_chapters() -> App<Mem> {
+        let mut a = App::new(mem(vec![("c.epub".to_owned(), epub_with_chapters())]), fonts());
+        a.handle(Event::Power); // detail
+        a.handle(Event::Power); // reading
+        while a.busy() {
+            a.tick();
+        }
+        a
+    }
+
+    fn reader_of(a: &App<Mem>) -> &EpubReader<Vec<u8>> {
+        match &a.screen {
+            Screen::Epub { reader, .. } => reader,
+            _ => panic!("not reading"),
+        }
+    }
+
+    /// Tap what the screen showing labels `tap`.
+    fn tap(a: &mut App<Mem>, tap: &str) -> Option<RefreshMode> {
+        let tree = a.current_tree().expect("a script screen");
+        let at = find_tap(&tree, tap).unwrap_or_else(|| panic!("nothing to tap for {tap:?}"));
+        a.handle(Event::Tap { x: at.0, y: at.1 })
+    }
+
+    #[test]
+    fn contents_lists_sections_and_jumps_to_them() {
+        let mut a = reading_chapters();
+        let r = reader_of(&a);
+        let all = r.contents();
+        assert_eq!(all.iter().map(|e| (e.title.as_str(), e.depth)).collect::<Vec<_>>(), [("One", 0), ("One, first part", 1), ("One, second part", 1), ("Two", 0), ("Three", 0)]);
+        assert!(all.windows(2).all(|w| w[0].page <= w[1].page), "pages in order: {all:?}");
+        assert_eq!(r.chapter_number(), (1, 3), "sections aren't chapters");
+        // Open the contents and choose the second section.
+        a.handle(Event::Power); // menu
+        a.handle(Event::Power); // contents
+        assert!(matches!(a.screen, Screen::Contents { selected: 0, .. }));
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        let r = reader_of(&a);
+        assert_eq!(r.current_entry(), Some(2));
+        assert_eq!(r.page_number().map(|p| p.0), all[2].page);
+        assert_eq!(r.chapter_number().0, 1, "still chapter one");
+    }
+
+    #[test]
+    fn go_to_a_page_or_a_percent() {
+        let mut a = reading_chapters();
+        let total = reader_of(&a).page_number().unwrap().1;
+        assert!(total > 12, "enough pages: {total}");
+        a.handle(Event::Power); // menu
+        tap(&mut a, "item:goto");
+        assert!(matches!(a.screen, Screen::GoTo { value: 1, typing: false, .. }), "on the page showing");
+        // Typed: 1, 2 makes 12; the delete key takes the 2 off and 0 adds one.
+        tap(&mut a, "digit:1");
+        tap(&mut a, "digit:2");
+        assert!(matches!(a.screen, Screen::GoTo { value: 12, typing: true, .. }));
+        tap(&mut a, "del");
+        tap(&mut a, "digit:0");
+        assert!(matches!(a.screen, Screen::GoTo { value: 10, .. }));
+        tap(&mut a, "go");
+        assert_eq!(reader_of(&a).page_number(), Some((10, total)));
+        // Too big a number goes to the last page; the bar's last stretch
+        // is near the end.
+        a.handle(Event::Power);
+        tap(&mut a, "item:goto");
+        for _ in 0..4 {
+            tap(&mut a, "digit:9");
+        }
+        assert!(matches!(a.screen, Screen::GoTo { value, .. } if value == total));
+        tap(&mut a, &format!("seek:{}", SEEK_STEPS - 1));
+        assert!(matches!(a.screen, Screen::GoTo { value, typing: false, .. } if value > total * 9 / 10 && value <= total));
+        a.handle(Event::Power);
+        assert!(reader_of(&a).page_number().unwrap().0 > total * 9 / 10);
+        // Without page counts, by percent.
+        let mut b = App::new(mem(vec![("c.epub".to_owned(), epub_with_chapters())]), fonts());
+        b.handle(Event::Power);
+        b.handle(Event::Power);
+        assert!(reader_of(&b).page_number().is_none());
+        b.handle(Event::Power);
+        tap(&mut b, "item:goto");
+        assert!(matches!(b.screen, Screen::GoTo { value, .. } if value < 10), "percent, from the page showing");
+        tap(&mut b, "digit:5");
+        tap(&mut b, "digit:0");
+        tap(&mut b, "go");
+        let p = reader_of(&b).percent();
+        assert!((40..=60).contains(&p), "about halfway: {p}%");
+    }
+
+    #[test]
+    fn bookmarks_mark_list_and_survive_a_restart() {
+        let mut a = reading_chapters();
+        for _ in 0..3 {
+            a.handle(Event::Next);
+        }
+        let marked = reader_of(&a).position();
+        // A tap in the top right corner marks the page.
+        a.handle(Event::Tap { x: WIDTH as u16 - 20, y: 20 });
+        assert_eq!(a.marks.len(), 1);
+        assert_eq!(a.marks[0].at, marked);
+        assert!(a.marks[0].label.starts_with("Words enough") || a.marks[0].label.starts_with("over and over"), "{:?}", a.marks[0].label);
+        assert!(a.current_tree().is_none(), "the page itself");
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        // The menu offers to take it off, and lists it.
+        a.handle(Event::Power);
+        let Screen::Menu { reading, .. } = &a.screen else { panic!() };
+        assert_eq!(menu_items(reading, &a.marks), ["contents", "bookmarks", "goto", "unbookmark", "settings", "details"]);
+        a.handle(Event::Home);
+        for _ in 0..5 {
+            a.handle(Event::Next);
+        }
+        // Mark a second page from the menu: it's listed after the first.
+        a.handle(Event::Power);
+        tap(&mut a, "item:bookmark");
+        assert!(matches!(a.screen, Screen::Epub { .. }), "back to the page");
+        assert_eq!(a.marks.len(), 2);
+        assert!((a.marks[0].at.spine, a.marks[0].at.block) < (a.marks[1].at.spine, a.marks[1].at.block), "in reading order");
+        // Kept on the card.
+        a.handle(Event::Home);
+        let mut a = restart(a);
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        assert_eq!(a.marks.len(), 2);
+        // The list opens on the one at or before the page; Power goes there.
+        a.handle(Event::Power);
+        tap(&mut a, "item:bookmarks");
+        assert!(matches!(a.screen, Screen::Bookmarks { selected: 1, .. }));
+        a.handle(Event::Prev);
+        a.handle(Event::Power);
+        assert_eq!(reader_of(&a).position(), marked);
+        // Removing both leaves the menu without the list.
+        a.handle(Event::Power);
+        tap(&mut a, "item:bookmarks");
+        tap(&mut a, "remove:1");
+        assert_eq!(a.marks.len(), 1);
+        tap(&mut a, "remove:0");
+        assert!(a.marks.is_empty());
+        let Screen::Menu { reading, .. } = &a.screen else { panic!("back to the menu") };
+        assert!(!menu_items(reading, &a.marks).contains(&"bookmarks"));
+        let a = restart(a);
+        assert!(Bookmark::decode_all(&a.storage.1.borrow()[&cache::key("c.epub", "marks")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn footer_off_gives_the_text_more_room() {
+        let book = epub_with_chapters_of(80);
+        let mut a = App::new(mem(vec![("c.epub".to_owned(), book.clone())]), fonts());
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        while a.busy() {
+            a.tick();
+        }
+        let pages = reader_of(&a).page_number().unwrap().1;
+        a.settings.set(Setting::Footer, 3);
+        assert!(page_box(&a.settings).height > page_box(&Settings::default()).height);
+        let mut b = App::new(mem(vec![("c.epub".to_owned(), book)]), fonts());
+        b.settings = a.settings;
+        b.layout = layout_fingerprint(&b.fonts, &page_box(&b.settings));
+        b.handle(Event::Power);
+        b.handle(Event::Power);
+        while b.busy() {
+            b.tick();
+        }
+        assert!(reader_of(&b).page_number().unwrap().1 < pages, "fewer pages: {:?} vs {pages}", reader_of(&b).page_number());
+        // Every style draws.
+        for style in 0..4 {
+            a.settings.set(Setting::Footer, style);
+            a.render(&mut Framebuffer::new());
+        }
+    }
+
     #[test]
     fn images_open_on_their_own_page() {
         let mut a = App::new(mem(vec![("f.epub".to_owned(), epub_with_images())]), fonts());
@@ -2191,7 +2718,7 @@ mod tests {
         // The menu offers the images too.
         a.handle(Event::Power);
         let Screen::Menu { reading, .. } = &a.screen else { panic!("no menu") };
-        assert_eq!(menu_items(reading), ["image", "settings", "details"]);
+        assert_eq!(menu_items(reading, &a.marks), ["image", "goto", "bookmark", "settings", "details"]);
         a.handle(Event::Power);
         assert!(matches!(a.screen, Screen::Image { index: 0, .. }));
         a.handle(Event::Home);
