@@ -362,7 +362,7 @@ change the text without leaving the book.
   the same once it uses `inkfall-core` (core and Lua are `qemu`-only
   dependencies until then).
 
-### 7b. Book check (harness done; memory fix next)
+### 7b. Book check (harness and memory fix done; PNG streaming next)
 
 `bookcheck` (`cargo run --release -p inkfall-sim --bin bookcheck -- testbooks
 --report testbooks/report.md`) reads every EPUB in a folder the way the
@@ -378,13 +378,29 @@ French texts, an SVG-heavy calculus book, and illustrated books.
 First run (December 2026):
 - Fixed: three books panicked in `xml::unescape` (a bare `&` with a
   multi-byte character within 12 bytes). Every book now reads to the end.
-- **Memory, the next fix.** Parsing and laying out a document peaks at
-  about 10x its uncompressed size (KJV's 0.25 MB document: 3.4 MB), and up
-  to 9x stays held while it's read. Page counting, and the look-ahead
-  layout of the next document, hold one document while parsing another, so
-  peaks stack: KJV reaches 7.3 MB and SE Gibbon 8.0 MB, at the device's
-  8 MB PSRAM. The app itself is about 1 MB. Fix: a leaner parsed and
-  laid-out form, and never two documents' peaks at once.
+- Memory: done. Parsing and laying out a document peaked at about 10x
+  its uncompressed size (KJV's 0.25 MB document: 3.4 MB), and page
+  counting and the look-ahead layout stacked such peaks: KJV reached
+  7.3 MB and SE Gibbon 8.0 MB, at the device's 8 MB of PSRAM. Now:
+  - A layout keeps every line's pieces in one list (`Layout`), not a list
+    per line, and a piece is 16 bytes, not 32 (text as start and length,
+    the typesetter's own texts as `Fixed`). Lines are 64 bytes, not 80.
+  - Lists are sized from the text up front (a line per ~30 bytes, a piece
+    per ~5) and trimmed, rather than doubled while growing; a block's text
+    and spans are exact copies; blocks share an identical style (`Rc`):
+    80 bytes a block, not 184.
+  - Hyphenation points are cached as bytes in one list, not a list per
+    distinct word.
+  - Counting pages lays out lines only (`typeset_lines`): no pieces.
+  - Moving to a new document drops the old one before laying it out.
+  - Counting waits while this document and the next, laid out ahead,
+    hold over 1.5 MB (`HEAVY_AHEAD`), so three layouts never stack.
+
+  Every book's pages are unchanged. Highest heap while reading: 4.0 MB
+  (was 8.0). Worst case that could line up (book open, the biggest
+  chapter held twice, the costliest document counted): 4.4 MB. Further
+  savings, if needed: the pieces (about half of what a chapter holds)
+  could be recomputed per page instead of kept.
 - PNGs are decoded whole, within the 2 MB budget, so ordinary
   illustrations (604x346 palette PNGs need 2.2 MB) and Standard Ebooks
   title pages are refused. Fix: decode PNGs a row at a time into the

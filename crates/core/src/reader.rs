@@ -14,7 +14,7 @@ use crate::{
     display::Framebuffer,
     display::DARK,
     image::{Bitmap, Gray},
-    typeset::{Faces, Geometry, TLine, paginate, span_px, typeset_with_images},
+    typeset::{Faces, Geometry, Layout, Piece, TLine, paginate, span_px, typeset_lines, typeset_with_images},
 };
 #[cfg(test)]
 use crate::typeset::typeset;
@@ -43,13 +43,38 @@ struct Doc {
     spine: usize,
     chapter: Chapter,
     lines: Vec<TLine>,
+    /// Every line's pieces (see [`Layout`]).
+    pieces: Vec<Piece>,
     pages: Vec<Range<usize>>,
     /// Images ready to draw, by block: only those on the pages showing now
     /// or next (decoding is slow and a chapter's images can be large).
     images: BTreeMap<usize, Bitmap>,
 }
 
+/// What two laid-out documents may hold before background layout (page
+/// counting) waits for the reader to move on: a third at once could run a
+/// big book's heap short.
+pub const HEAVY_AHEAD: usize = 3 << 19;
+
 impl Doc {
+    /// About what it holds on the heap, in bytes.
+    fn heap(&self) -> usize {
+        let blocks: usize = self.chapter.blocks.iter().map(|b| b.text.len() + b.spans.len() * size_of::<inkfall_epub::content::Span>()).sum();
+        blocks
+            + self.chapter.blocks.len() * size_of::<inkfall_epub::content::Block>()
+            + self.lines.len() * size_of::<TLine>()
+            + self.pieces.len() * size_of::<Piece>()
+    }
+
+    /// Nothing laid out: one blank page.
+    fn empty() -> Self {
+        Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pieces: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() }
+    }
+
+    fn pieces(&self, l: &TLine) -> &[Piece] {
+        &self.pieces[l.pieces.start as usize..l.pieces.end as usize]
+    }
+
     /// The block a page starts in.
     fn block_at(&self, page: usize) -> usize {
         self.pages.get(page).and_then(|p| self.lines.get(p.start)).map_or(0, |l| l.block)
@@ -148,7 +173,8 @@ impl PageCounts {
         let entries = toc_entries(book);
         self.entries.resize(entries.len(), 0);
         let ch = book.chapter(spine).unwrap_or_default();
-        let lines = lay_out(book, &ch, faces, pbox, hyphenates(book));
+        // Only the lines count: no pieces (most of a layout) are made.
+        let lines = lay_out_lines(book, &ch, faces, pbox, hyphenates(book));
         if lines.is_empty() {
             self.docs.push(0);
             return;
@@ -193,7 +219,19 @@ pub fn hyphenates<F>(book: &Book<F>) -> bool {
 
 
 /// Typeset a chapter, sizing its images to fit the page (never enlarged).
-fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
+fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Layout {
+    let sizes = image_sizes(book, ch, pbox);
+    typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
+}
+
+/// [`lay_out`]'s lines alone (for counting pages).
+fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
+    let sizes = image_sizes(book, ch, pbox);
+    typeset_lines(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
+}
+
+/// The size each of a chapter's images is shown at, by path.
+fn image_sizes<'c, F: Source>(book: &mut Book<F>, ch: &'c Chapter, pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
     // Image sizes come from the files' headers (JPEG and PNG).
     let mut sizes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for b in &ch.blocks {
@@ -204,7 +242,7 @@ fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox
             sizes.insert(path, fit(size, pbox));
         }
     }
-    typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
+    sizes
 }
 
 /// The size an image of `(w, h)` pixels is shown at: shrunk to fit the page.
@@ -232,9 +270,8 @@ fn line_links(doc: &Doc, l: &TLine, faces: &impl Faces) -> Vec<(usize, i32, i32)
         return out;
     }
     let text = &doc.chapter.blocks[l.block].text;
-    for p in &l.pieces {
-        let crate::typeset::Source::Text { start, end } = p.source else { continue };
-        let (start, end) = (start as usize, end as usize);
+    for p in doc.pieces(l) {
+        let Some(Range { start, end }) = p.range() else { continue };
         for (i, k) in here.clone().enumerate() {
             let (a, b) = (start.max(k.start), end.min(k.end));
             if a >= b {
@@ -326,7 +363,7 @@ impl<F: Source> EpubReader<F> {
         let entries = toc_entries(&book);
         let top = entries.iter().enumerate().filter(|(_, e)| e.depth == 0).map(|(i, _)| i).collect();
         let hyphenate = hyphenates(&book);
-        let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() };
+        let empty = Doc::empty();
         let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
@@ -572,9 +609,10 @@ impl<F: Source> EpubReader<F> {
     /// Lay out document `spine`. Unreadable documents become empty pages.
     fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
         let chapter = self.book.chapter(spine).unwrap_or_default();
-        let lines = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
-        let pages = paginate(&lines, self.pbox.height);
-        Doc { spine, chapter, lines, pages, images: BTreeMap::new() }
+        let Layout { lines, pieces, .. } = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
+        let mut pages = paginate(&lines, self.pbox.height);
+        pages.shrink_to_fit();
+        Doc { spine, chapter, lines, pieces, pages, images: BTreeMap::new() }
     }
 
     /// Decode the images of the page showing and the one after it (so it
@@ -599,10 +637,21 @@ impl<F: Source> EpubReader<F> {
     fn load(&mut self, spine: usize, faces: &impl Faces) {
         self.doc = match self.ahead.take() {
             Some(d) if d.spine == spine => d,
-            _ => self.layout(spine, faces),
+            _ => {
+                // Let the old one go first: two chapters at once is what
+                // runs the heap short.
+                self.doc = Doc::empty();
+                self.layout(spine, faces)
+            }
         };
         self.looked_ahead = false;
         self.page = 0;
+    }
+
+    /// Are this document and the next, laid out ahead, big enough
+    /// together ([`HEAVY_AHEAD`]) that other layout work should wait?
+    pub fn heavy_ahead(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|a| self.doc.heap() + a.heap() > HEAVY_AHEAD)
     }
 
     /// Is the reader close enough to the end of this document that the next
@@ -706,10 +755,7 @@ impl<F: Source> EpubReader<F> {
         let mut out = String::new();
         let Some(range) = self.doc.pages.get(self.page) else { return out };
         let Some(first) = self.doc.lines.get(range.start) else { return out };
-        let start = first.pieces.iter().find_map(|p| match p.source {
-            crate::typeset::Source::Text { start, .. } => Some(start as usize),
-            _ => None,
-        });
+        let start = self.doc.pieces(first).iter().find_map(|p| p.range().map(|r| r.start));
         let blocks = &self.doc.chapter.blocks[first.block..];
         for (i, b) in blocks.iter().enumerate().take(8) {
             let text = if i == 0 { b.text.get(start.unwrap_or(0)..).unwrap_or("") } else { b.text.as_str() };
@@ -916,7 +962,7 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
         for (_, x, w) in line_links(doc, l, faces) {
             fill(fb, pbox.left + x, baseline + (l.px as i32 / 8).max(2), w.max(1) as u32, 2);
         }
-        for p in &l.pieces {
+        for p in doc.pieces(l) {
             let style = faces.face(p.style).style(span_px(l.px, p.style));
             let at = Point::new(pbox.left + p.x as i32, baseline);
             if fast {
@@ -1162,7 +1208,7 @@ pub(crate) mod speed {
                 let ch = book.chapter(spine).unwrap_or_default();
                 phase(0, s, a0, b0);
                 let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
-                let lines = typeset(&ch, &fonts, &Geometry { width: PBOX_SPEED.width, px: PBOX_SPEED.px, hyphenate, leading: PBOX_SPEED.leading });
+                let lines = typeset(&ch, &fonts, &Geometry { width: PBOX_SPEED.width, px: PBOX_SPEED.px, hyphenate, leading: PBOX_SPEED.leading }).lines;
                 phase(1, s, a0, b0);
                 let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
                 let pages = paginate(&lines, PBOX_SPEED.height);
@@ -1229,4 +1275,3 @@ pub(crate) mod speed {
 
     const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING };
 }
-

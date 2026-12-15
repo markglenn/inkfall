@@ -30,12 +30,41 @@ pub trait Faces {
 /// Where a piece's text comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// Byte range in the block's text.
-    Text { start: u32, end: u32 },
+    /// Bytes `start..start + len` of the block's text. A piece is one style
+    /// run of one word: never near 64 KB (longer is cut short).
+    Text { start: u32, len: u16 },
     /// Fixed text the typesetter adds (scene-break ornaments, placeholders).
-    Fixed(&'static str),
+    Fixed(Fixed),
     /// The block's list marker.
     Marker,
+}
+
+/// The texts the typesetter adds of its own (as an index: a piece stays
+/// 16 bytes, where a `&str` would make it 32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// After a word broken at the line's end.
+    Hyphen,
+    /// A scene break (`<hr>`).
+    SceneBreak,
+    /// An image that couldn't be sized.
+    Illustration,
+}
+
+impl Fixed {
+    pub fn text(self) -> &'static str {
+        match self {
+            Fixed::Hyphen => "-",
+            Fixed::SceneBreak => "*     *     *",
+            Fixed::Illustration => "[illustration]",
+        }
+    }
+}
+
+impl Source {
+    fn text(start: usize, end: usize) -> Self {
+        Source::Text { start: start as u32, len: (end - start).min(u16::MAX as usize) as u16 }
+    }
 }
 
 /// A bordered box's edges on one line: x of the left and right edges
@@ -63,6 +92,52 @@ pub struct Piece {
     pub style: Style,
 }
 
+impl Piece {
+    /// The byte range of the block's text it shows, if it's from the text.
+    pub fn range(&self) -> Option<Range<usize>> {
+        match self.source {
+            Source::Text { start, len } => Some(start as usize..start as usize + len as usize),
+            _ => None,
+        }
+    }
+}
+
+/// A laid-out chapter: its lines, and every line's pieces in one list (a
+/// list per line would cost an allocation and 24 bytes each, for thousands
+/// of lines).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub lines: Vec<TLine>,
+    pub pieces: Vec<Piece>,
+    /// Lines only (for counting pages): no pieces are kept.
+    lines_only: bool,
+}
+
+impl Layout {
+    /// A line's pieces, left to right.
+    pub fn pieces(&self, l: &TLine) -> &[Piece] {
+        &self.pieces[l.pieces.start as usize..l.pieces.end as usize]
+    }
+
+    fn push_piece(&mut self, p: Piece) {
+        if !self.lines_only {
+            self.pieces.push(p);
+        }
+    }
+
+    /// Where the next line's pieces start (none yet).
+    fn here(&self) -> Range<u32> {
+        let n = self.pieces.len() as u32;
+        n..n
+    }
+
+    /// No spare capacity: a chapter's layout is kept while it's read.
+    fn shrink(&mut self) {
+        self.lines.shrink_to_fit();
+        self.pieces.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TLine {
     /// Index of the block this line belongs to.
@@ -78,7 +153,8 @@ pub struct TLine {
     pub page_break_before: bool,
     /// Don't leave this line last on a page (headings).
     pub keep_with_next: bool,
-    pub pieces: Vec<Piece>,
+    /// Its pieces in [`Layout::pieces`].
+    pub pieces: Range<u32>,
     pub frame: Option<LineFrame>,
     /// Horizontal rules: (x0, x1) relative to the column, above this line's
     /// text / below it.
@@ -92,8 +168,8 @@ pub struct TLine {
 impl TLine {
     pub fn text<'a>(&self, piece: &Piece, chapter: &'a Chapter) -> &'a str {
         match piece.source {
-            Source::Text { start, end } => &chapter.blocks[self.block].text[start as usize..end as usize],
-            Source::Fixed(s) => s,
+            Source::Text { start, len } => chapter.blocks[self.block].text.get(start as usize..start as usize + len as usize).unwrap_or(""),
+            Source::Fixed(f) => f.text(),
             Source::Marker => chapter.blocks[self.block].css.marker.as_deref().unwrap_or(""),
         }
     }
@@ -175,22 +251,37 @@ fn resolve(b: &Block, body: u16, width: i32) -> Resolved {
 }
 
 /// Lay out a whole chapter, with a placeholder for every image.
-pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Vec<TLine> {
+pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Layout {
     typeset_with_images(ch, faces, g, |_| None)
 }
 
 /// Lay out a whole chapter. `image_size` gives the size to show an image at
 /// (by its path in the book); images it has no size for get a placeholder.
-pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Vec<TLine> {
-    // About one line per 60 bytes of text.
-    let mut out = Vec::with_capacity(ch.blocks.iter().map(|b| b.text.len() / 60 + 1).sum());
+pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Layout {
+    typeset_into(ch, faces, g, image_size, false)
+}
+
+/// The lines alone, without what's drawn on them: all page counting needs,
+/// at about half the memory.
+pub fn typeset_lines(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Vec<TLine> {
+    typeset_into(ch, faces, g, image_size, true).lines
+}
+
+fn typeset_into(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>, lines_only: bool) -> Layout {
+    // Room for a little more than books need (a line per ~30 bytes of text
+    // at the default size, a piece per ~5): growing by doubling would peak
+    // at twice that, and then some, while it copies.
+    let text: usize = ch.blocks.iter().map(|b| b.text.len()).sum();
+    let lines = text / 24 + ch.blocks.len();
+    let pieces = if lines_only { 0 } else { text / 4 + ch.blocks.len() };
+    let mut lay = Layout { lines: Vec::with_capacity(lines), pieces: Vec::with_capacity(pieces), lines_only };
     let mut scratch = Scratch::default();
     let cache = &mut scratch;
     let mut prev: Option<&Kind> = None;
     for (bi, b) in ch.blocks.iter().enumerate() {
         let body = g.px;
         let em = body as i32;
-        let first = out.is_empty();
+        let first = lay.lines.is_empty();
         let r = resolve(b, body, g.width);
         // Side margins: CSS's if given, else the kind's; never squeeze the
         // column below half its width.
@@ -206,7 +297,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
             }
         };
         squeeze(&mut left, &mut right);
-        let start = out.len();
+        let start = lay.lines.len();
         match &b.kind {
             Kind::Heading(level) => {
                 let px = r.px.unwrap_or(match level {
@@ -217,18 +308,18 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                 });
                 let indent = indent_of(0);
                 let left = left.max(-indent);
-                set_block(&mut out, cache, bi, b, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
-                if let Some(l) = out.get_mut(start) {
+                set_block(&mut lay, cache, bi, b, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
+                if let Some(l) = lay.lines.get_mut(start) {
                     // A heading in parts ("Chapter 1" / its title) stays together.
                     let after_heading = matches!(prev, Some(Kind::Heading(_)));
                     l.gap_before = if first || after_heading { 0 } else { r.gap.unwrap_or(leading(body, g.leading)) };
                     l.page_break_before = *level <= 2 && !matches!(prev, Some(Kind::Heading(_)));
                 }
-                for l in &mut out[start..] {
+                for l in &mut lay.lines[start..] {
                     l.keep_with_next = true;
                 }
                 // A little air between a heading and the text after it.
-                if let Some(l) = out.last_mut() {
+                if let Some(l) = lay.lines.last_mut() {
                     l.height += leading(body, g.leading) / 2;
                 }
             }
@@ -250,28 +341,29 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                     i => i,
                 };
                 let left = left.max(-indent);
-                set_block(&mut out, cache, bi, b, faces, g, px, g.width - left - right, indent, left, align);
+                set_block(&mut lay, cache, bi, b, faces, g, px, g.width - left - right, indent, left, align);
                 let default_gap = match () {
                     _ if b.css.marker.is_some() => em / 4,
                     _ if unstyled => em / 2,
                     _ if b.kind == Kind::Quote && !after_para => leading(body, g.leading) / 2,
                     _ => 0,
                 };
-                if let Some(l) = out.get_mut(start) {
+                if let Some(l) = lay.lines.get_mut(start) {
                     l.gap_before = if first { 0 } else if unstyled { r.gap.unwrap_or(0).max(default_gap) } else { r.gap.unwrap_or(default_gap) };
                 }
             }
             Kind::Pre => {
-                set_block(&mut out, cache, bi, b, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
-                if let Some(l) = out.get_mut(start) {
+                set_block(&mut lay, cache, bi, b, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
+                if let Some(l) = lay.lines.get_mut(start) {
                     l.gap_before = if first { 0 } else { r.gap.unwrap_or(0) };
                 }
             }
-            Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, g, body, leading(body, g.leading) / 2)),
+            Kind::Break => fixed_line(&mut lay, bi, Fixed::SceneBreak, Style::default(), faces, g, body, leading(body, g.leading) / 2),
             Kind::Image(path) => match image_size(path) {
                 Some((w, h)) => {
                     let w = (w as i32).min(g.width);
-                    out.push(TLine {
+                    let pieces = lay.here();
+                    lay.lines.push(TLine {
                         block: bi,
                         px: body,
                         ascent: 0,
@@ -279,40 +371,47 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                         gap_before: if first { 0 } else { leading(body, g.leading) / 2 },
                         page_break_before: false,
                         keep_with_next: false,
-                        pieces: Vec::new(),
+                        pieces,
                         frame: None,
                         rule_above: None,
                         rule_below: None,
                         image: Some((((g.width - w) / 2) as i16, w as u16)),
                     });
                 }
-                None => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, g, body, leading(body, g.leading) / 2)),
+                None => fixed_line(&mut lay, bi, Fixed::Illustration, Style { italic: true, ..Style::default() }, faces, g, body, leading(body, g.leading) / 2),
             },
         }
         if b.css.break_before
-            && let Some(l) = out.get_mut(start)
+            && let Some(l) = lay.lines.get_mut(start)
         {
             l.page_break_before = true;
         }
         // A list marker hangs in the margin left of the first line.
-        if let (Some(m), Some(l)) = (b.css.marker.as_deref(), out.get_mut(start)) {
+        if let (Some(m), Some(l), false) = (b.css.marker.as_deref(), lay.lines.get(start), lay.lines_only) {
             let style = b.spans.first().map_or(Style::default(), |s| Style { family: Default::default(), size: 0, ..s.style });
             let mw = faces.face(style).measure(m, l.px);
             let x = (left - mw - em * 2 / 5).max(0);
-            l.pieces.insert(0, Piece { x: x as i16, source: Source::Marker, style });
+            // First on the block's first line: the block's later lines
+            // (all after it in the list) move along one.
+            lay.pieces.insert(l.pieces.start as usize, Piece { x: x as i16, source: Source::Marker, style });
+            lay.lines[start].pieces.end += 1;
+            for l in &mut lay.lines[start + 1..] {
+                l.pieces.start += 1;
+                l.pieces.end += 1;
+            }
         }
         // Rules above and below the block, across its text width.
-        if start < out.len() && (b.css.rule_above || b.css.rule_below) {
+        if start < lay.lines.len() && (b.css.rule_above || b.css.rule_below) {
             let span = Some((left as i16, (g.width - right) as i16));
             let pad = em / 4;
             if b.css.rule_above {
-                out[start].rule_above = span;
-                out[start].gap_before += pad;
+                lay.lines[start].rule_above = span;
+                lay.lines[start].gap_before += pad;
             }
             if b.css.rule_below {
-                let last = out.len() - 1;
-                out[last].rule_below = span;
-                out[last].height += pad;
+                let last = lay.lines.len() - 1;
+                lay.lines[last].rule_below = span;
+                lay.lines[last].height += pad;
             }
         }
         // A bordered box: edges on every line, padding above and below.
@@ -321,8 +420,8 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
             let x0 = px_round(fr.left.to_px(em as f32, w)).clamp(0, g.width);
             let x1 = (g.width - px_round(fr.right.to_px(em as f32, w))).clamp(x0, g.width);
             let pad = em / 2;
-            let n = out.len();
-            for (k, l) in out[start..].iter_mut().enumerate() {
+            let n = lay.lines.len();
+            for (k, l) in lay.lines[start..].iter_mut().enumerate() {
                 let (top, bottom) = (fr.first && k == 0, fr.last && start + k + 1 == n);
                 if top {
                     l.gap_before += pad;
@@ -335,14 +434,18 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
         }
         prev = Some(&b.kind);
     }
-    out
+    lay.shrink();
+    lay
 }
 
-fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces, g: &Geometry, px: u16, gap: i32) -> TLine {
+#[allow(clippy::too_many_arguments)]
+fn fixed_line(lay: &mut Layout, block: usize, text: Fixed, style: Style, faces: &impl Faces, g: &Geometry, px: u16, gap: i32) {
     let width = g.width;
     let f = faces.face(style);
-    let w = f.measure(text, px);
-    TLine {
+    let w = f.measure(text.text(), px);
+    let start = lay.pieces.len() as u32;
+    lay.push_piece(Piece { x: ((width - w) / 2) as i16, source: Source::Fixed(text), style });
+    lay.lines.push(TLine {
         block,
         px,
         ascent: f.vertical_metrics(px).0,
@@ -350,12 +453,12 @@ fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces
         gap_before: gap,
         page_break_before: false,
         keep_with_next: false,
-        pieces: alloc::vec![Piece { x: ((width - w) / 2) as i16, source: Source::Fixed(text), style }],
+        pieces: start..lay.pieces.len() as u32,
         frame: None,
         rule_above: None,
         rule_below: None,
         image: None,
-    }
+    });
 }
 
 /// One style run of a fragment: byte range in the block, style, width.
@@ -374,7 +477,11 @@ struct Frag {
 #[derive(Default)]
 struct Scratch<'t> {
     /// Break points per distinct word: most words repeat many times in a chapter.
-    hyph: BTreeMap<&'t str, Vec<usize>>,
+    /// Each is a range of `breaks_at` (a list per word would be an
+    /// allocation per distinct word: a megabyte, in a long chapter).
+    hyph: BTreeMap<&'t str, (u32, u8)>,
+    /// Break points (byte offsets in their word) of the words in `hyph`.
+    breaks_at: Vec<u8>,
     frags: Vec<Frag>,
     runs: Vec<Run>,
     items: Vec<Item>,
@@ -387,7 +494,7 @@ struct Scratch<'t> {
 /// Set one block's text into lines and append them. `\n` forces a break.
 #[allow(clippy::too_many_arguments)]
 fn set_block<'t>(
-    out: &mut Vec<TLine>,
+    out: &mut Layout,
     sc: &mut Scratch<'t>,
     bi: usize,
     b: &'t Block,
@@ -443,10 +550,18 @@ fn set_block<'t>(
             sc.starts = starts;
         }
         for (start, w) in words(seg).filter(|_| b.kind != Kind::Pre) {
-            let breaks: &[usize] = match hyph {
-                // Never hyphenate code.
-                Some(_) if is_mono_at(b, base + start) => &[],
-                Some(h) if !w.contains('\u{ad}') => sc.hyph.entry(w).or_insert_with(|| h.breaks(w)),
+            let breaks: &[u8] = match hyph {
+                // Never hyphenate code, nor a "word" too long for a line anyway.
+                Some(_) if is_mono_at(b, base + start) || w.len() > u8::MAX as usize => &[],
+                Some(h) if !w.contains('\u{ad}') => {
+                    let at = &mut sc.breaks_at;
+                    let &mut (from, n) = sc.hyph.entry(w).or_insert_with(|| {
+                        let from = at.len() as u32;
+                        at.extend(h.breaks(w).into_iter().map(|i| i as u8));
+                        (from, (at.len() - from as usize) as u8)
+                    });
+                    &sc.breaks_at[from as usize..from as usize + n as usize]
+                }
                 _ => &[],
             };
             // Lone punctuation stays with its word: no line starts "— word"
@@ -465,7 +580,8 @@ fn set_block<'t>(
         }
         if sc.frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
-            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None, image: None });
+            let pieces = out.here();
+            out.lines.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
             continue;
         }
         sc.items.clear();
@@ -492,13 +608,12 @@ fn set_block<'t>(
                 Align::Right => (x0 + extra.max(0), 0),
                 _ => (x0, 0),
             };
-            let n: usize = line.iter().map(|f| (f.runs.end - f.runs.start) as usize).sum::<usize>() + br.hyphen as usize;
-            let mut pieces = Vec::with_capacity(n);
+            let first_piece = out.pieces.len() as u32;
             let mut x = start_x;
             let mut gap_i = 0;
             for (k, f) in line.iter().enumerate() {
                 for (range, style, pw) in &runs[f.runs.start as usize..f.runs.end as usize] {
-                    pieces.push(Piece { x: x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
+                    out.push_piece(Piece { x: x as i16, source: Source::text(range.start, range.end), style: *style });
                     x += pw;
                 }
                 if k + 1 < line.len() && f.join.spaced() {
@@ -509,9 +624,10 @@ fn set_block<'t>(
                 }
             }
             if br.hyphen {
-                pieces.push(Piece { x: x as i16, source: Source::Fixed("-"), style: last_style });
+                out.push_piece(Piece { x: x as i16, source: Source::Fixed(Fixed::Hyphen), style: last_style });
             }
-            out.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
+            let pieces = first_piece..out.pieces.len() as u32;
+            out.lines.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
         }
     }
 }
@@ -552,7 +668,7 @@ fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl F
 /// drawn) and after dashes already in the text. The last fragment joins the
 /// next word with a space.
 #[allow(clippy::too_many_arguments)]
-fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[usize], out: &mut Vec<Frag>, runs: &mut Vec<Run>, cuts: &mut Vec<(usize, usize, Join)>) {
+fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[u8], out: &mut Vec<Frag>, runs: &mut Vec<Run>, cuts: &mut Vec<(usize, usize, Join)>) {
     const SHY: char = '\u{ad}';
     // Most words have nowhere to break: measure them whole.
     if breaks.is_empty() && !word.contains(['\u{ad}', '-', '—', '–', '/']) {
@@ -566,7 +682,7 @@ fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, b
             cuts.push((i, SHY.len_utf8(), Join::Hyphen(0)));
         }
     } else {
-        cuts.extend(breaks.iter().map(|&i| (i, 0, Join::Hyphen(0))));
+        cuts.extend(breaks.iter().map(|&i| (i as usize, 0, Join::Hyphen(0))));
     }
     // Break after dashes, and after slashes (URLs, "and/or"), like browsers do.
     for (i, d) in word.match_indices(['-', '—', '–', '/']) {
@@ -700,8 +816,8 @@ mod tests {
     }
 
     /// Each line's text, with a trailing "-" where it was hyphenated.
-    fn texts(lines: &[TLine], ch: &Chapter) -> alloc::vec::Vec<alloc::string::String> {
-        lines.iter().map(|l| l.pieces.iter().map(|p| l.text(p, ch)).collect::<alloc::vec::Vec<_>>().join("|")).collect()
+    fn texts(lay: &Layout, ch: &Chapter) -> alloc::vec::Vec<alloc::string::String> {
+        lay.lines.iter().map(|l| lay.pieces(l).iter().map(|p| l.text(p, ch)).collect::<alloc::vec::Vec<_>>().join("|")).collect()
     }
 
     /// Parse a snippet; XML needs one root element, so wrap it in a body.
@@ -719,16 +835,17 @@ mod tests {
     fn justifies_to_the_column_and_styles_pieces() {
         let f = faces();
         let ch = chapter(&alloc::format!("<p>{}<i>whale</i>, the end.</p>", "word ".repeat(40)));
-        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lay = typeset(&ch, &f, &Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
         assert!(lines.len() > 2);
         // A justified middle line ends at the right edge (within rounding).
         let mid = &lines[1];
-        let last = mid.pieces.last().unwrap();
+        let last = lay.pieces(mid).last().unwrap();
         let right = last.x as i32 + f.0.measure(mid.text(last, &ch), 20);
         assert!((298..=300).contains(&right), "right edge {right}");
         // The italic run is its own piece, and the comma after it is not italic.
         let ch = &ch;
-        let all: Vec<_> = lines.iter().flat_map(|l| l.pieces.iter().map(move |p| (l.text(p, ch), p.style.italic))).collect();
+        let all: Vec<_> = lines.iter().flat_map(|l| lay.pieces(l).iter().map(move |p| (l.text(p, ch), p.style.italic))).collect();
         assert!(all.contains(&("whale", true)) && all.contains(&(",", false)), "{all:?}");
     }
 
@@ -736,14 +853,15 @@ mod tests {
     fn headings_center_break_pages_and_skip_indent() {
         let f = faces();
         let ch = chapter("<p>Before.</p><p>Second para.</p><h2>CHAPTER 2</h2><p>After.</p><hr/><p>Scene.</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
-        let first_x = |block: usize| lines.iter().find(|l| l.block == block).unwrap().pieces[0].x;
+        let lay = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
+        let first_x = |block: usize| lay.pieces(lines.iter().find(|l| l.block == block).unwrap())[0].x;
         assert_eq!(first_x(0), 0, "first paragraph: no indent");
         assert_eq!(first_x(1), 30, "following paragraph: the CSS indent");
         assert!(first_x(2) > 100, "heading is centred");
         assert_eq!(first_x(3), 0, "no indent after a heading");
         assert_eq!(first_x(5), 0, "no indent after a scene break");
-        let pages = paginate(&lines, 700);
+        let pages = paginate(lines, 700);
         assert_eq!(pages.len(), 2, "chapter heading starts a page");
         assert_eq!(lines[pages[1].start].block, 2);
     }
@@ -758,14 +876,15 @@ mod tests {
         let html = "<body><p>Lead.</p><p>Second.</p><p class='hang'>Hanging indent paragraph that wraps onto more lines than one.</p>\
                     <p class='r'>Right.</p><p class='c'>Centred.</p><p class='big'>Big.</p><p class='brk'>New page.</p></body>";
         let ch = Chapter::parse_styled(html, "", &css);
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lay = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
         let of = |block: usize| lines.iter().filter(move |l| l.block == block);
-        let x = |block: usize, n: usize| of(block).nth(n).unwrap().pieces[0].x as i32;
+        let x = |block: usize, n: usize| lay.pieces(of(block).nth(n).unwrap())[0].x as i32;
         assert_eq!(x(0, 0), 0, "no indent after the start, even with CSS asking");
         assert_eq!(x(1, 0), 20, "CSS 1em indent replaces the default 1.5em");
         assert_eq!((x(2, 0), x(2, 1)), (0, 40), "hanging indent");
         let right = of(3).next().unwrap();
-        let end = right.pieces[0].x as i32 + f.face(Style::default()).measure("Right.", 20);
+        let end = lay.pieces(right)[0].x as i32 + f.face(Style::default()).measure("Right.", 20);
         assert!((396..=400).contains(&end), "right-aligned ends at the margin: {end}");
         assert!(x(4, 0) > 150, "centred, and centred text gets no indent");
         let big = of(5).next().unwrap();
@@ -783,34 +902,54 @@ mod tests {
                     <ul><li>Item</li></ul><div class='sb'><p>Boxed text.</p><p>More.</p></div></body>";
         let ch = Chapter::parse_styled(html, "", &css);
         let g = Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING };
-        let lines = typeset(&ch, &f, &g);
+        let lay = typeset(&ch, &f, &g);
+        let lines = &lay.lines;
         let of = |b: usize| lines.iter().filter(move |l| l.block == b);
         // Unstyled paragraphs: no indent, a gap.
         let p2 = of(1).next().unwrap();
-        assert_eq!((p2.pieces[0].x, p2.gap_before), (0, 10));
+        assert_eq!((lay.pieces(p2)[0].x, p2.gap_before), (0, 10));
         // Preformatted: spaces kept (pieces start where the text says).
         let pre = of(2).next().unwrap();
         let sp = f.face(Style::default()).measure(" ", span_px(pre.px, ch.blocks[2].spans[0].style));
-        assert_eq!(pre.pieces[1].x as i32 - pre.pieces[0].x as i32, f.face(Style::default()).measure("a   ", span_px(pre.px, ch.blocks[2].spans[0].style)));
-        assert_eq!(of(2).nth(1).unwrap().pieces[0].x as i32, 0, "indent is part of the first piece");
+        assert_eq!(lay.pieces(pre)[1].x as i32 - lay.pieces(pre)[0].x as i32, f.face(Style::default()).measure("a   ", span_px(pre.px, ch.blocks[2].spans[0].style)));
+        assert_eq!(lay.pieces(of(2).nth(1).unwrap())[0].x as i32, 0, "indent is part of the first piece");
         assert!(sp > 0);
         // A word longer than the line wraps instead of running off.
         let long: alloc::vec::Vec<_> = of(3).collect();
         assert!(long.len() > 1);
         for l in &long {
-            let last = l.pieces.last().unwrap();
+            let last = lay.pieces(l).last().unwrap();
             let w = f.face(last.style).measure(l.text(last, &ch), span_px(l.px, last.style));
             assert!(last.x as i32 + w <= 300, "fits: {}", l.text(last, &ch));
         }
         // List item: a marker piece left of the text.
         let li = of(4).next().unwrap();
-        assert_eq!(li.pieces[0].source, Source::Marker);
-        assert!(li.pieces[0].x < li.pieces[1].x);
+        assert_eq!(lay.pieces(li)[0].source, Source::Marker);
+        assert!(lay.pieces(li)[0].x < lay.pieces(li)[1].x);
         // Box: edges on its lines, opened on the first and closed on the last.
         let boxed: alloc::vec::Vec<_> = lines.iter().filter(|l| l.frame.is_some()).collect();
         assert_eq!(boxed.len(), 2);
         assert!(boxed[0].frame.unwrap().top && boxed[1].frame.unwrap().bottom);
-        assert!(boxed[0].frame.unwrap().x0 < boxed[0].pieces[0].x, "text inside the frame");
+        assert!(boxed[0].frame.unwrap().x0 < lay.pieces(boxed[0])[0].x, "text inside the frame");
+    }
+
+    #[test]
+    fn lines_alone_paginate_the_same() {
+        let f = Hyph(Font::from_bytes(TEST_FONT).unwrap(), crate::hyphen::Hyphenator::english());
+        let css = inkfall_epub::css::Stylesheet::parse(".sb { border: 1px solid; padding: 1em }");
+        let html = alloc::format!(
+            "<body><h1>Title</h1>{}<ul><li>Item one</li><li>Item two</li></ul><hr/><div class='sb'><p>Boxed.</p></div><pre>code   here</pre><img src='x.png'/></body>",
+            "<p>Considerable navigational uncertainty regarding extraordinary circumstances.</p>".repeat(30)
+        );
+        let ch = Chapter::parse_styled(&html, "", &css);
+        let g = Geometry { width: 300, px: 20, hyphenate: true, leading: NORMAL_LEADING };
+        let full = typeset(&ch, &f, &g);
+        let alone = typeset_lines(&ch, &f, &g, |_| None);
+        assert!(!full.pieces.is_empty());
+        assert_eq!(alone.len(), full.lines.len());
+        let strip = |l: &TLine| TLine { pieces: 0..0, ..l.clone() };
+        assert!(full.lines.iter().zip(&alone).all(|(a, b)| strip(a) == *b), "the same lines, without pieces");
+        assert_eq!(paginate(&full.lines, 300), paginate(&alone, 300));
     }
 
     #[test]
@@ -818,10 +957,11 @@ mod tests {
         let f = Hyph(Font::from_bytes(TEST_FONT).unwrap(), crate::hyphen::Hyphenator::english());
         let ch = Chapter::parse("<body><p>Set the <code>configuration</code> configuration configuration configuration value now please.</p></body>", "");
         for width in 120..260 {
-            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: true, leading: NORMAL_LEADING });
-            for l in &lines {
-                if let Some(Piece { source: Source::Fixed("-"), .. }) = l.pieces.last() {
-                    let before = &l.pieces[l.pieces.len() - 2];
+            let lay = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: true, leading: NORMAL_LEADING });
+            let lines = &lay.lines;
+            for l in lines {
+                if let Some(Piece { source: Source::Fixed(Fixed::Hyphen), .. }) = lay.pieces(l).last() {
+                    let before = &lay.pieces(l)[lay.pieces(l).len() - 2];
                     assert_ne!(before.style.family, inkfall_epub::css::Family::Mono, "hyphenated code at width {width}");
                 }
             }
@@ -832,10 +972,11 @@ mod tests {
     fn pages_fill_and_keep_headings_with_text() {
         let f = faces();
         let html = alloc::format!("{}<h3>Section</h3><p>Text after the heading.</p>", "<p>Line.</p>".repeat(20));
-        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lay = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
         let h = lines[0].height;
         // Room for exactly 21 lines: the heading would be last on page 1, so it moves.
-        let pages = paginate(&lines, h * 21 + 5);
+        let pages = paginate(lines, h * 21 + 5);
         assert_eq!(lines[pages[1].start].block, 20, "heading moved to the next page");
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert_eq!(paginate(&[], 100), alloc::vec![0..0], "empty chapter still has a page");
@@ -843,7 +984,7 @@ mod tests {
 
     /// Lines of blocks with these line counts, each 10 px high.
     fn blocks(counts: &[usize]) -> Vec<TLine> {
-        let line = |block| TLine { block, px: 10, ascent: 8, height: 10, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None, image: None };
+        let line = |block| TLine { block, px: 10, ascent: 8, height: 10, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: 0..0, frame: None, rule_above: None, rule_below: None, image: None };
         counts.iter().enumerate().flat_map(|(b, &n)| core::iter::repeat_n(b, n).map(line)).collect()
     }
 
@@ -877,8 +1018,8 @@ mod tests {
         // At every width, no line starts with "—" or "!" and none ends "«".
         for width in (20..60).map(|k| k * (w + space) / 2) {
             let ch = chapter("<p>He said — slowly — that the whale was gone ! And then « again » he said it, … twice.</p>");
-            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: false, leading: NORMAL_LEADING });
-            for t in texts(&lines, &ch) {
+            let lay = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+            for t in texts(&lay, &ch) {
                 let first = t.split('|').next().unwrap().trim_start();
                 assert!(!first.starts_with(['—', '!', '»', '…']), "width {width}: line starts {t:?}");
                 assert!(!t.trim_end().ends_with('«'), "width {width}: line ends {t:?}");
@@ -892,10 +1033,11 @@ mod tests {
         // "and formats:" then a word too long to join them: justifying would
         // leave a huge gap, so the line is set ragged instead.
         let ch = chapter("<p>Other information and formats: www.gutenberg.org/ebooks/2701/extra/long/path</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lay = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
         let space = f.0.measure(" ", 20);
         let first = &lines[0];
-        let gaps: Vec<i32> = first.pieces.windows(2).map(|w| w[1].x as i32 - w[0].x as i32 - f.0.measure(first.text(&w[0], &ch), 20)).collect();
+        let gaps: Vec<i32> = lay.pieces(first).windows(2).map(|w| w[1].x as i32 - w[0].x as i32 - f.0.measure(first.text(&w[0], &ch), 20)).collect();
         assert!(gaps.iter().all(|&g| g == space), "{gaps:?}");
     }
 
@@ -923,8 +1065,8 @@ mod tests {
         let f = faces();
         let ch = chapter("<p>aaaa bbbb cccc whale\u{ad}bone sperm-whale ddd&#8212;eee</p>");
         // Narrow enough that every break opportunity is needed.
-        let lines = typeset(&ch, &f, &Geometry { width: 60, px: 20, hyphenate: false, leading: NORMAL_LEADING });
-        let t = texts(&lines, &ch).join(" / ");
+        let lay = typeset(&ch, &f, &Geometry { width: 60, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let t = texts(&lay, &ch).join(" / ");
         assert!(!t.contains('\u{ad}'), "soft hyphens are never drawn: {t}");
         assert!(t.contains("whale|-"), "a soft hyphen breaks with a visible hyphen: {t}");
         assert!(t.contains("sperm-") && !t.contains("sperm-|-"), "an existing hyphen breaks without another: {t}");
@@ -934,10 +1076,11 @@ mod tests {
     fn line_breaks_and_quotes() {
         let f = faces();
         let ch = chapter("<blockquote><p>one<br/>two</p></blockquote>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lay = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+        let lines = &lay.lines;
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].pieces[0].x, 20, "quotes are inset by 1em");
-        assert_eq!(lines[1].text(&lines[1].pieces[0], &ch), "two");
+        assert_eq!(lay.pieces(&lines[0])[0].x, 20, "quotes are inset by 1em");
+        assert_eq!(lines[1].text(&lay.pieces(&lines[1])[0], &ch), "two");
     }
 }
 
