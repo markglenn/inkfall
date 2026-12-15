@@ -76,27 +76,27 @@ impl Font {
         }
     }
 
-    /// For bitmap fonts: sizes read so far, and the bytes of glyph images
-    /// they hold.
+    /// For bitmap fonts: sizes whose glyph images are in memory, and the
+    /// bytes of those images.
     pub fn loaded(&self) -> Option<(usize, usize)> {
+        self.bitmap().map(LazyFont::loaded)
+    }
+
+    /// The bitmap font, if this is one (icons read their glyphs directly;
+    /// [`bitfont::trim`] takes these).
+    pub fn bitmap(&self) -> Option<&LazyFont> {
         match &self.kind {
-            Kind::Bitmap(b) => Some(b.loaded()),
+            Kind::Bitmap(b) => Some(b),
             Kind::Outline { .. } => None,
         }
     }
 
-    /// The bitmap size used for `px`, if this is a bitmap font.
-    fn bitmap(&self, px: u16) -> Option<&bitfont::Size> {
-        match &self.kind {
-            Kind::Bitmap(b) => Some(b.size(px)),
-            Kind::Outline { .. } => None,
+    /// Keep this font's glyph images in fast memory while there's room (see
+    /// [`bitfont::FastMemory`]). For the faces drawn most: book text.
+    pub fn prefer_fast_memory(&self) {
+        if let Some(b) = self.bitmap() {
+            b.prefer_fast_memory();
         }
-    }
-
-    /// The bitmap size used for `px`, if this is a bitmap font (icons read
-    /// their glyphs directly).
-    pub fn bitmap_size(&self, px: u16) -> Option<&bitfont::Size> {
-        self.bitmap(px)
     }
 
     /// Style for drawing this font at `px` pixels per em.
@@ -126,7 +126,7 @@ impl Font {
     pub fn vertical_metrics(&self, px: u16) -> (i32, i32, i32) {
         let inner = match &self.kind {
             Kind::Bitmap(b) => {
-                let (a, d, l) = b.metrics(px);
+                let (a, d, l) = b.vertical_metrics(px);
                 return (a as i32, d as i32, l as i32);
             }
             Kind::Outline { inner, .. } => inner,
@@ -146,8 +146,8 @@ impl Font {
 
     /// Advance width of `text` in pixels, including kerning.
     pub fn measure(&self, text: &str, px: u16) -> i32 {
-        if let Some(s) = self.bitmap(px) {
-            return bitmap_run(s, text, |_, _, _| {});
+        if let Some(b) = self.bitmap() {
+            return bitmap_run(b.metrics(px), text, |_, _| {});
         }
         let mut x = 0.0;
         let mut prev = None;
@@ -162,25 +162,24 @@ impl Font {
     }
 }
 
-/// Glyph to draw for `c`: the font's own, else `?`, else nothing.
-fn bitmap_glyph(s: &bitfont::Size, c: char) -> Option<&bitfont::Glyph> {
-    s.glyph(c).or_else(|| s.glyph('?'))
-}
-
 /// Walk `text` with integer (hinted) advances and kerning, calling
-/// `f(glyph, pen_x, char)` for each glyph. Returns the total advance.
-fn bitmap_run(s: &bitfont::Size, text: &str, mut f: impl FnMut(&bitfont::Glyph, i32, char)) -> i32 {
+/// `f(glyph index, pen_x)` for each glyph drawn (a character the font lacks
+/// draws as `?`, else nothing). Returns the total advance.
+fn bitmap_run(m: &bitfont::Metrics, text: &str, mut f: impl FnMut(usize, i32)) -> i32 {
     let mut pen = 0;
+    // The previous character's own glyph: kerning is between real glyphs,
+    // never a `?` stand-in.
     let mut prev = None;
     for c in text.chars() {
-        if let Some(p) = prev {
-            pen += s.kern(p, c) as i32;
+        let own = m.index(c);
+        if let (Some(p), Some(i)) = (prev, own) {
+            pen += m.kern_at(p, i) as i32;
         }
-        if let Some(g) = bitmap_glyph(s, c) {
-            f(g, pen, c);
-            pen += g.advance as i32;
+        if let Some(i) = own.or_else(|| m.lookup(c)) {
+            f(i, pen);
+            pen += m.advance(i) as i32;
         }
-        prev = Some(c);
+        prev = own;
     }
     pen
 }
@@ -213,7 +212,7 @@ impl FontStyle<'_> {
     /// it through embedded-graphics, a glyph column at a time instead of a
     /// pixel at a time. Returns the x after the text.
     pub fn draw_fast(&self, fb: &mut crate::display::Framebuffer, text: &str, position: Point, baseline: Baseline) -> i32 {
-        let Some(s) = self.font.bitmap(self.px) else {
+        let Some(b) = self.font.bitmap() else {
             // Outline fonts (a fallback) keep the generic path.
             return embedded_graphics::text::Text::with_baseline(text, position, *self, baseline).draw(fb).map_or(position.x, |p| p.x);
         };
@@ -221,7 +220,9 @@ impl FontStyle<'_> {
         // Ink level each glyph level becomes in this color (white text on a
         // black button inverts them).
         let eff = [0u8, 3 - self.shade(1).luma(), 3 - self.shade(2).luma(), 3 - self.shade(3).luma()];
-        let width = bitmap_run(s, text, |g, pen, _| {
+        let images = b.images(self.px);
+        let width = bitmap_run(b.metrics(self.px), text, |i, pen| {
+            let Some(g) = images.glyph(i) else { return };
             let (left, top) = (position.x + pen + g.left as i32, base - g.top as i32);
             let h = g.height as usize;
             let words = h.div_ceil(64);
@@ -280,12 +281,11 @@ impl TextRenderer for FontStyle<'_> {
         D: DrawTarget<Color = Gray2>,
     {
         let base = self.baseline_y(position.y, baseline);
-        if let Some(s) = self.font.bitmap(self.px) {
+        if let Some(b) = self.font.bitmap() {
             let mut result = Ok(());
-            let width = bitmap_run(s, text, |g, pen, _| {
-                if result.is_err() {
-                    return;
-                }
+            let images = b.images(self.px);
+            let width = bitmap_run(b.metrics(self.px), text, |i, pen| {
+                let Some(g) = images.glyph(i).filter(|_| result.is_ok()) else { return };
                 let (left, top) = (position.x + pen + g.left as i32, base - g.top as i32);
                 let pixels = (0..g.height as usize).flat_map(move |y| {
                     (0..g.width as usize).filter_map(move |x| {

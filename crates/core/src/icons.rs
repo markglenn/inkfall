@@ -53,12 +53,14 @@ impl Icon {
     /// row-major; `filled` inks the enclosed areas too. `None` if the font
     /// lacks it.
     fn levels(self, font: &Font, px: u16, filled: bool) -> Option<Vec<u8>> {
-        let size = font.bitmap_size(px)?;
-        let g = size.glyph(self.codepoint())?;
+        let bitmap = font.bitmap()?;
+        let metrics = bitmap.metrics(px);
+        let images = bitmap.images(px);
+        let g = images.glyph(metrics.index(self.codepoint())?)?;
         let n = px as usize;
         let mut out = alloc::vec![0u8; n * n];
         // The em square's top is `ascent` above the baseline.
-        let (ox, oy) = (g.left as i32, size.ascent as i32 - g.top as i32);
+        let (ox, oy) = (g.left as i32, metrics.ascent as i32 - g.top as i32);
         for y in 0..g.height as usize {
             for x in 0..g.width as usize {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);

@@ -10,7 +10,7 @@
 # - card: sdcard/ (or $INKFALL_CARD) is compiled into the image at build time,
 #   minus .inkfall/ and files over 4 MB. Positions are kept in RAM only.
 # - buttons: keys typed in THIS terminal (not the window): a or Left = prev,
-#   d, Right or Space = next, Enter or p = power, h = home.
+#   d, Right or Space = next, Enter or p = power, h = home, s = sleep.
 #
 # Timings in the log are QEMU's, not the device's: the order of magnitude only.
 # Ctrl-C quits.
@@ -31,7 +31,7 @@ cargo build --release --no-default-features --features qemu
 elf=target/xtensa-esp32s3-none-elf/release/firmware
 img=target/qemu-flash.bin
 espflash save-image --chip esp32s3 --merge --flash-size 16mb "$elf" "$img"
-echo "qemu.sh: booting. Keys go in this terminal: a/Left prev, d/Right/Space next, Enter/p power, h home. Ctrl-C quits." >&2
+echo "qemu.sh: booting. Keys go in this terminal: a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep. Ctrl-C quits." >&2
 exec "$qemu" -machine esp32s3 -m 8M "${display[@]}" -monitor none \
   -chardev stdio,id=console,signal=on -serial chardev:console \
   -drive file="$img",if=mtd,format=raw \

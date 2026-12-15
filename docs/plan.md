@@ -22,6 +22,10 @@ book detail, reader. The library tabs are placeholders.
   that `core` still builds for `xtensa-esp32s3-none-elf` after any change to it.
 - **Verify visually.** Take simulator screenshots (`--shot`, zoomed when judging
   pixels) and look at them before calling rendering work done.
+- **Device work comes last.** Everything that needs the real X4 Pro
+  (drivers, the device build, measurements, flashing, power) waits for steps
+  8-10, once the app is solid in the simulator and QEMU. Until then, work
+  only on what those two can check.
 - **Order matters:** anything that changes layout (hyphenation, CSS) comes
   before the layout cache (step 3), because the cache stores layout results.
 
@@ -87,11 +91,16 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - **Done when:** the Rails book's install section matches a desktop viewer in
   structure (code in mono, bullets, boxed sidebar).
 
-### 3. Saved state (positions and time left done; favourites and settings wait for their UI in step 5)
+### 3. Saved state (done)
 - Reading position, favourites and settings written to the card (small files, written atomically).
   Positions: `.inkfall/<book>.read`, own format version and no book stamp (a
   cache change or re-copied book keeps it); noted on every turn, written when
   idle and on leaving the book. Resume is to the page holding the saved block.
+- Favourites and settings: done (step 5). `.inkfall/favorites` (one book
+  file per line; books no longer on the card are dropped on load) and
+  `.inkfall/settings` (`inkfall-settings 1`, then `key=value`; unknown keys
+  and bad values fall back to defaults, values snap to the nearest option).
+  The last book opened is `.inkfall/recent`, for the sleep screen.
 - "Time left" from measured reading speed (pages per minute, smoothed).
   Done: `App::set_time` (the runner's monotonic clock); forward turns 2 s-10 min
   apart are samples, averaged then smoothed (1/5 weight); one speed for all
@@ -100,7 +109,7 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
   so pages drawn ahead stay right. Firmware must call `set_time`.
 - **Done when:** positions survive restarting the simulator; the footer shows "42% • 1h 17m left".
 
-### 4. Faster drawing (done: column blits, pixel-identical; draw-ahead of the next page and look-ahead layout of the next document; layout allocations cut 3-8x and CSS rules indexed, output identical; still open: device measurements)
+### 4. Faster drawing (done: column blits, pixel-identical; draw-ahead of the next page and look-ahead layout of the next document; layout allocations cut 3-8x and CSS rules indexed, output identical; device measurements in step 8)
 Do this before hardware bring-up; the device is much slower.
 
 - Blit glyph rows straight into the framebuffer planes instead of drawing
@@ -110,7 +119,7 @@ Do this before hardware bring-up; the device is much slower.
 - Measure in the simulator with a release build and per-frame timings.
 - **Done when:** page draw is several times faster in the simulator, with identical output (test compares framebuffers).
 
-### 5. Design polish (icons done; detail page count and footer time left done)
+### 5. Design polish (done; open: Discover and Collections screens, a smaller detail cover so the blurb gets more lines)
 - Screens are Lua: done. Library, detail and both reading footers are built
   by `crates/core/ui/screens.lua` as trees that `ui/mod.rs` lays out and
   draws (flexbox subset; taps resolve against the laid-out tree). Rendered
@@ -119,7 +128,8 @@ Do this before hardware bring-up; the device is much slower.
   `ui/screens.lua` on the card replaces the built-in screens, falling back
   to them if it fails. Wording (empty states, "time left", info line) lives
   in the script. Still Rust: the reader page itself, navigation and events.
-  Next for scripts: input handling (menus, settings) and a `stack` node.
+  Next for scripts: input handling (button focus on the detail and settings
+  screens is still Rust) and a `stack` node.
 - Icons: done. Lucide (ISC) through `inkfall-fontgen --chars` into
   `fonts/icons.ifnt` (unhinted: the auto-hinter bends the curves), sizes
   20-40; filled variants ink what the outline encloses. Back, bookmark, book,
@@ -130,14 +140,35 @@ Do this before hardware bring-up; the device is much slower.
   page); tabs that work: Library (all), Reading (started, not finished),
   Favorites (empty until favourites exist), by tap or Home; rows at the
   mockup's sizes with "—" for new; bottom bar (Discover, Collections and
-  Settings drawn, no screens yet). Cached thumbnails/covers of another box
-  size are remade.
-- Detail page: "Add to Favorites"; "42% • 161 of 384 pages" order and a bar
-  under it, as in the mockup (the page count itself is done).
+  Settings work; Discover and Collections drawn, no screens yet). Cached
+  thumbnails/covers of another box size are remade.
+- Detail page: done. "42% • 161 of 384 pages" with a bar under it (before
+  the first page: "1962 pages • 140 chapters"); "Continue/Start Reading"
+  (book icon) and "Add to/Remove from Favorites" (bookmark, filled when a
+  favourite). Prev/Next move the focus between the two buttons, the focused
+  one is filled, Power presses it; both can be tapped. A book that can't be
+  read has only the Favorites button. The blurb takes the space left
+  (`max_lines = "fit"`).
 - Reader footer: done, deliberately unlike the mockup: page within the chapter
   ("12/36"), chapter name centred, percent and time left. To be configurable.
-- Cover/sleep screen: full-screen dithered cover.
-- Settings: font size (9 sizes exist), margins, line spacing, refresh frequency.
+- Sleep screen: done. `Event::Sleep` (sim key S, QEMU `s`; on the device a
+  long press or idle time, step 10) saves the position and shows the cover
+  of the book open, on the detail page, or last opened, scaled to fill
+  480x800 (cropped when that loses at most 24% a side, else fitted) via
+  `cover{size = "full"}`; without a cover, its title page; with no book,
+  the name. Any key wakes to where it was, without acting. In QEMU the
+  full-size decode takes ~150 ms and the stack peak stays at 26 KB.
+- Settings: done (`settings.rs`, `screens.settings`). From the bottom bar's
+  Settings: font size (16-40, the 9 built sizes), margins (Narrow/Normal/
+  Wide: 16/28/44 px a side), line spacing (Tight/Normal/Relaxed/Loose:
+  125-185%), full refresh (each, 5, 10 or 20 pages). Next/Prev move the
+  focus, Power steps the focused one (wrapping), taps on − and + step any.
+  A sample paragraph below is set in the reading font at the chosen size,
+  margin and spacing. Refresh applies at once; the rest on leaving (Home or
+  back): settings are saved, and if the page shape changed the layout
+  fingerprint changes, so page counts are redone for the new shape and
+  saved positions (blocks, not pages) still hold. Default settings hash as
+  before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
 ### 6. Typography details
@@ -146,7 +177,7 @@ Do this before hardware bring-up; the device is much slower.
 - No widowed last lines; keep punctuation off the start of a line.
 - Hyphenation for the plain-text reader; more languages (pattern files only).
 
-### 7. Firmware bring-up (QEMU where possible)
+### 7. Firmware in QEMU (memory work done; device work moved to step 8)
 - QEMU runs the app: done. `firmware/scripts/qemu.sh` runs `App` (core, Lua
   screens) on the emulated S3, showing pages in an SDL window through QEMU's
   virtual RGB display (`firmware/src/qemu/`): four grays, a flash on full
@@ -155,9 +186,11 @@ Do this before hardware bring-up; the device is much slower.
   `.inkfall/` in RAM); serial keys are the buttons. QEMU timings so far: fonts
   opened 1 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
   magnitude only: QEMU is not cycle-accurate.
-- PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Still
-  open: hot data (glyphs of the size in use) in internal SRAM; today small
-  allocations fill the internal 64 KB first, whatever they are.
+- Still open here: progressive/RGB/CMYK JPEGs and PNGs still decode whole,
+  under the budget.
+- PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Small
+  allocations fill the internal 64 KB first, whatever they are, so book glyphs
+  get their own internal heap (below).
 - **Found in QEMU: opening Moby Dick ran out of memory**, and a failed
   allocation aborts the firmware. Its cover JPEG (1663x2560) decodes full size
   to grayscale, 4.3 MB in one block, while the fonts hold 2.5 MB (all nine
@@ -190,10 +223,27 @@ Do this before hardware bring-up; the device is much slower.
     are byte-identical. Glyph images (`font_memory`, an ignored test): none
     at boot, 123 KB for the library, 364 KB after 20 pages of the Rails
     book, 866 KB of 1,667 KB once it is counted (its CSS uses many sizes).
-  - Next for fonts: counting only needs advances and kerning, so load a
-    size's metrics apart from its glyph images, and keep each size's images
-    in one block (no per-glyph `Vec`), ready to place in internal SRAM.
-    Loaded sizes are never dropped yet.
+  - Metrics apart from images: done. A size's `Metrics` (advances, kerning
+    as glyph-index pairs: half the memory of codepoint pairs) are read when
+    text in it is first measured and kept; its `Images` (one block of pixels
+    plus per-glyph placement) when it is first drawn. Counting a book reads
+    no images. `bitfont::trim` drops the sizes drawn longest ago past
+    `GLYPH_BUDGET` (256 KB, all faces), after every render and draw-ahead;
+    a dropped size is read again from the card when next drawn. Simulator
+    screens are byte-identical. `font_memory` (host): library 123 KB of
+    images + 19 KB of metrics; 20 pages of the Rails book 252 + 88 KB
+    (was 364 KB); whole book counted 252 + 223 KB (was 866 KB).
+  - Glyphs in internal SRAM: done. `firmware/src/glyph_ram.rs` is a 128 KB
+    internal heap only glyph images use, through `bitfont::FastMemory`; the
+    four book faces ask for it (`prefer_fast_memory`), and a size that
+    doesn't fit goes to PSRAM. In QEMU after 25 pages of Moby Dick: 121 KB
+    of it in use; PSRAM back to 0.93 MB in the library afterwards.
+  - Stack: QEMU logs its peak (painted at boot). **Before this, decoding a
+    cover took 293 KB of the 303 KB stack**, 10 KB from a crash: zune-jpeg
+    0.5.16-rc3 clones its ~30 KB Huffman tables by value, several frames
+    deep. Fixed in `vendor/zune-jpeg` (tables boxed; see
+    `vendor/README.md`): peak now 27 KB of 179 KB (the glyph heap took 128 KB
+    of the stack's DRAM). Pixels unchanged.
 - Lua on the device: done in QEMU. The firmware links the toolchain's newlib
   (`-lc -lm -lgcc`) with stubs in `firmware/src/libc.rs` (allocator hooks to
   esp-alloc, one shared `struct _reent`, files that fail, abort as a panic)
@@ -203,12 +253,23 @@ Do this before hardware bring-up; the device is much slower.
   the same once it uses `inkfall-core` (core and Lua are `qemu`-only
   dependencies until then).
 
-### 8. First flash
+### 8. Device bring-up (final stage: once the app is solid)
+Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
+- Device drivers so the real build runs `App`: the panel (SSD1677, UC8179,
+  UC8279, picked at boot), the SDMMC card, buttons, GT911 touch (and its Home
+  key), the fuel gauge and charging pin. See `docs/hardware-x4pro.md`.
+- The device build links `inkfall-core` and Lua like the QEMU one (newlib,
+  `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
+- Concurrency (see below): the background worker on core 1.
+- Measure on the device: page draw, layout, refresh times (step 4's numbers
+  are the simulator's and QEMU's).
+
+### 9. First flash
 - Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
 - Flash; fix rotation, touch axes and refresh timing on real hardware.
 - Verify the grayscale pass on the real panel (text falls back to crisp 1-bit if not).
 
-### 9. Power
+### 10. Power
 - Deep sleep with button wake; sleep screen.
 - Measure and tune battery life.
 
@@ -237,8 +298,9 @@ Do this before hardware bring-up; the device is much slower.
   Lua drawing pixels (slow, and Rust would lose track of what's on screen).
   Performance-critical drawing (the reader page) stays in Rust.
 - **What goes in git:** open-licence sources we build from are tracked, each
-  with its licence next to it: `fonts-src/` and the vendored Lua in
-  `crates/lua/vendor/lua/`. Generated files, books and backups stay out:
+  with its licence next to it: `fonts-src/`, the vendored Lua in
+  `crates/lua/vendor/lua/`, and patched crates in `vendor/` (each patch and
+  its reason in `vendor/README.md`). Generated files, books and backups stay out:
   `.ifnt`, `sdcard/.inkfall/`, `.epub`, `backups/`.
 
 ## Concurrency on the device

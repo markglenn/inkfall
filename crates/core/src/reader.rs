@@ -34,6 +34,8 @@ pub struct PageBox {
     pub width: i32,
     pub height: i32,
     pub px: u16,
+    /// Line spacing, in percent of `px` (see [`crate::typeset::Geometry::leading`]).
+    pub leading: u16,
 }
 
 /// One spine document, laid out.
@@ -177,7 +179,7 @@ fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox
             sizes.insert(path, fit(size, pbox));
         }
     }
-    typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate }, |p| sizes.get(p).copied())
+    typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
 }
 
 /// The size an image of `(w, h)` pixels is shown at: shrunk to fit the page.
@@ -572,7 +574,7 @@ mod tests {
         Book::open(std::fs::read(path).ok()?).ok()
     }
 
-    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24 };
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING };
 
     #[test]
     fn pages_through_documents_and_back() {
@@ -785,7 +787,7 @@ pub(crate) mod speed {
                 let ch = book.chapter(spine).unwrap_or_default();
                 phase(0, s, a0, b0);
                 let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
-                let lines = typeset(&ch, &fonts, &Geometry { width: PBOX_SPEED.width, px: PBOX_SPEED.px, hyphenate });
+                let lines = typeset(&ch, &fonts, &Geometry { width: PBOX_SPEED.width, px: PBOX_SPEED.px, hyphenate, leading: PBOX_SPEED.leading });
                 phase(1, s, a0, b0);
                 let (s, a0, b0) = (Instant::now(), ALLOCS.load(Relaxed), BYTES.load(Relaxed));
                 let pages = paginate(&lines, PBOX_SPEED.height);
@@ -850,5 +852,5 @@ pub(crate) mod speed {
         }
     }
 
-    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24 };
+    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING };
 }

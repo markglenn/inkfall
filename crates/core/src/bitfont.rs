@@ -24,12 +24,17 @@
 //! vertical metrics, advances, kerning), so layout caches can be checked
 //! against a font without loading its glyphs.
 //!
-//! A [`LazyFont`] reads only the size headers when opened, and each size's
-//! glyphs the first time that size is used: a session needs a few of the
-//! ~60 (face, size) pairs on the card, not all 2.5 MB of them.
+//! A [`LazyFont`] reads only the size headers when opened. A size's
+//! [`Metrics`] (advances and kerning, a few KB) are read the first time text
+//! in it is measured and kept; its [`Images`] (the pixels, 10-40 KB) are read
+//! in one block the first time it is drawn, and dropped by [`trim`] when it
+//! hasn't been drawn for a while. Counting a book's pages needs only metrics.
 
-use alloc::{boxed::Box, vec, vec::Vec};
-use core::cell::{OnceCell, RefCell};
+use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
+use core::alloc::Layout;
+use core::cell::{Cell, OnceCell, RefCell};
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::cache::Hash;
 use inkfall_epub::Source;
@@ -43,6 +48,17 @@ const SIZE_HEADER: usize = 22;
 const GLYPH_HEAD: usize = 18;
 const KERN_PAIR: usize = 10;
 
+/// Ink level 0 (paper) to 3 (black) of pixel (x, y) of a glyph image.
+fn level_at(bits: &[u8], stride: usize, bpp: u8, x: usize, y: usize) -> u8 {
+    let row = &bits[y * stride..];
+    if bpp == 2 { (row[x / 4] >> (6 - 2 * (x % 4))) & 3 } else { (row[x / 8] >> (7 - x % 8) & 1) * 3 }
+}
+
+fn stride_of(width: u16, bpp: u8) -> usize {
+    (width as usize * bpp as usize).div_ceil(8)
+}
+
+/// One glyph of a [`BitmapFont`], image included: what `inkfall-fontgen` makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
     pub codepoint: u32,
@@ -59,17 +75,12 @@ pub struct Glyph {
 
 impl Glyph {
     pub fn stride(&self) -> usize {
-        (self.width as usize * self.bpp as usize).div_ceil(8)
+        stride_of(self.width, self.bpp)
     }
 
     /// Ink level 0 (paper) to 3 (black).
     pub fn level(&self, x: usize, y: usize) -> u8 {
-        let row = &self.bits[y * self.stride()..];
-        if self.bpp == 2 {
-            (row[x / 4] >> (6 - 2 * (x % 4))) & 3
-        } else {
-            (row[x / 8] >> (7 - x % 8) & 1) * 3
-        }
+        level_at(&self.bits, self.stride(), self.bpp, x, y)
     }
 
     /// Black in a 1-bit rendering.
@@ -110,7 +121,7 @@ impl Size {
 }
 
 /// All sizes of one face, smallest first, in memory: what `inkfall-fontgen`
-/// writes. The firmware reads fonts through [`LazyFont`] instead.
+/// writes. The app reads fonts through [`LazyFont`] instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapFont {
     pub sizes: Vec<Size>,
@@ -142,11 +153,26 @@ impl BitmapFont {
 
     /// Parse a whole file, every size.
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
-        let lazy = LazyFont::open(data.to_vec())?;
-        let mut sizes = Vec::with_capacity(lazy.slots.len());
-        for slot in &lazy.slots {
-            sizes.push(lazy.read_size(slot)?);
+        let mut r = Reader { data, pos: 0 };
+        let (count, _) = file_header(&mut r)?;
+        let mut sizes = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let h = SizeHead::read(&mut r)?;
+            let heads = glyph_heads(&mut r, h.glyphs)?;
+            let kerning = kern_pairs(&mut r, h.kerns)?;
+            let bitmap = r.take(h.bitmap_bytes)?;
+            let mut glyphs = Vec::with_capacity(heads.len());
+            for g in heads {
+                let len = stride_of(g.width, h.bpp) * g.height as usize;
+                let bits = bitmap.get(g.offset as usize..g.offset as usize + len).ok_or("glyph bitmap out of range")?.to_vec();
+                glyphs.push(Glyph { codepoint: g.codepoint, advance: g.advance, left: g.left, top: g.top, width: g.width, height: g.height, bpp: h.bpp, bits });
+            }
+            if !glyphs.windows(2).all(|w| w[0].codepoint < w[1].codepoint) {
+                return Err("glyphs not sorted");
+            }
+            sizes.push(Size { px: h.px, ascent: h.ascent, descent: h.descent, line_height: h.line_height, bpp: h.bpp, glyphs, kerning });
         }
+        sizes.sort_by_key(|s| s.px);
         Ok(Self { sizes })
     }
 
@@ -188,27 +214,328 @@ impl BitmapFont {
     }
 }
 
-/// One size of a [`LazyFont`]: where it is in the file, its metrics, and its
-/// glyphs once something has used them.
-struct Slot {
+/// Everything about one size that measuring text needs: vertical metrics,
+/// advances and kerning. Small (a few KB), and kept once read: counting a
+/// book's pages uses these and never the glyph images.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Metrics {
+    pub px: u16,
+    pub ascent: i16,
+    pub descent: i16,
+    pub line_height: i16,
+    /// Sorted.
+    codepoints: Vec<u32>,
+    /// Parallel to `codepoints`.
+    advances: Vec<i16>,
+    /// Kerning pairs as glyph indexes, left << 16 | right, sorted. Half the
+    /// memory of codepoint pairs: kerning is most of a size's metrics.
+    kern_pairs: Vec<u32>,
+    /// Parallel to `kern_pairs`.
+    kern_dx: Vec<i16>,
+}
+
+impl Metrics {
+    fn empty(h: &SizeHead) -> Self {
+        Self {
+            px: h.px,
+            ascent: h.ascent,
+            descent: h.descent,
+            line_height: h.line_height,
+            codepoints: Vec::new(),
+            advances: Vec::new(),
+            kern_pairs: Vec::new(),
+            kern_dx: Vec::new(),
+        }
+    }
+
+    /// Index of the glyph for `c`, if the size has one. Indexes are shared
+    /// with [`Images::glyph`].
+    pub fn index(&self, c: char) -> Option<usize> {
+        self.codepoints.binary_search(&(c as u32)).ok()
+    }
+
+    /// Index of the glyph drawn for `c`: its own, else `?`, else none.
+    pub fn lookup(&self, c: char) -> Option<usize> {
+        self.index(c).or_else(|| self.index('?'))
+    }
+
+    pub fn advance(&self, i: usize) -> i16 {
+        self.advances[i]
+    }
+
+    /// Kerning between glyphs `a` and `b` (indexes from [`index`](Self::index)).
+    pub fn kern_at(&self, a: usize, b: usize) -> i16 {
+        let key = ((a as u32) << 16) | b as u32;
+        self.kern_pairs.binary_search(&key).map_or(0, |i| self.kern_dx[i])
+    }
+
+    /// Kerning between two characters; 0 if either has no glyph.
+    pub fn kern(&self, a: char, b: char) -> i16 {
+        match (self.index(a), self.index(b)) {
+            (Some(a), Some(b)) => self.kern_at(a, b),
+            _ => 0,
+        }
+    }
+
+    /// Heap bytes held.
+    pub fn bytes(&self) -> usize {
+        self.codepoints.capacity() * 4 + self.advances.capacity() * 2 + self.kern_pairs.capacity() * 4 + self.kern_dx.capacity() * 2
+    }
+}
+
+/// Where a glyph's image is in its size's block.
+#[derive(Clone, Copy, Debug)]
+struct ImageHead {
+    left: i16,
+    top: i16,
+    width: u16,
+    height: u16,
+    offset: u32,
+}
+
+/// The glyph images of one size: per-glyph placement and one block of
+/// pixels. Read when the size is first drawn and dropped by [`trim`] when
+/// it hasn't been drawn for a while.
+pub struct Images {
+    bpp: u8,
+    /// Parallel to the size's [`Metrics`].
+    heads: Vec<ImageHead>,
+    bits: Block,
+}
+
+impl Images {
+    fn empty(bpp: u8) -> Self {
+        Self { bpp, heads: Vec::new(), bits: Block::new(0, false) }
+    }
+
+    /// The image of glyph `i` (an index from [`Metrics::lookup`]).
+    pub fn glyph(&self, i: usize) -> Option<GlyphImage<'_>> {
+        let h = self.heads.get(i)?;
+        let start = h.offset as usize;
+        let bits = self.bits.get(start..start + stride_of(h.width, self.bpp) * h.height as usize)?;
+        Some(GlyphImage { left: h.left, top: h.top, width: h.width, height: h.height, bpp: self.bpp, bits })
+    }
+
+    /// Bytes of pixels.
+    pub fn bytes(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// Whether the pixels are in [`FastMemory`].
+    pub fn in_fast_memory(&self) -> bool {
+        matches!(self.bits, Block::Fast { .. })
+    }
+}
+
+/// A glyph image, borrowed from its size's [`Images`].
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphImage<'a> {
+    pub left: i16,
+    pub top: i16,
+    pub width: u16,
+    pub height: u16,
+    pub bpp: u8,
+    pub bits: &'a [u8],
+}
+
+impl GlyphImage<'_> {
+    pub fn stride(&self) -> usize {
+        stride_of(self.width, self.bpp)
+    }
+
+    /// Ink level 0 (paper) to 3 (black).
+    pub fn level(&self, x: usize, y: usize) -> u8 {
+        level_at(self.bits, self.stride(), self.bpp, x, y)
+    }
+
+    /// Black in a 1-bit rendering.
+    pub fn ink(&self, x: usize, y: usize) -> bool {
+        self.level(x, y) >= 2
+    }
+}
+
+/// Faster memory for the glyph images drawn most, where the platform has
+/// some: on the ESP32-S3, internal SRAM rather than PSRAM, which sits behind
+/// a cache that both cores share. Set once at startup by the firmware; only
+/// fonts asked to ([`LazyFont::prefer_fast_memory`]) use it, and a size that
+/// doesn't fit goes on the ordinary heap.
+pub struct FastMemory {
+    /// Null when there is no room.
+    pub alloc: unsafe fn(Layout) -> *mut u8,
+    pub free: unsafe fn(*mut u8, Layout),
+}
+
+static FAST_MEMORY: AtomicPtr<FastMemory> = AtomicPtr::new(core::ptr::null_mut());
+
+pub fn set_fast_memory(memory: &'static FastMemory) {
+    FAST_MEMORY.store(memory as *const FastMemory as *mut FastMemory, Ordering::Release);
+}
+
+fn fast_memory() -> Option<&'static FastMemory> {
+    // SAFETY: only ever set from a `&'static FastMemory`.
+    unsafe { FAST_MEMORY.load(Ordering::Acquire).as_ref() }
+}
+
+/// A size's pixels: one allocation, in fast memory if asked and there's room.
+enum Block {
+    Heap(Box<[u8]>),
+    Fast { ptr: NonNull<u8>, len: usize, memory: &'static FastMemory },
+}
+
+impl Block {
+    /// `len` zero bytes.
+    fn new(len: usize, fast: bool) -> Self {
+        if let (true, Some(memory)) = (fast && len > 0, fast_memory()) {
+            let layout = Self::layout(len);
+            // SAFETY: `len > 0`.
+            if let Some(ptr) = NonNull::new(unsafe { (memory.alloc)(layout) }) {
+                // SAFETY: `ptr` holds `len` bytes.
+                unsafe { ptr.as_ptr().write_bytes(0, len) };
+                return Block::Fast { ptr, len, memory };
+            }
+        }
+        Block::Heap(vec![0u8; len].into_boxed_slice())
+    }
+
+    fn layout(len: usize) -> Layout {
+        Layout::from_size_align(len, 4).expect("glyph block size")
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Block::Heap(b) => b,
+            // SAFETY: allocated with `len` bytes, owned by this block.
+            Block::Fast { ptr, len, .. } => unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), *len) },
+        }
+    }
+}
+
+impl core::ops::Deref for Block {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Block::Heap(b) => b,
+            // SAFETY: as in `as_mut`.
+            Block::Fast { ptr, len, .. } => unsafe { core::slice::from_raw_parts(ptr.as_ptr(), *len) },
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Block::Fast { ptr, len, memory } = self {
+            // SAFETY: allocated by `memory.alloc` with this layout.
+            unsafe { (memory.free)(ptr.as_ptr(), Self::layout(*len)) };
+        }
+    }
+}
+
+/// A size's header in the file.
+#[derive(Clone, Copy, Debug)]
+struct SizeHead {
     px: u16,
     ascent: i16,
     descent: i16,
     line_height: i16,
     bpp: u8,
+    glyphs: usize,
+    kerns: usize,
+    bitmap_bytes: usize,
+}
+
+impl SizeHead {
+    fn read(r: &mut Reader) -> Result<Self, &'static str> {
+        let (px, ascent, descent, line_height) = (r.u16()?, r.i16()?, r.i16()?, r.i16()?);
+        let bpp = r.u16()?;
+        if !matches!(bpp, 1 | 2) {
+            return Err("unsupported bits per pixel");
+        }
+        let (glyphs, kerns, bitmap_bytes) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+        Ok(Self { px, ascent, descent, line_height, bpp: bpp as u8, glyphs, kerns, bitmap_bytes })
+    }
+
+    /// Bytes of glyph heads and kerning pairs, after the header.
+    fn tables_len(&self) -> usize {
+        self.glyphs * GLYPH_HEAD + self.kerns * KERN_PAIR
+    }
+
+    /// The whole section, header included.
+    fn len(&self) -> usize {
+        SIZE_HEADER + self.tables_len() + self.bitmap_bytes
+    }
+}
+
+struct GlyphHead {
+    codepoint: u32,
+    advance: i16,
+    left: i16,
+    top: i16,
+    width: u16,
+    height: u16,
+    offset: u32,
+}
+
+/// Count of sizes and the layout hash, after checking magic and version.
+fn file_header(r: &mut Reader) -> Result<(u16, u64), &'static str> {
+    if r.take(4)? != MAGIC {
+        return Err("not an .ifnt file");
+    }
+    if r.u16()? != VERSION {
+        return Err("unsupported .ifnt version (rebuild fonts with make-fonts.sh)");
+    }
+    Ok((r.u16()?, r.u64()?))
+}
+
+fn glyph_heads(r: &mut Reader, n: usize) -> Result<Vec<GlyphHead>, &'static str> {
+    let mut heads = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (codepoint, advance, left, top) = (r.u32()?, r.i16()?, r.i16()?, r.i16()?);
+        let (width, height, offset) = (r.u16()?, r.u16()?, r.u32()?);
+        heads.push(GlyphHead { codepoint, advance, left, top, width, height, offset });
+    }
+    Ok(heads)
+}
+
+fn kern_pairs(r: &mut Reader, n: usize) -> Result<Vec<(u32, u32, i16)>, &'static str> {
+    let mut pairs = Vec::with_capacity(n);
+    for _ in 0..n {
+        pairs.push((r.u32()?, r.u32()?, r.i16()?));
+    }
+    Ok(pairs)
+}
+
+/// Use counter for [`trim`]: higher is more recent.
+static CLOCK: AtomicU32 = AtomicU32::new(0);
+
+fn now() -> u32 {
+    // Load and store, not `fetch_add`: fonts are used from one core at a time.
+    let t = CLOCK.load(Ordering::Relaxed).wrapping_add(1);
+    CLOCK.store(t, Ordering::Relaxed);
+    t
+}
+
+/// One size of a [`LazyFont`]: where it is in the file, its metrics once
+/// measured, and its images while they're being drawn.
+struct Slot {
+    head: SizeHead,
     /// The size's section, header included.
     offset: u64,
-    len: usize,
-    loaded: OnceCell<Size>,
+    metrics: OnceCell<Metrics>,
+    images: RefCell<Option<Rc<Images>>>,
+    /// [`CLOCK`] when the images were last asked for.
+    used: Cell<u32>,
 }
 
 /// An `.ifnt` file read on demand: the size headers when opened, a size's
-/// glyphs on first use. Loaded sizes stay loaded.
+/// metrics when text in it is first measured, and its glyph images when it
+/// is first drawn. Metrics stay; images go when [`trim`] needs the room.
 pub struct LazyFont {
     src: RefCell<Box<dyn Source>>,
     layout_hash: u64,
     /// Sorted by px.
     slots: Vec<Slot>,
+    /// Put images in [`FastMemory`].
+    fast: Cell<bool>,
 }
 
 impl LazyFont {
@@ -216,32 +543,17 @@ impl LazyFont {
     pub fn open(src: impl Source + 'static) -> Result<Self, &'static str> {
         let mut src: Box<dyn Source> = Box::new(src);
         let file_len = src.size().map_err(|_| "cannot read .ifnt file")?;
-        let mut head = [0u8; FILE_HEADER];
-        read(&mut *src, 0, &mut head)?;
-        let mut r = Reader { data: &head, pos: 0 };
-        if r.take(4)? != MAGIC {
-            return Err("not an .ifnt file");
-        }
-        if r.u16()? != VERSION {
-            return Err("unsupported .ifnt version (rebuild fonts with make-fonts.sh)");
-        }
-        let count = r.u16()?;
-        let layout_hash = r.u64()?;
+        let mut buf = [0u8; FILE_HEADER];
+        read(&mut *src, 0, &mut buf)?;
+        let (count, layout_hash) = file_header(&mut Reader { data: &buf, pos: 0 })?;
         let mut slots = Vec::with_capacity(count as usize);
         let mut offset = FILE_HEADER as u64;
         for _ in 0..count {
-            let mut sh = [0u8; SIZE_HEADER];
-            read(&mut *src, offset, &mut sh)?;
-            let mut r = Reader { data: &sh, pos: 0 };
-            let (px, ascent, descent, line_height) = (r.u16()?, r.i16()?, r.i16()?, r.i16()?);
-            let bpp = r.u16()?;
-            if !matches!(bpp, 1 | 2) {
-                return Err("unsupported bits per pixel");
-            }
-            let (ng, nk, nbytes) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-            let len = SIZE_HEADER + ng * GLYPH_HEAD + nk * KERN_PAIR + nbytes;
-            slots.push(Slot { px, ascent, descent, line_height, bpp: bpp as u8, offset, len, loaded: OnceCell::new() });
-            offset += len as u64;
+            let mut buf = [0u8; SIZE_HEADER];
+            read(&mut *src, offset, &mut buf)?;
+            let head = SizeHead::read(&mut Reader { data: &buf, pos: 0 })?;
+            slots.push(Slot { head, offset, metrics: OnceCell::new(), images: RefCell::new(None), used: Cell::new(0) });
+            offset += head.len() as u64;
         }
         if offset > file_len {
             return Err("truncated .ifnt file");
@@ -249,8 +561,8 @@ impl LazyFont {
         if slots.is_empty() {
             return Err("font has no sizes");
         }
-        slots.sort_by_key(|s| s.px);
-        Ok(Self { src: RefCell::new(src), layout_hash, slots })
+        slots.sort_by_key(|s| s.head.px);
+        Ok(Self { src: RefCell::new(src), layout_hash, slots, fast: Cell::new(false) })
     }
 
     /// See [`BitmapFont::layout_hash`].
@@ -258,68 +570,137 @@ impl LazyFont {
         self.layout_hash
     }
 
+    /// Put this font's glyph images in [`FastMemory`] while there's room:
+    /// for the faces drawn most (book text).
+    pub fn prefer_fast_memory(&self) {
+        self.fast.set(true);
+    }
+
     /// The slot closest to `px` (ties go to the smaller one).
     fn slot(&self, px: u16) -> &Slot {
-        self.slots.iter().min_by_key(|s| (s.px as i32 - px as i32).abs()).expect("checked at open")
+        self.slots.iter().min_by_key(|s| (s.head.px as i32 - px as i32).abs()).expect("checked at open")
     }
 
-    /// (ascent, descent, line height) of the size used for `px`, without
-    /// loading its glyphs.
-    pub fn metrics(&self, px: u16) -> (i16, i16, i16) {
-        let s = self.slot(px);
-        (s.ascent, s.descent, s.line_height)
+    /// (ascent, descent, line height) of the size used for `px`, from its
+    /// header alone.
+    pub fn vertical_metrics(&self, px: u16) -> (i16, i16, i16) {
+        let h = &self.slot(px).head;
+        (h.ascent, h.descent, h.line_height)
     }
 
-    /// The size closest to `px`, read from the file the first time. A size
-    /// that fails to read has no glyphs: its text is blank, never a crash.
-    pub fn size(&self, px: u16) -> &Size {
+    /// Advances and kerning of the size used for `px`, read from the file
+    /// the first time. A size that fails to read has no glyphs: its text is
+    /// blank, never a crash.
+    pub fn metrics(&self, px: u16) -> &Metrics {
         let slot = self.slot(px);
-        slot.loaded.get_or_init(|| {
-            self.read_size(slot).unwrap_or_else(|_| Size {
-                px: slot.px,
-                ascent: slot.ascent,
-                descent: slot.descent,
-                line_height: slot.line_height,
-                bpp: slot.bpp,
-                glyphs: Vec::new(),
-                kerning: Vec::new(),
-            })
-        })
+        slot.metrics.get_or_init(|| self.read_metrics(slot).unwrap_or_else(|_| Metrics::empty(&slot.head)))
     }
 
-    /// Sizes read so far, and the bytes of glyph images they hold.
+    /// Glyph images of the size used for `px`, read from the file if they
+    /// aren't in memory. Ones that fail to read are blank.
+    pub fn images(&self, px: u16) -> Rc<Images> {
+        let slot = self.slot(px);
+        slot.used.set(now());
+        if let Some(images) = &*slot.images.borrow() {
+            return images.clone();
+        }
+        let images = Rc::new(self.read_images(slot).unwrap_or_else(|_| Images::empty(slot.head.bpp)));
+        *slot.images.borrow_mut() = Some(images.clone());
+        images
+    }
+
+    /// Sizes whose images are in memory, and the bytes of those images.
     pub fn loaded(&self) -> (usize, usize) {
-        let loaded = self.slots.iter().filter_map(|s| s.loaded.get());
-        loaded.fold((0, 0), |(n, b), s| (n + 1, b + s.bitmap_bytes()))
+        let loaded = self.slots.iter().filter_map(|s| s.images.borrow().as_ref().map(|i| i.bytes()));
+        loaded.fold((0, 0), |(n, b), bytes| (n + 1, b + bytes))
     }
 
-    fn read_size(&self, slot: &Slot) -> Result<Size, &'static str> {
-        let mut data = vec![0u8; slot.len];
-        read(&mut **self.src.borrow_mut(), slot.offset, &mut data)?;
+    /// Bytes of images in [`FastMemory`].
+    pub fn fast_bytes(&self) -> usize {
+        self.slots.iter().filter_map(|s| s.images.borrow().as_ref().filter(|i| i.in_fast_memory()).map(|i| i.bytes())).sum()
+    }
+
+    /// Bytes held by metrics read so far.
+    pub fn metrics_bytes(&self) -> usize {
+        self.slots.iter().filter_map(|s| s.metrics.get()).map(Metrics::bytes).sum()
+    }
+
+    fn read_metrics(&self, slot: &Slot) -> Result<Metrics, &'static str> {
+        let h = &slot.head;
+        let mut data = vec![0u8; h.tables_len()];
+        read(&mut **self.src.borrow_mut(), slot.offset + SIZE_HEADER as u64, &mut data)?;
         let mut r = Reader { data: &data, pos: 0 };
-        let (px, ascent, descent, line_height) = (r.u16()?, r.i16()?, r.i16()?, r.i16()?);
-        let bpp = r.u16()? as u8;
-        let (ng, nk, nbytes) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-        let mut heads = Vec::with_capacity(ng);
-        for _ in 0..ng {
-            heads.push((r.u32()?, r.i16()?, r.i16()?, r.i16()?, r.u16()?, r.u16()?, r.u32()? as usize));
-        }
-        let mut kerning = Vec::with_capacity(nk);
-        for _ in 0..nk {
-            kerning.push((r.u32()?, r.u32()?, r.i16()?));
-        }
-        let bitmap = r.take(nbytes)?;
-        let mut glyphs = Vec::with_capacity(ng);
-        for (codepoint, advance, left, top, width, height, off) in heads {
-            let len = (width as usize * bpp as usize).div_ceil(8) * height as usize;
-            let bits = bitmap.get(off..off + len).ok_or("glyph bitmap out of range")?.to_vec();
-            glyphs.push(Glyph { codepoint, advance, left, top, width, height, bpp, bits });
-        }
-        if !glyphs.windows(2).all(|w| w[0].codepoint < w[1].codepoint) {
+        let heads = glyph_heads(&mut r, h.glyphs)?;
+        if !heads.windows(2).all(|w| w[0].codepoint < w[1].codepoint) {
             return Err("glyphs not sorted");
         }
-        Ok(Size { px, ascent, descent, line_height, bpp, glyphs, kerning })
+        if heads.len() > 1 << 16 {
+            return Err("too many glyphs");
+        }
+        let mut m = Metrics {
+            codepoints: heads.iter().map(|g| g.codepoint).collect(),
+            advances: heads.iter().map(|g| g.advance).collect(),
+            ..Metrics::empty(h)
+        };
+        drop(heads);
+        // Codepoint pairs to index pairs: indexes follow codepoint order,
+        // so the pairs stay sorted. Pairs naming a missing glyph never apply.
+        let (mut pairs, mut dxs) = (Vec::with_capacity(h.kerns), Vec::with_capacity(h.kerns));
+        for _ in 0..h.kerns {
+            let (a, b, dx) = (r.u32()?, r.u32()?, r.i16()?);
+            let (Ok(a), Ok(b)) = (m.codepoints.binary_search(&a), m.codepoints.binary_search(&b)) else { continue };
+            pairs.push(((a as u32) << 16) | b as u32);
+            dxs.push(dx);
+        }
+        if !pairs.windows(2).all(|w| w[0] < w[1]) {
+            return Err("kerning not sorted");
+        }
+        pairs.shrink_to_fit();
+        dxs.shrink_to_fit();
+        (m.kern_pairs, m.kern_dx) = (pairs, dxs);
+        Ok(m)
     }
+
+    fn read_images(&self, slot: &Slot) -> Result<Images, &'static str> {
+        let h = &slot.head;
+        let mut src = self.src.borrow_mut();
+        let mut data = vec![0u8; h.glyphs * GLYPH_HEAD];
+        read(&mut **src, slot.offset + SIZE_HEADER as u64, &mut data)?;
+        let mut heads = Vec::with_capacity(h.glyphs);
+        for g in glyph_heads(&mut Reader { data: &data, pos: 0 }, h.glyphs)? {
+            if g.offset as usize + stride_of(g.width, h.bpp) * g.height as usize > h.bitmap_bytes {
+                return Err("glyph bitmap out of range");
+            }
+            heads.push(ImageHead { left: g.left, top: g.top, width: g.width, height: g.height, offset: g.offset });
+        }
+        drop(data);
+        let mut bits = Block::new(h.bitmap_bytes, self.fast.get());
+        read(&mut **src, slot.offset + (SIZE_HEADER + h.tables_len()) as u64, bits.as_mut())?;
+        Ok(Images { bpp: h.bpp, heads, bits })
+    }
+}
+
+/// Keep the glyph images of `fonts` within about `budget` bytes: drop the
+/// sizes drawn longest ago. The most recently drawn size is always kept, and
+/// so is any size whose images are still borrowed (they go when released).
+/// Returns the bytes dropped.
+pub fn trim(fonts: &[&LazyFont], budget: usize) -> usize {
+    let mut loaded: Vec<(u32, usize, &Slot)> = fonts
+        .iter()
+        .flat_map(|f| f.slots.iter())
+        .filter_map(|s| s.images.borrow().as_ref().map(|i| (s.used.get(), i.bytes(), s)))
+        .collect();
+    loaded.sort_by_key(|l| core::cmp::Reverse(l.0));
+    let (mut kept, mut dropped) = (0, 0);
+    for (i, (_, bytes, slot)) in loaded.into_iter().enumerate() {
+        if i > 0 && kept >= budget {
+            slot.images.replace(None);
+            dropped += bytes;
+        } else {
+            kept += bytes;
+        }
+    }
+    dropped
 }
 
 fn read(src: &mut dyn Source, offset: u64, buf: &mut [u8]) -> Result<(), &'static str> {
@@ -426,13 +807,77 @@ pub(crate) mod tests {
         let f = sample();
         let lazy = LazyFont::open(f.encode()).unwrap();
         assert_eq!(lazy.layout_hash(), f.layout_hash());
-        assert_eq!(lazy.metrics(23), (24, -6, 30), "metrics without loading");
+        assert_eq!(lazy.vertical_metrics(23), (24, -6, 30), "from the header");
+        // Measuring reads metrics, not images.
+        let m = lazy.metrics(23);
+        assert_eq!((m.px, m.ascent), (24, 24));
+        assert_eq!(m.advance(m.index('A').unwrap()), 10);
+        assert_eq!(m.kern('A', 'V'), -1);
+        assert_eq!(m.lookup('~'), m.index('?'), "unknown chars draw as ?");
         assert_eq!(lazy.loaded(), (0, 0));
-        assert_eq!(lazy.size(23), f.size(24));
-        assert_eq!(lazy.size(24), f.size(24));
+        assert!(lazy.metrics_bytes() > 0);
+        // Drawing reads the size's images, once, and they match the file.
+        let images = lazy.images(23);
+        for g in &f.size(24).glyphs {
+            let i = m.index(char::from_u32(g.codepoint).unwrap()).unwrap();
+            let img = images.glyph(i).unwrap();
+            assert_eq!((img.left, img.top, img.width, img.height, img.bits), (g.left, g.top, g.width, g.height, &g.bits[..]));
+        }
+        assert!(Rc::ptr_eq(&images, &lazy.images(24)));
         assert_eq!(lazy.loaded(), (1, f.size(24).bitmap_bytes()));
-        assert_eq!(lazy.size(16), f.size(16));
+        lazy.images(16);
         assert_eq!(lazy.loaded().0, 2);
+    }
+
+    #[test]
+    fn trim_drops_the_sizes_drawn_longest_ago() {
+        let f = sample();
+        let (a, b) = (LazyFont::open(f.encode()).unwrap(), LazyFont::open(f.encode()).unwrap());
+        let per = f.size(16).bitmap_bytes();
+        a.images(16);
+        b.images(16);
+        let held = a.images(24); // most recent, and still borrowed
+        assert_eq!(trim(&[&a, &b], 10 * per), 0, "all fit");
+        assert_eq!(trim(&[&a, &b], 1), 2 * per);
+        assert_eq!((a.loaded().0, b.loaded().0), (1, 0), "only a's 24 px is left");
+        // Dropped images come back on the next draw; borrowed ones stay valid.
+        assert!(held.glyph(0).is_some());
+        assert_eq!(b.images(16).bytes(), per);
+        // Metrics are never trimmed.
+        assert_eq!(b.metrics(24).kern('A', 'V'), -1);
+    }
+
+    #[test]
+    fn images_go_in_fast_memory_when_asked() {
+        use std::alloc::{alloc, dealloc};
+        use std::sync::atomic::AtomicUsize;
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn fast_alloc(l: Layout) -> *mut u8 {
+            LIVE.fetch_add(l.size(), Ordering::SeqCst);
+            unsafe { alloc(l) }
+        }
+        unsafe fn fast_free(p: *mut u8, l: Layout) {
+            LIVE.fetch_sub(l.size(), Ordering::SeqCst);
+            unsafe { dealloc(p, l) }
+        }
+        static FAST: FastMemory = FastMemory { alloc: fast_alloc, free: fast_free };
+        set_fast_memory(&FAST);
+        let f = sample();
+        let plain = LazyFont::open(f.encode()).unwrap();
+        assert!(!plain.images(24).in_fast_memory());
+        let hot = LazyFont::open(f.encode()).unwrap();
+        hot.prefer_fast_memory();
+        let images = hot.images(24);
+        assert!(images.in_fast_memory());
+        assert_eq!(hot.fast_bytes(), f.size(24).bitmap_bytes());
+        assert_eq!(images.glyph(hot.metrics(24).index('A').unwrap()).unwrap().bits, &[0xFF; 8]);
+        drop(images);
+        trim(&[&hot], 0);
+        trim(&[&hot], 0);
+        assert_eq!(hot.loaded().0, 1, "the most recent size is kept");
+        hot.images(16);
+        trim(&[&hot], 1);
+        assert_eq!(hot.fast_bytes(), f.size(16).bitmap_bytes(), "24 px freed");
     }
 
     #[test]
@@ -454,8 +899,8 @@ pub(crate) mod tests {
         let at = bytes.len() - f.sizes[1].bitmap_bytes() - f.sizes[1].kerning.len() * KERN_PAIR - f.sizes[1].glyphs.len() * GLYPH_HEAD;
         bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let lazy = LazyFont::open(bytes).unwrap();
-        assert!(lazy.size(24).glyphs.is_empty());
-        assert_eq!(lazy.size(24).ascent, 24);
-        assert_eq!(lazy.size(16), f.size(16));
+        assert_eq!(lazy.metrics(24).lookup('A'), None);
+        assert_eq!(lazy.metrics(24).ascent, 24);
+        assert_eq!(lazy.metrics(16).lookup('A'), Some(2), "' ', '?', 'A', 'V'");
     }
 }

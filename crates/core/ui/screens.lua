@@ -2,7 +2,8 @@
 -- a tree of nodes (see prelude.lua); Rust lays it out and draws it.
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
---   "tab:<library|reading|favorites>", "book:<index>", "back", "read".
+--   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
+--   "back", "read", "favorite", "set:<setting>:<+1|-1>".
 
 local SIDE = 24          -- left and right margin
 local NAV_H = 104        -- bottom bar
@@ -42,7 +43,7 @@ local NAV = {
   { icon = "book", label = "Library" },
   { icon = "compass", label = "Discover" },
   { icon = "folder", label = "Collections" },
-  { icon = "settings", label = "Settings" },
+  { icon = "settings", label = "Settings", tap = "nav:settings" },
 }
 
 -- The selected tab is white on a black pill.
@@ -116,7 +117,7 @@ local function nav()
   local items = { grow = 1 }
   for k, item in ipairs(NAV) do
     local here = k == 1
-    items[#items + 1] = column{ grow = 1, align = "center", pad = { 10, 0, 0, 0 },
+    items[#items + 1] = column{ grow = 1, align = "center", pad = { 10, 0, 0, 0 }, tap = item.tap,
       icon{ item.icon, size = 40, filled = here },
       space(8),
       text{ item.label, size = 22, font = here and "ui_bold" or "ui" },
@@ -148,27 +149,52 @@ end
 
 -- Book detail --------------------------------------------------------------
 
-local function info_line(s)
+local function chapters_text(n)
+  if n == 0 then
+    return "No table of contents"
+  elseif n == 1 then
+    return "1 chapter"
+  end
+  return n .. " chapters"
+end
+
+-- Under the author: how far, as in "42%  •  161 of 384 pages", with a bar;
+-- or, before the first page, the book's size.
+local function reading_info(s)
   local b, p = s.book, s.progress
+  local line
   if b.problem then
-    return b.problem
-  end
-  local chapters
-  if b.chapters == 0 then
-    chapters = "No table of contents"
-  elseif b.chapters == 1 then
-    chapters = "1 chapter"
-  else
-    chapters = b.chapters .. " chapters"
-  end
-  if p and p.page then
-    return p.page .. " of " .. p.pages .. " pages  •  " .. p.percent .. "%"
+    line = b.problem
+  elseif p and p.page then
+    line = p.percent .. "%  •  " .. p.page .. " of " .. p.pages .. " pages"
   elseif p then
-    return p.percent .. "% read  •  " .. chapters
+    line = p.percent .. "%  •  " .. chapters_text(b.chapters)
   elseif s.total_pages then
-    return s.total_pages .. " pages  •  " .. chapters
+    line = s.total_pages .. " pages  •  " .. chapters_text(b.chapters)
+  else
+    line = chapters_text(b.chapters)
   end
-  return chapters
+  local info = column{ align = "center",
+    text{ line, size = 22, align = "center", pad = { 0, SIDE } },
+  }
+  if p and not b.problem then
+    info[#info + 1] = space(8)
+    info[#info + 1] = progress{ done = p.percent, total = 100, height = 8, width = 312 }
+  end
+  return info
+end
+
+-- A full-width button with an icon. The one with the focus (what Power
+-- does) is filled; the other is outlined.
+local function button(label, glyph, filled_icon, focused, tap)
+  local color = focused and "paper" or "ink"
+  return row{ height = 52, pad = { 0, SIDE },
+    row{ grow = 1, radius = 10, tap = tap, justify = "center", align = "center", gap = 14,
+         fill = focused and "ink" or nil, border = focused and 0 or 2,
+      icon{ glyph, size = 28, filled = filled_icon, invert = focused },
+      text{ label, font = focused and "ui_bold" or "ui", size = 24, color = color },
+    },
+  }
 end
 
 function screens.detail(s)
@@ -178,6 +204,8 @@ function screens.detail(s)
     t.wrap, t.align, t.pad = true, "center", { 0, SIDE }
     return text(t)
   end
+  local can_read = not b.problem
+  local fav_focus = s.focus == "favorite" or not can_read
   return column{
     row{ height = 64, pad = { 0, SIDE, 0, 18 }, align = "center", tap = "back",
       icon{ "back", size = 28 },
@@ -185,26 +213,108 @@ function screens.detail(s)
       space{ grow = 1 },
       status(s),
     },
-    space(6),
+    space(4),
     cover{ book = b.index, size = "large", label = "No cover", self_align = "center" },
-    space(22),
-    centred(b.title, { font = "ui_bold", size = 28, max_lines = 2 }),
-    b.author and space(4),
-    b.author and centred(b.author, { size = 22, max_lines = 1 }),
-    space(10),
-    centred(info_line(s), { size = 20, max_lines = 1 }),
     space(18),
-    b.description and centred(b.description, { size = 20, max_lines = "fit", grow = 1 })
-      or space{ grow = 1 },
+    centred(b.title, { font = "ui_bold", size = 32, max_lines = 2 }),
+    b.author and space(2),
+    b.author and centred(b.author, { size = 22, max_lines = 1 }),
     space(12),
-    -- The one action on this page: a filled button.
-    b.problem and space(60) or row{ height = 60, pad = { 0, SIDE },
-      row{ grow = 1, fill = "ink", radius = 12, justify = "center", align = "center", tap = "read",
-        text{ s.progress and "Continue Reading" or "Start Reading",
-              font = "ui_bold", size = 24, color = "paper" },
-      },
+    reading_info(s),
+    space(18),
+    can_read and button(s.progress and "Continue Reading" or "Start Reading", "book", false, not fav_focus, "read"),
+    can_read and space(12),
+    button(b.favorite and "Remove from Favorites" or "Add to Favorites", "bookmark", b.favorite, fav_focus, "favorite"),
+    space(16),
+    b.description and centred(b.description, { size = 22, max_lines = "fit", grow = 1 })
+      or space{ grow = 1 },
+    space(16),
+  }
+end
+
+-- Settings -------------------------------------------------------------------
+
+local SETTING_NAMES = {
+  font_size = "Font size",
+  margins = "Margins",
+  line_spacing = "Line spacing",
+  refresh = "Full refresh",
+}
+
+local SAMPLE = "It was larger than she had expected. Not a settlement, but a capital: "
+  .. "streets and squares, the broken arches of a bridge, and towers catching "
+  .. "the pale light."
+
+-- A round "–" or "+" that steps a setting; dimmed (no frame) at the end.
+local function stepper(glyph, key, step, at_end)
+  return row{ width = 48, height = 48, radius = 24, border = at_end and 0 or 2,
+              justify = "center", align = "center",
+              tap = not at_end and ("set:" .. key .. ":" .. step) or nil,
+    text{ glyph, font = "ui_bold", size = 28, color = "ink" },
+  }
+end
+
+-- One setting: its name, then − value +. The focused one is framed.
+local function setting_row(st)
+  return row{ height = 76, pad = { 4, 12 },
+    row{ grow = 1, border = st.selected and 3 or 0, radius = 12, pad = { 0, 12 },
+         align = "center", gap = 10,
+      text{ SETTING_NAMES[st.key] or st.key, size = 24, grow = 1 },
+      stepper("–", st.key, "-1", st.first),
+      text{ st.value, font = "ui_bold", size = 22, width = 150, align = "center" },
+      stepper("+", st.key, "+1", st.last),
     },
-    space(36),
+  }
+end
+
+function screens.settings(s)
+  local list = { gap = 0 }
+  for _, st in ipairs(s.settings) do
+    list[#list + 1] = setting_row(st)
+  end
+  -- The sample is set as the book would be: the reading font, its size,
+  -- margins and line spacing (wrapped, not justified).
+  return column{
+    row{ height = 64, pad = { 0, SIDE, 0, 18 }, align = "center", tap = "back",
+      icon{ "back", size = 28 },
+      text{ "Library", size = 24 },
+      space{ grow = 1 },
+      status(s),
+    },
+    row{ height = 56, pad = { 0, SIDE }, align = "center",
+      text{ "Settings", font = "ui_bold", size = 36 },
+    },
+    space(6),
+    column(list),
+    space(10),
+    rule{ pad = { 0, SIDE } },
+    space(16),
+    text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing,
+          wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } },
+  }
+end
+
+-- Sleep ----------------------------------------------------------------------
+
+-- The cover of the book open or last read, the whole screen. Without one,
+-- its title page; without a book, the name.
+function screens.sleep(s)
+  local b = s.book
+  if s.cover then
+    return column{ cover{ book = b.index, size = "full" } }
+  end
+  local page = column{ grow = 1, justify = "center", align = "center", pad = { 0, 40 } }
+  if b then
+    page[#page + 1] = text{ b.title, font = "ui_bold", size = 40, wrap = true, align = "center", max_lines = 4 }
+    if b.author then
+      page[#page + 1] = space(24)
+      page[#page + 1] = text{ b.author, size = 28, wrap = true, align = "center", max_lines = 2 }
+    end
+  else
+    page[#page + 1] = text{ "Inkfall", font = "ui_bold", size = 40 }
+  end
+  return column{ page,
+    row{ height = 80, justify = "center", align = "center", text{ "Sleeping", size = 22 } },
   }
 end
 

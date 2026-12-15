@@ -14,7 +14,8 @@
 //! error shows on screen. `print` from scripts goes to the terminal.
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
-//! Enter/P = Power, H/Backspace = Home pad, mouse click = touch, Esc/Q = quit.
+//! Enter/P = Power, H/Backspace = Home pad, S = sleep (any key wakes),
+//! mouse click = touch, Esc/Q = quit.
 
 use std::{
     fs,
@@ -199,12 +200,13 @@ fn parse_key(s: &str) -> Result<Event, String> {
         "next" => Event::Next,
         "power" => Event::Power,
         "home" => Event::Home,
+        "sleep" => Event::Sleep,
         _ => match s.strip_prefix("tap:").and_then(|r| r.split_once(':')) {
             Some((x, y)) => Event::Tap {
                 x: x.parse().map_err(|_| format!("bad tap x in {s}"))?,
                 y: y.parse().map_err(|_| format!("bad tap y in {s}"))?,
             },
-            None => return Err(format!("unknown key {s:?} (prev|next|power|home|tap:X:Y)")),
+            None => return Err(format!("unknown key {s:?} (prev|next|power|home|sleep|tap:X:Y)")),
         },
     })
 }
@@ -215,6 +217,7 @@ fn map_key(k: Keycode) -> Option<Event> {
         Keycode::Right | Keycode::D | Keycode::Space => Event::Next,
         Keycode::Return | Keycode::P => Event::Power,
         Keycode::H | Keycode::Backspace => Event::Home,
+        Keycode::S => Event::Sleep,
         _ => return None,
     })
 }

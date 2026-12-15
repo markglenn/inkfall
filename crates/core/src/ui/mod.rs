@@ -50,6 +50,18 @@ use crate::{
 pub struct Ctx<'a> {
     pub fonts: &'a Fonts,
     pub books: &'a [BookInfo],
+    /// What `cover{size = "full"}` shows (the sleep screen's cover).
+    pub full_cover: Option<&'a Gray>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverSize {
+    /// A library row's thumbnail.
+    Thumb,
+    /// The detail page's cover.
+    Large,
+    /// The whole screen: [`Ctx::full_cover`], whatever `book` says.
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,6 +133,9 @@ pub struct Text {
     pub wrap: bool,
     pub max_lines: MaxLines,
     pub align: TextAlign,
+    /// Wrapped lines' spacing in percent of `size`, instead of the font's
+    /// own line height.
+    pub leading: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,8 +147,8 @@ pub enum Kind {
     Text(Text),
     Icon { icon: Icon, size: u16, filled: bool, invert: bool },
     Battery { percent: u8, width: u32, invert: bool },
-    /// A book's cover (`large`) or thumbnail, or a framed `label` without one.
-    Cover { book: usize, large: bool, label: String },
+    /// A book's cover at `size`, or a framed `label` without one.
+    Cover { book: usize, size: CoverSize, label: String },
     /// A progress bar: dithered track, solid `done` of `total`.
     Progress { done: usize, total: usize },
 }
@@ -189,6 +204,7 @@ impl Node {
             wrap: false,
             max_lines: MaxLines::All,
             align: TextAlign::Start,
+            leading: None,
         }))
     }
 
@@ -283,10 +299,11 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
         },
         "cover" => Kind::Cover {
             book: opt_int(t, "book")?.ok_or("cover needs a book")?.max(0) as usize,
-            large: match t.get("size").and_then(Value::as_str) {
-                None | Some("thumb") => false,
-                Some("large") => true,
-                Some(o) => return Err(format!("cover size \"{o}\": use \"thumb\" or \"large\"")),
+            size: match t.get("size").and_then(Value::as_str) {
+                None | Some("thumb") => CoverSize::Thumb,
+                Some("large") => CoverSize::Large,
+                Some("full") => CoverSize::Full,
+                Some(o) => return Err(format!("cover size \"{o}\": use \"thumb\", \"large\" or \"full\"")),
             },
             label: t.get("label").and_then(Value::as_str).unwrap_or("").into(),
         },
@@ -299,7 +316,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
     path.push(kind_name(&kind));
 
     let extra: &[&str] = match kind {
-        Kind::Text(_) => &["font", "size", "color", "wrap", "max_lines"],
+        Kind::Text(_) => &["font", "size", "color", "wrap", "max_lines", "leading"],
         Kind::Icon { .. } => &["size", "filled", "invert"],
         Kind::Battery { .. } => &["size", "invert"],
         Kind::Cover { .. } => &["book", "size", "label"],
@@ -412,6 +429,7 @@ fn text_from(t: &Table) -> Result<Text, String> {
         wrap: flag(t, "wrap"),
         max_lines,
         align,
+        leading: opt_int(t, "leading")?.map(|l| l.clamp(50, 400) as u16),
     })
 }
 
@@ -480,7 +498,10 @@ impl Text {
     }
 
     fn line_height(&self, fonts: &Fonts) -> i32 {
-        fonts.by_id(self.font).vertical_metrics(self.size).2
+        match self.leading {
+            Some(l) => (self.size as i32 * l as i32 + 50) / 100,
+            None => fonts.by_id(self.font).vertical_metrics(self.size).2,
+        }
     }
 
     /// Lines of wrapped text at `width`, as they are drawn.
@@ -501,13 +522,21 @@ impl Text {
     }
 }
 
-fn cover_box(large: bool) -> (u32, u32) {
-    if large { COVER_BOX } else { THUMB_BOX }
+fn cover_box(size: CoverSize) -> (u32, u32) {
+    match size {
+        CoverSize::Thumb => THUMB_BOX,
+        CoverSize::Large => COVER_BOX,
+        CoverSize::Full => (WIDTH, crate::display::HEIGHT),
+    }
 }
 
-fn cover_image<'a>(ctx: &Ctx<'a>, book: usize, large: bool) -> Option<&'a Gray> {
-    let b = ctx.books.get(book)?;
-    if large { b.cover.as_ref() } else { b.thumb.as_ref() }
+fn cover_image<'a>(ctx: &Ctx<'a>, book: usize, size: CoverSize) -> Option<&'a Gray> {
+    let b = ctx.books.get(book);
+    match size {
+        CoverSize::Thumb => b?.thumb.as_ref(),
+        CoverSize::Large => b?.cover.as_ref(),
+        CoverSize::Full => ctx.full_cover,
+    }
 }
 
 /// Natural size, padding included, given `avail` width.
@@ -543,9 +572,9 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
         }
         Kind::Icon { size, .. } => (*size as i32, *size as i32),
         Kind::Battery { width, .. } => (*width as i32, icons::battery_height(*width) as i32),
-        Kind::Cover { book, large, .. } => {
-            let bx = cover_box(*large);
-            let h = cover_image(ctx, *book, *large).map_or(bx.1, |g| g.height);
+        Kind::Cover { book, size, .. } => {
+            let bx = cover_box(*size);
+            let h = cover_image(ctx, *book, *size).map_or(bx.1, |g| g.height);
             (bx.0 as i32, h as i32)
         }
         Kind::Progress { .. } => (0, 8),
@@ -681,8 +710,15 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
         Kind::Text(t) => draw_text_node(t, fb, ctx, inner),
         Kind::Icon { icon, size, filled, invert } => icon.draw(fb, ctx.fonts.icons.as_ref(), at, *size, *filled, *invert),
         Kind::Battery { percent, width, invert } => icons::draw_battery(fb, at, *width, *percent, *invert),
-        Kind::Cover { book, large, label } => {
-            draw_cover(fb, cover_image(ctx, *book, *large), at, cover_box(*large), &ctx.fonts.ui, label);
+        Kind::Cover { book, size: CoverSize::Full, .. } => {
+            // Centred both ways, no frame: it is the whole screen.
+            if let Some(g) = cover_image(ctx, *book, CoverSize::Full) {
+                let off = Point::new((WIDTH as i32 - g.width as i32) / 2, (crate::display::HEIGHT as i32 - g.height as i32) / 2);
+                g.dither().draw(fb, at + off);
+            }
+        }
+        Kind::Cover { book, size, label } => {
+            draw_cover(fb, cover_image(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label);
         }
         Kind::Progress { done, total } => progress_bar(fb, inner, (*done, *total)),
     }
@@ -790,7 +826,7 @@ mod tests {
         let fonts = fonts();
         let mut ui = Ui::load(fonts.clone(), src, "test.lua", Origin::Dev)?;
         let mut n = ui.build("t", Table::new())?;
-        n.layout(&Ctx { fonts: &fonts, books: &[] }, Rectangle::new(Point::zero(), Size::new(480, 800)));
+        n.layout(&Ctx { fonts: &fonts, books: &[], full_cover: None }, Rectangle::new(Point::zero(), Size::new(480, 800)));
         Ok(n)
     }
 

@@ -1,0 +1,169 @@
+--- a/zune-jpeg/src/bitstream.rs	2006-07-23 20:21:28.000000000 -0500
++++ b/zune-jpeg/src/bitstream.rs	2026-12-14 17:43:22.239740159 -0600
+@@ -416,7 +416,7 @@
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!("No huffman table for DC component: {dc_pos}"))
+             })?
+-            .as_mut()
++            .as_deref_mut()
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!(
+                     "DC Huffman table at index {dc_pos} not initialized"
+@@ -436,7 +436,7 @@
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!("No huffman table for AC component: {ac_pos}"))
+             })?
+-            .as_mut()
++            .as_deref_mut()
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!(
+                     "AC Huffman table at index {ac_pos} not initialized"
+@@ -455,7 +455,7 @@
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!("No huffman table for DC component: {dc_pos}"))
+             })?
+-            .as_mut()
++            .as_deref_mut()
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!(
+                     "DC Huffman table at index {dc_pos} not initialized"
+@@ -468,7 +468,7 @@
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!("No huffman table for AC component: {ac_pos}"))
+             })?
+-            .as_mut()
++            .as_deref_mut()
+             .ok_or_else(|| {
+                 DecodeErrors::Format(format!(
+                     "AC Huffman table at index {ac_pos} not initialized"
+--- a/zune-jpeg/src/decoder.rs	2006-07-23 20:21:28.000000000 -0500
++++ b/zune-jpeg/src/decoder.rs	2026-12-14 17:43:22.237880775 -0600
+@@ -285,9 +285,11 @@
+ #[derive(Clone)]
+ pub(crate) struct EntropyTables {
+     /// DC Huffman Tables with a maximum of 4 tables for each  component
+-    pub(crate) dc_huffman:    [Option<HuffmanTable>; MAX_COMPONENTS],
++    // Inkfall: boxed, so cloning the tables (done for every scan snapshot,
++    // several frames deep) copies pointers, not ~30 KB on the stack.
++    pub(crate) dc_huffman:    [Option<Box<HuffmanTable>>; MAX_COMPONENTS],
+     /// AC Huffman Tables with a maximum of 4 tables for each component
+-    pub(crate) ac_huffman:    [Option<HuffmanTable>; MAX_COMPONENTS],
++    pub(crate) ac_huffman:    [Option<Box<HuffmanTable>>; MAX_COMPONENTS],
+     /// Arithmetic coding initial conditioning parameters and statistics (has a default value)
+     #[cfg(feature = "arith")]
+     pub(crate) dc_arithmetic: [ArithDCTables; MAX_COMPONENTS],
+--- a/zune-jpeg/src/headers.rs	2006-07-23 20:21:28.000000000 -0500
++++ b/zune-jpeg/src/headers.rs	2026-12-14 17:43:27.405013286 -0600
+@@ -10,6 +10,7 @@
+ //!
+ //! This file deals with decoding header information in a jpeg file
+ //!
++use alloc::boxed::Box;
+ use alloc::format;
+ use alloc::string::ToString;
+ use alloc::vec::Vec;
+@@ -188,9 +189,9 @@
+         // Commit phase: only after the entire body parsed cleanly.
+         for (dc_or_ac, index, table) in new_tables {
+             if dc_or_ac == 0 {
+-                decoder.entropy_tables.dc_huffman[index] = Some(table);
++                decoder.entropy_tables.dc_huffman[index] = Some(Box::new(table));
+             } else {
+-                decoder.entropy_tables.ac_huffman[index] = Some(table);
++                decoder.entropy_tables.ac_huffman[index] = Some(Box::new(table));
+             }
+         }
+         Ok(())
+--- a/zune-jpeg/src/misc.rs	2006-07-23 20:21:28.000000000 -0500
++++ b/zune-jpeg/src/misc.rs	2026-12-14 17:43:27.404544936 -0600
+@@ -9,6 +9,7 @@
+ //!Miscellaneous stuff
+ #![allow(dead_code)]
+ 
++use alloc::boxed::Box;
+ use alloc::format;
+ use core::cmp::max;
+ use core::fmt;
+@@ -319,15 +320,15 @@
+ //  segment to them, or else the decoder won't have any idea how to decompress the data.
+ //  The exact table necessary is given in the OpenDML spec.""
+ pub fn fill_default_mjpeg_tables(
+-    is_progressive: bool, dc_huffman_tables: &mut [Option<HuffmanTable>],
+-    ac_huffman_tables: &mut [Option<HuffmanTable>]
++    is_progressive: bool, dc_huffman_tables: &mut [Option<Box<HuffmanTable>>],
++    ac_huffman_tables: &mut [Option<Box<HuffmanTable>>]
+ ) {
+     // Section K.3.3
+     trace!("Filling with default mjpeg tables");
+ 
+     if dc_huffman_tables[0].is_none() {
+         // Table K.3
+-        dc_huffman_tables[0] = Some(
++        dc_huffman_tables[0] = Some(Box::new(
+             HuffmanTable::new_unfilled(
+                 &[
+                     0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
+@@ -339,12 +340,12 @@
+                 true,
+                 is_progressive
+             )
+-            .unwrap()
++            .unwrap())
+         );
+     }
+     if dc_huffman_tables[1].is_none() {
+         // Table K.4
+-        dc_huffman_tables[1] = Some(
++        dc_huffman_tables[1] = Some(Box::new(
+             HuffmanTable::new_unfilled(
+                 &[
+                     0x00, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+@@ -356,12 +357,12 @@
+                 true,
+                 is_progressive
+             )
+-            .unwrap()
++            .unwrap())
+         );
+     }
+     if ac_huffman_tables[0].is_none() {
+         // Table K.5
+-        ac_huffman_tables[0] = Some(
++        ac_huffman_tables[0] = Some(Box::new(
+             HuffmanTable::new_unfilled(
+                 &[
+                     0x00, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04,
+@@ -385,12 +386,12 @@
+                 false,
+                 is_progressive
+             )
+-            .unwrap()
++            .unwrap())
+         );
+     }
+     if ac_huffman_tables[1].is_none() {
+         // Table K.6
+-        ac_huffman_tables[1] = Some(
++        ac_huffman_tables[1] = Some(Box::new(
+             HuffmanTable::new_unfilled(
+                 &[
+                     0x00, 0x00, 0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04,
+@@ -414,7 +415,7 @@
+                 false,
+                 is_progressive
+             )
+-            .unwrap()
++            .unwrap())
+         );
+     }
+ }
+--- a/zune-jpeg/Cargo.toml	2006-07-23 20:21:28.000000000 -0500
++++ b/zune-jpeg/Cargo.toml	2026-12-14 17:44:13.606799229 -0600
+@@ -66,3 +66,7 @@
+ level = "warn"
+ priority = 0
+ check-cfg = ["cfg(fuzzing)"]
++
++# Inkfall: the crate-level #![macro_use] warns when built as a path dependency.
++[lints.rust]
++unused_attributes = "allow"

@@ -106,7 +106,13 @@ pub struct Geometry {
     pub px: u16,
     /// Hyphenate justified text (when the book's language has patterns).
     pub hyphenate: bool,
+    /// Baseline-to-baseline distance of body text, in percent of its size
+    /// (see [`NORMAL_LEADING`]). Paragraph gaps follow it.
+    pub leading: u16,
 }
+
+/// The reader's default line spacing, in percent of the font size.
+pub const NORMAL_LEADING: u16 = 145;
 
 /// Widest word gap justification may make, as a fraction of the font size
 /// (1 em, as in print). Lines that would need more are set ragged.
@@ -114,8 +120,8 @@ pub fn max_gap(px: u16) -> i32 {
     px as i32
 }
 
-fn leading(px: u16) -> i32 {
-    px as i32 * 145 / 100
+fn leading(px: u16, percent: u16) -> i32 {
+    px as i32 * percent as i32 / 100
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -215,7 +221,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                 if let Some(l) = out.get_mut(start) {
                     // A heading in parts ("Chapter 1" / its title) stays together.
                     let after_heading = matches!(prev, Some(Kind::Heading(_)));
-                    l.gap_before = if first || after_heading { 0 } else { r.gap.unwrap_or(leading(body)) };
+                    l.gap_before = if first || after_heading { 0 } else { r.gap.unwrap_or(leading(body, g.leading)) };
                     l.page_break_before = *level <= 2 && !matches!(prev, Some(Kind::Heading(_)));
                 }
                 for l in &mut out[start..] {
@@ -223,7 +229,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                 }
                 // A little air between a heading and the text after it.
                 if let Some(l) = out.last_mut() {
-                    l.height += leading(body) / 2;
+                    l.height += leading(body, g.leading) / 2;
                 }
             }
             Kind::Para | Kind::Quote => {
@@ -248,7 +254,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                 let default_gap = match () {
                     _ if b.css.marker.is_some() => em / 4,
                     _ if unstyled => em / 2,
-                    _ if b.kind == Kind::Quote && !after_para => leading(body) / 2,
+                    _ if b.kind == Kind::Quote && !after_para => leading(body, g.leading) / 2,
                     _ => 0,
                 };
                 if let Some(l) = out.get_mut(start) {
@@ -261,7 +267,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                     l.gap_before = if first { 0 } else { r.gap.unwrap_or(0) };
                 }
             }
-            Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, body, g.width, leading(body) / 2)),
+            Kind::Break => out.push(fixed_line(bi, "*     *     *", Style::default(), faces, g, body, leading(body, g.leading) / 2)),
             Kind::Image(path) => match image_size(path) {
                 Some((w, h)) => {
                     let w = (w as i32).min(g.width);
@@ -270,7 +276,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                         px: body,
                         ascent: 0,
                         height: h as i32,
-                        gap_before: if first { 0 } else { leading(body) / 2 },
+                        gap_before: if first { 0 } else { leading(body, g.leading) / 2 },
                         page_break_before: false,
                         keep_with_next: false,
                         pieces: Vec::new(),
@@ -280,7 +286,7 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
                         image: Some((((g.width - w) / 2) as i16, w as u16)),
                     });
                 }
-                None => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, body, g.width, leading(body) / 2)),
+                None => out.push(fixed_line(bi, "[illustration]", Style { italic: true, ..Style::default() }, faces, g, body, leading(body, g.leading) / 2)),
             },
         }
         if b.css.break_before
@@ -332,14 +338,15 @@ pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image
     out
 }
 
-fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces, px: u16, width: i32, gap: i32) -> TLine {
+fn fixed_line(block: usize, text: &'static str, style: Style, faces: &impl Faces, g: &Geometry, px: u16, gap: i32) -> TLine {
+    let width = g.width;
     let f = faces.face(style);
     let w = f.measure(text, px);
     TLine {
         block,
         px,
         ascent: f.vertical_metrics(px).0,
-        height: leading(px),
+        height: leading(px, g.leading),
         gap_before: gap,
         page_break_before: false,
         keep_with_next: false,
@@ -399,7 +406,7 @@ fn set_block<'t>(
     let space = regular.measure(" ", span_px(px, main));
     let ascent = regular.vertical_metrics(span_px(px, main)).0;
     // Code is set tighter than prose, as books do (about 1.25 lines).
-    let line_h = if b.kind == Kind::Pre { px as i32 * 5 / 4 } else { leading(px) };
+    let line_h = if b.kind == Kind::Pre { px as i32 * 5 / 4 } else { leading(px, g.leading) };
     let hyph = if g.hyphenate && align == Align::Justify { faces.hyphenator() } else { None };
     let mut offset = 0;
     for (si, seg) in b.text.split('\n').enumerate() {
@@ -674,7 +681,7 @@ mod tests {
     fn justifies_to_the_column_and_styles_pieces() {
         let f = faces();
         let ch = chapter(&alloc::format!("<p>{}<i>whale</i>, the end.</p>", "word ".repeat(40)));
-        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         assert!(lines.len() > 2);
         // A justified middle line ends at the right edge (within rounding).
         let mid = &lines[1];
@@ -691,7 +698,7 @@ mod tests {
     fn headings_center_break_pages_and_skip_indent() {
         let f = faces();
         let ch = chapter("<p>Before.</p><p>Second para.</p><h2>CHAPTER 2</h2><p>After.</p><hr/><p>Scene.</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         let first_x = |block: usize| lines.iter().find(|l| l.block == block).unwrap().pieces[0].x;
         assert_eq!(first_x(0), 0, "first paragraph: no indent");
         assert_eq!(first_x(1), 30, "following paragraph: the CSS indent");
@@ -713,7 +720,7 @@ mod tests {
         let html = "<body><p>Lead.</p><p>Second.</p><p class='hang'>Hanging indent paragraph that wraps onto more lines than one.</p>\
                     <p class='r'>Right.</p><p class='c'>Centred.</p><p class='big'>Big.</p><p class='brk'>New page.</p></body>";
         let ch = Chapter::parse_styled(html, "", &css);
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         let of = |block: usize| lines.iter().filter(move |l| l.block == block);
         let x = |block: usize, n: usize| of(block).nth(n).unwrap().pieces[0].x as i32;
         assert_eq!(x(0, 0), 0, "no indent after the start, even with CSS asking");
@@ -737,7 +744,7 @@ mod tests {
                     <pre>/very/long/path/that/cannot/possibly/fit/on/one/line/of/text</pre>\
                     <ul><li>Item</li></ul><div class='sb'><p>Boxed text.</p><p>More.</p></div></body>";
         let ch = Chapter::parse_styled(html, "", &css);
-        let g = Geometry { width: 300, px: 20, hyphenate: false };
+        let g = Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING };
         let lines = typeset(&ch, &f, &g);
         let of = |b: usize| lines.iter().filter(move |l| l.block == b);
         // Unstyled paragraphs: no indent, a gap.
@@ -773,7 +780,7 @@ mod tests {
         let f = Hyph(Font::from_bytes(TEST_FONT).unwrap(), crate::hyphen::Hyphenator::english());
         let ch = Chapter::parse("<body><p>Set the <code>configuration</code> configuration configuration configuration value now please.</p></body>", "");
         for width in 120..260 {
-            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: true });
+            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: true, leading: NORMAL_LEADING });
             for l in &lines {
                 if let Some(Piece { source: Source::Fixed("-"), .. }) = l.pieces.last() {
                     let before = &l.pieces[l.pieces.len() - 2];
@@ -787,7 +794,7 @@ mod tests {
     fn pages_fill_and_keep_headings_with_text() {
         let f = faces();
         let html = alloc::format!("{}<h3>Section</h3><p>Text after the heading.</p>", "<p>Line.</p>".repeat(20));
-        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20, hyphenate: false });
+        let lines = typeset(&chapter(&html), &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         let h = lines[0].height;
         // Room for exactly 21 lines: the heading would be last on page 1, so it moves.
         let pages = paginate(&lines, h * 21 + 5);
@@ -802,7 +809,7 @@ mod tests {
         // "and formats:" then a word too long to join them: justifying would
         // leave a huge gap, so the line is set ragged instead.
         let ch = chapter("<p>Other information and formats: www.gutenberg.org/ebooks/2701/extra/long/path</p>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         let space = f.0.measure(" ", 20);
         let first = &lines[0];
         let gaps: Vec<i32> = first.pieces.windows(2).map(|w| w[1].x as i32 - w[0].x as i32 - f.0.measure(first.text(&w[0], &ch), 20)).collect();
@@ -815,16 +822,16 @@ mod tests {
         let html = "<p>The circumnavigation of extraordinary oceans demonstrated unquestionable determination, \
                     notwithstanding considerable uncertainty regarding navigational responsibilities.</p>";
         let ch = chapter(html);
-        let on = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: true });
+        let on = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: true, leading: NORMAL_LEADING });
         let t = texts(&on, &ch);
         let hyphenated: alloc::vec::Vec<_> = t.iter().filter(|l| l.ends_with("|-")).collect();
         assert!(!hyphenated.is_empty(), "{t:#?}");
         // Every line except the last fills the column: hyphenation evens the spacing.
-        let off = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: false });
+        let off = typeset(&ch, &f, &Geometry { width: 260, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         assert!(texts(&off, &ch).iter().all(|l| !l.ends_with("|-")), "no hyphens when off");
         // Headings are never hyphenated (they are centred, not justified).
         let h = chapter("<h1>Circumnavigational responsibilities</h1>");
-        let ht = texts(&typeset(&h, &f, &Geometry { width: 200, px: 20, hyphenate: true }), &h);
+        let ht = texts(&typeset(&h, &f, &Geometry { width: 200, px: 20, hyphenate: true, leading: NORMAL_LEADING }), &h);
         assert!(ht.iter().all(|l| !l.ends_with("|-")), "{ht:?}");
     }
 
@@ -833,7 +840,7 @@ mod tests {
         let f = faces();
         let ch = chapter("<p>aaaa bbbb cccc whale\u{ad}bone sperm-whale ddd&#8212;eee</p>");
         // Narrow enough that every break opportunity is needed.
-        let lines = typeset(&ch, &f, &Geometry { width: 60, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 60, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         let t = texts(&lines, &ch).join(" / ");
         assert!(!t.contains('\u{ad}'), "soft hyphens are never drawn: {t}");
         assert!(t.contains("whale|-"), "a soft hyphen breaks with a visible hyphen: {t}");
@@ -844,7 +851,7 @@ mod tests {
     fn line_breaks_and_quotes() {
         let f = faces();
         let ch = chapter("<blockquote><p>one<br/>two</p></blockquote>");
-        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false });
+        let lines = typeset(&ch, &f, &Geometry { width: 400, px: 20, hyphenate: false, leading: NORMAL_LEADING });
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].pieces[0].x, 20, "quotes are inset by 1em");
         assert_eq!(lines[1].text(&lines[1].pieces[0], &ch), "two");

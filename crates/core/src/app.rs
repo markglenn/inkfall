@@ -19,7 +19,9 @@ use crate::{
     hyphen::Hyphenator,
     input::Event,
     library::{self, BookInfo, Kind},
+    image::Gray,
     reader::{self, EpubReader, PageBox, PageCounts, Position},
+    settings::{Setting, Settings},
     storage::Storage,
     text::{self, Layout, Line},
     typeset::Faces,
@@ -44,6 +46,28 @@ pub struct Fonts {
     pub mono_bold: Option<Font>,
     /// Interface icons (Lucide). Without them, icons are left out.
     pub icons: Option<Font>,
+}
+
+/// Glyph images kept in memory, all faces together: what a few screens
+/// draw. Sizes drawn longest ago are dropped past it (and read again from the
+/// card if drawn again). Metrics are kept regardless.
+pub const GLYPH_BUDGET: usize = 256 * 1024;
+
+impl Fonts {
+    /// Every face present.
+    pub fn all(&self) -> impl Iterator<Item = &Font> {
+        [Some(&self.ui), Some(&self.ui_bold), Some(&self.reader)]
+            .into_iter()
+            .chain([&self.reader_bold, &self.reader_italic, &self.reader_bold_italic, &self.mono, &self.mono_bold, &self.icons].map(Option::as_ref))
+            .flatten()
+    }
+
+    /// Drop glyph images past `budget` bytes (see [`crate::bitfont::trim`]).
+    /// Returns the bytes dropped.
+    pub fn trim(&self, budget: usize) -> usize {
+        let faces: Vec<_> = self.all().filter_map(Font::bitmap).collect();
+        crate::bitfont::trim(&faces, budget)
+    }
 }
 
 impl Faces for Fonts {
@@ -119,25 +143,42 @@ impl Tab {
     }
 }
 
-// Reader geometry.
-const READER_PX: u16 = 24;
-const READER_LEADING: i32 = 35; // baseline-to-baseline, ~1.45 em
-const READER_SIDE: i32 = 28;
+// Reader geometry; size, margins and spacing come from the settings.
 const READER_TOP: i32 = 30;
 const FOOTER_H: i32 = 64;
 
-const READER_WIDTH: i32 = WIDTH as i32 - 2 * READER_SIDE;
-pub const ROWS: usize = ((HEIGHT as i32 - READER_TOP - FOOTER_H) / READER_LEADING) as usize;
+/// The text page for `s`: EPUBs and plain text alike.
+fn page_box(s: &Settings) -> PageBox {
+    let margin = s.margin as i32;
+    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - FOOTER_H, px: s.font_px, leading: s.leading }
+}
 
-/// Text page box for EPUBs: the same margins as plain text.
-const EPUB_BOX: PageBox =
-    PageBox { left: READER_SIDE, top: READER_TOP, width: READER_WIDTH, height: HEIGHT as i32 - READER_TOP - FOOTER_H, px: READER_PX };
+/// Plain text's baseline-to-baseline distance (rounded: 35 at 24 px, 145%).
+fn text_leading(b: &PageBox) -> i32 {
+    (b.px as i32 * b.leading as i32 + 50) / 100
+}
+
+/// Lines of plain text a page holds.
+fn text_rows(b: &PageBox) -> usize {
+    (b.height / text_leading(b)).max(1) as usize
+}
+
+/// Where the favourite books are listed (file names, one a line).
+const FAVORITES: &str = "favorites";
+/// The book last opened (its file name): the sleep screen's cover.
+const RECENT: &str = "recent";
 
 enum Screen<F> {
     Library { selected: usize },
-    Detail { book: usize },
+    /// `favorite`: the Favorites button has the focus, not Read.
+    Detail { book: usize, favorite: bool },
     Reader { book: usize, body: String, lines: Vec<Line>, page: usize },
     Epub { book: usize, reader: alloc::boxed::Box<EpubReader<F>> },
+    /// `selected`: the setting with the focus. `library`: the book selected
+    /// in the library, to return to.
+    Settings { selected: usize, library: usize, before: Settings },
+    /// Asleep, showing `book`'s cover; any event wakes to `back`.
+    Sleep { book: Option<usize>, back: alloc::boxed::Box<Screen<F>> },
 }
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
@@ -288,12 +329,24 @@ pub struct App<S: Storage> {
     tab: Tab,
     /// Battery charge in percent, if known.
     battery: Option<u8>,
+    settings: Settings,
+    /// Favourite books, by file.
+    favorites: BTreeSet<String>,
+    /// The book last opened, by file.
+    recent: Option<String>,
+    /// The sleep screen's cover, full screen.
+    sleep_cover: Option<Gray>,
 }
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
         let books = library::scan(&mut storage);
-        let layout = layout_fingerprint(&fonts);
+        let settings = storage.read_cache(Settings::FILE).map(|d| Settings::decode(&d)).unwrap_or_default();
+        let layout = layout_fingerprint(&fonts, &page_box(&settings));
+        // Book text is most of what's drawn: its glyphs get the fast memory.
+        for f in [Some(&fonts.reader), fonts.reader_bold.as_ref(), fonts.reader_italic.as_ref(), fonts.reader_bold_italic.as_ref()].into_iter().flatten() {
+            f.prefer_fast_memory();
+        }
         let fonts = Rc::new(fonts);
         // Screens from the card replace the built-in ones, if they load.
         let ui = storage
@@ -301,27 +354,16 @@ impl<S: Storage> App<S> {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|src| Ui::load(fonts.clone(), &src, UI_OVERRIDE, Origin::Card).ok())
             .map_or_else(|| Ui::builtin(fonts.clone()), Ok);
-        let mut pages = BTreeMap::new();
-        let mut queue = VecDeque::new();
         let mut progress = BTreeMap::new();
-        for (i, b) in books.iter().enumerate() {
+        for b in &books {
             if let Some(p) = storage.read_cache(&cache::key(&b.file, "read")).and_then(|d| Progress::decode(&d)) {
                 progress.insert(b.file.clone(), p);
             }
-            if b.kind != Kind::Epub || b.problem.is_some() {
-                continue;
-            }
-            let cached = storage
-                .stamp(&b.file)
-                .and_then(|st| Some((st, storage.read_cache(&cache::key(&b.file, "pages"))?)))
-                .and_then(|(st, data)| cache::read_pages(&data, st, layout));
-            match cached {
-                Some(c) => {
-                    pages.insert(b.file.clone(), c);
-                }
-                None => queue.push_back(i),
-            }
         }
+        let (pages, queue) = load_page_counts(&mut storage, &books, layout);
+        let mut lines = |key| storage.read_cache(key).map(|d| String::from_utf8_lossy(&d).lines().map(String::from).collect::<Vec<_>>());
+        let favorites = lines(FAVORITES).unwrap_or_default().into_iter().filter(|f| books.iter().any(|b| &b.file == f)).collect();
+        let recent = lines(RECENT).and_then(|l| l.into_iter().next()).filter(|f| books.iter().any(|b| &b.file == f));
         let speed = storage.read_cache(Speed::FILE).and_then(|d| Speed::decode(&d)).unwrap_or_default();
         Self {
             storage,
@@ -330,7 +372,7 @@ impl<S: Storage> App<S> {
             hyph: Hyphenator::english(),
             books,
             screen: Screen::Library { selected: 0 },
-            policy: RefreshPolicy::new(10),
+            policy: RefreshPolicy::new(settings.full_every),
             speed,
             shown_speed: speed,
             progress,
@@ -344,6 +386,10 @@ impl<S: Storage> App<S> {
             ahead: None,
             tab: Tab::Library,
             battery: None,
+            settings,
+            favorites,
+            recent,
+            sleep_cover: None,
         }
     }
 
@@ -375,6 +421,7 @@ impl<S: Storage> App<S> {
         if let Some(f) = reader.next_footer() {
             self.render_footer(spare, &self.books[*book], reader, f);
         }
+        self.fonts.trim(GLYPH_BUDGET);
         self.ahead = Some(key);
         true
     }
@@ -415,7 +462,7 @@ impl<S: Storage> App<S> {
         let job = self.job.as_mut()?;
         let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
         if !job.counts.done(&job.epub) {
-            job.counts.add_document(&mut job.epub, &ts, EPUB_BOX);
+            job.counts.add_document(&mut job.epub, &ts, page_box(&self.settings));
             return None;
         }
         let job = self.job.take()?;
@@ -429,7 +476,7 @@ impl<S: Storage> App<S> {
                 self.ahead = None; // its footer had no page numbers
                 true
             }
-            Screen::Detail { book } => *book == job.book,
+            Screen::Detail { book, .. } => *book == job.book,
             _ => false,
         };
         self.pages.insert(file, job.counts);
@@ -465,7 +512,7 @@ impl<S: Storage> App<S> {
             .filter(|&i| match self.tab {
                 Tab::Library => true,
                 Tab::Reading => self.progress.get(&self.books[i].file).is_some_and(|p| p.percent < 100),
-                Tab::Favorites => false,
+                Tab::Favorites => self.favorites.contains(&self.books[i].file),
             })
             .collect()
     }
@@ -494,6 +541,9 @@ impl<S: Storage> App<S> {
                 let action = self.tap_action(x, y)?;
                 if let Some(tab) = action.strip_prefix("tab:") {
                     return self.switch_tab(Tab::from_name(tab)?, selected);
+                }
+                if action == "nav:settings" {
+                    return Some(self.go_settings(selected));
                 }
                 let i: usize = action.strip_prefix("book:")?.parse().ok()?;
                 if i >= self.books.len() {
@@ -530,22 +580,73 @@ impl<S: Storage> App<S> {
 
     /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
+        if ev == Event::Sleep {
+            return self.sleep();
+        }
         let requested = match &mut self.screen {
+            Screen::Sleep { .. } => {
+                // Any event wakes, to the screen as it was.
+                let Screen::Sleep { back, .. } = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 }) else { unreachable!() };
+                self.screen = *back;
+                self.sleep_cover = None;
+                self.ahead = None;
+                return Some(self.policy.decide(RefreshMode::Full));
+            }
             Screen::Library { selected } => {
                 let s = *selected;
                 self.library_event(ev, s)?
             }
-            Screen::Detail { book } => {
-                let b = *book;
+            Screen::Detail { book, favorite } => {
+                let (b, fav) = (*book, *favorite);
+                let can_read = self.books[b].problem.is_none();
                 match ev {
                     Event::Home => self.go_library(b),
+                    // The buttons move the focus between Read and Favorites.
+                    Event::Prev | Event::Next if can_read => {
+                        self.screen = Screen::Detail { book: b, favorite: !fav };
+                        RefreshMode::Fast
+                    }
+                    Event::Power if fav || !can_read => self.toggle_favorite(b),
                     Event::Power => self.open_epub(b)?,
                     Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                         "back" => self.go_library(b),
                         "read" => self.open_epub(b)?,
+                        "favorite" => self.toggle_favorite(b),
                         _ => return None,
                     },
                     _ => return None,
+                }
+            }
+            Screen::Settings { selected, .. } => {
+                let sel = *selected;
+                let n = Setting::ALL.len();
+                match ev {
+                    Event::Home => self.leave_settings(),
+                    Event::Next => self.focus_setting((sel + 1) % n),
+                    Event::Prev => self.focus_setting((sel + n - 1) % n),
+                    Event::Power => {
+                        self.settings.cycle(Setting::ALL[sel]);
+                        self.settings_changed()
+                    }
+                    Event::Tap { x, y } => {
+                        let action = self.tap_action(x, y)?;
+                        if action == "back" {
+                            self.leave_settings()
+                        } else {
+                            let (key, step) = action.strip_prefix("set:")?.split_once(':')?;
+                            let s = Setting::from_key(key)?;
+                            let i = Setting::ALL.iter().position(|&x| x == s)?;
+                            let changed = self.settings.step(s, step.parse().ok()?);
+                            if let Screen::Settings { selected, .. } = &mut self.screen {
+                                *selected = i;
+                            }
+                            if !changed && i == sel {
+                                return None;
+                            }
+                            self.settings_changed()
+                        }
+                    }
+                    Event::Sleep => unreachable!("handled above"),
                 }
             }
             Screen::Epub { book, reader } => {
@@ -553,6 +654,7 @@ impl<S: Storage> App<S> {
                     Event::Next => true,
                     Event::Prev => false,
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
+                    Event::Sleep => unreachable!("handled above"),
                     Event::Home | Event::Power => {
                         let b = *book;
                         self.note_progress();
@@ -586,12 +688,13 @@ impl<S: Storage> App<S> {
                 RefreshMode::Fast
             }
             Screen::Reader { book, lines, page, .. } => {
-                let pages = page_count(lines.len());
+                let pages = page_count(lines.len(), text_rows(&page_box(&self.settings)));
                 let forward = match ev {
                     Event::Next => true,
                     Event::Prev => false,
                     // Tap zones: left third back, rest forward.
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
+                    Event::Sleep => unreachable!("handled above"),
                     Event::Home | Event::Power => {
                         let b = *book;
                         self.note_progress();
@@ -617,7 +720,7 @@ impl<S: Storage> App<S> {
         match &self.screen {
             Screen::Epub { book, reader } => Some((*book, Progress { spot: Spot::Epub(reader.position()), percent: reader.percent(), page: reader.page_number() })),
             Screen::Reader { book, lines, page, .. } => {
-                let pages = page_count(lines.len());
+                let pages = page_count(lines.len(), text_rows(&page_box(&self.settings)));
                 Some((*book, Progress { spot: Spot::Page(*page), percent: percent(*page, pages) as u8, page: Some((page + 1, pages)) }))
             }
             _ => None,
@@ -650,8 +753,108 @@ impl<S: Storage> App<S> {
     }
 
     fn go_detail(&mut self, book: usize) -> RefreshMode {
-        self.screen = Screen::Detail { book };
+        self.screen = Screen::Detail { book, favorite: false };
         RefreshMode::Full
+    }
+
+    /// Add the book to the favourites, or take it off; saved at once.
+    fn toggle_favorite(&mut self, book: usize) -> RefreshMode {
+        let file = &self.books[book].file;
+        if !self.favorites.remove(file) {
+            self.favorites.insert(file.clone());
+        }
+        let list: Vec<&str> = self.favorites.iter().map(String::as_str).collect();
+        self.storage.write_cache(FAVORITES, list.join("\n").as_bytes());
+        RefreshMode::Fast
+    }
+
+    /// Remember the book being opened, for the sleep screen.
+    fn set_recent(&mut self, book: usize) {
+        let file = &self.books[book].file;
+        if self.recent.as_ref() != Some(file) {
+            self.recent = Some(file.clone());
+            self.storage.write_cache(RECENT, file.as_bytes());
+        }
+    }
+
+    fn go_settings(&mut self, library: usize) -> RefreshMode {
+        self.screen = Screen::Settings { selected: 0, library, before: self.settings };
+        RefreshMode::Full
+    }
+
+    fn focus_setting(&mut self, i: usize) -> RefreshMode {
+        if let Screen::Settings { selected, .. } = &mut self.screen {
+            *selected = i;
+        }
+        RefreshMode::Fast
+    }
+
+    /// A setting changed: the refresh interval applies at once, the rest when
+    /// the screen is left.
+    fn settings_changed(&mut self) -> RefreshMode {
+        self.policy.full_every = self.settings.full_every;
+        RefreshMode::Fast
+    }
+
+    /// Back to the library, saving the settings. If the page changed shape,
+    /// page counts are looked up again for it (cached ones from an earlier
+    /// visit to the same settings are kept), and the rest recounted.
+    fn leave_settings(&mut self) -> RefreshMode {
+        let Screen::Settings { library, before, .. } = self.screen else { return RefreshMode::Full };
+        if self.settings != before {
+            self.storage.write_cache(Settings::FILE, &self.settings.encode());
+        }
+        let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
+        if layout != self.layout {
+            self.layout = layout;
+            self.job = None;
+            (self.pages, self.queue) = load_page_counts(&mut self.storage, &self.books, layout);
+        }
+        self.go_library(library)
+    }
+
+    /// Go to sleep: save where the reader is, and show the cover of the book
+    /// open or last opened (its title page if it has no cover).
+    fn sleep(&mut self) -> Option<RefreshMode> {
+        if matches!(self.screen, Screen::Sleep { .. }) {
+            return None;
+        }
+        self.note_progress();
+        self.save_progress();
+        let book = match &self.screen {
+            Screen::Detail { book, .. } | Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
+            _ => self.recent.as_ref().and_then(|f| self.books.iter().position(|b| &b.file == f)),
+        };
+        self.sleep_cover = book.and_then(|b| self.full_cover(b));
+        let back = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 });
+        self.screen = Screen::Sleep { book, back: alloc::boxed::Box::new(back) };
+        self.ahead = None;
+        Some(self.policy.decide(RefreshMode::Full))
+    }
+
+    /// A book's cover for the whole screen: filling it, cropped at the edges,
+    /// if its shape is close to the screen's; else fitted inside it.
+    fn full_cover(&mut self, book: usize) -> Option<Gray> {
+        let b = &self.books[book];
+        if b.kind != Kind::Epub || b.problem.is_some() {
+            return None;
+        }
+        let file = self.storage.open(&b.file)?;
+        let (bytes, media) = inkfall_epub::Book::open(file).ok()?.cover().ok()??;
+        if !matches!(media.as_str(), "image/jpeg" | "image/png") {
+            return None;
+        }
+        let (sw, sh) = Gray::size(&bytes)?;
+        let (w, h) = (WIDTH, HEIGHT);
+        // Scale to cover the screen; crop if that loses under 12% a side.
+        let scale = f32::max(w as f32 / sw as f32, h as f32 / sh as f32);
+        let (cw, ch) = ((sw as f32 * scale + 0.5) as u32, (sh as f32 * scale + 0.5) as u32);
+        if (cw - w.min(cw)) * 100 / cw.max(1) <= 24 && (ch - h.min(ch)) * 100 / ch.max(1) <= 24 {
+            let g = Gray::decode_resized(&bytes, cw.max(w), ch.max(h))?;
+            Some(g.crop((g.width - w) / 2, (g.height - h) / 2, w, h))
+        } else {
+            Gray::decode_fit(&bytes, w, h)
+        }
     }
 
     /// Start or continue reading an EPUB from its detail page.
@@ -665,7 +868,8 @@ impl<S: Storage> App<S> {
             Some(Progress { spot: Spot::Epub(p), .. }) => *p,
             _ => Position::default(),
         };
-        let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, EPUB_BOX);
+        let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, page_box(&self.settings));
+        self.set_recent(i);
         self.turned_at = self.now;
         self.shown_speed = self.speed;
         match self.pages.get(&self.books[i].file) {
@@ -682,8 +886,7 @@ impl<S: Storage> App<S> {
         match self.books[i].kind {
             Kind::Epub => {
                 self.prioritize(i);
-                self.screen = Screen::Detail { book: i };
-                Some(RefreshMode::Full)
+                Some(self.go_detail(i))
             }
             Kind::Text => self.open_text(i),
         }
@@ -692,15 +895,17 @@ impl<S: Storage> App<S> {
     fn open_text(&mut self, i: usize) -> Option<RefreshMode> {
         let file = self.books[i].file.clone();
         let bytes = self.storage.read(&file)?;
+        self.set_recent(i);
         let body = String::from_utf8_lossy(&bytes).into_owned();
         let font = &self.fonts.reader;
-        let layout = Layout { width: READER_WIDTH, indent: READER_PX as i32 * 3 / 2, space: font.measure(" ", READER_PX) };
-        let lines = layout.wrap(&body, |s| font.measure(s, READER_PX));
+        let pb = page_box(&self.settings);
+        let layout = Layout { width: pb.width, indent: pb.px as i32 * 3 / 2, space: font.measure(" ", pb.px) };
+        let lines = layout.wrap(&body, |s| font.measure(s, pb.px));
         let saved = match self.progress.get(&file) {
             Some(Progress { spot: Spot::Page(p), .. }) => *p,
             _ => 0,
         };
-        let page = saved.min(page_count(lines.len()) - 1);
+        let page = saved.min(page_count(lines.len(), text_rows(&pb)) - 1);
         self.screen = Screen::Reader { book: i, body, lines, page };
         Some(RefreshMode::Full)
     }
@@ -709,10 +914,13 @@ impl<S: Storage> App<S> {
         let _ = fb.clear(PAPER);
         match &self.screen {
             Screen::Library { selected } => self.draw_screen(fb, "library", self.library_state(*selected)),
-            Screen::Detail { book } => self.draw_screen(fb, "detail", self.detail_state(*book)),
+            Screen::Detail { book, favorite } => self.draw_screen(fb, "detail", self.detail_state(*book, *favorite)),
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
+            Screen::Settings { selected, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected)),
+            Screen::Sleep { book, .. } => self.draw_screen(fb, "sleep", self.sleep_state(*book)),
         }
+        self.fonts.trim(GLYPH_BUDGET);
     }
 
     /// Replace the screens with `source` (the simulator's hot reload). If it
@@ -730,7 +938,7 @@ impl<S: Storage> App<S> {
     }
 
     fn ctx(&self) -> Ctx<'_> {
-        Ctx { fonts: &self.fonts, books: &self.books }
+        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref() }
     }
 
     /// The script's tree for `name`, laid out on the whole screen. Screens
@@ -764,7 +972,8 @@ impl<S: Storage> App<S> {
     fn tap_action(&self, x: u16, y: u16) -> Option<String> {
         let tree = match &self.screen {
             Screen::Library { selected } => self.screen_tree("library", self.library_state(*selected)),
-            Screen::Detail { book } => self.screen_tree("detail", self.detail_state(*book)),
+            Screen::Detail { book, favorite } => self.screen_tree("detail", self.detail_state(*book, *favorite)),
+            Screen::Settings { selected, .. } => self.screen_tree("settings", self.settings_state(*selected)),
             _ => return None,
         };
         tree.ok()?.hit(x as i32, y as i32).map(String::from)
@@ -782,6 +991,7 @@ impl<S: Storage> App<S> {
             .set("kind", if b.kind == Kind::Text { "text" } else { "epub" })
             .set("chapters", b.chapters as Integer)
             .set("description", b.description.as_deref())
+            .set("favorite", self.favorites.contains(&b.file))
             .set("percent", self.progress.get(&b.file).map(|p| p.percent as Integer));
         t
     }
@@ -801,7 +1011,7 @@ impl<S: Storage> App<S> {
         t
     }
 
-    fn detail_state(&self, book: usize) -> Table {
+    fn detail_state(&self, book: usize, favorite: bool) -> Table {
         let file = &self.books[book].file;
         let progress = self.progress.get(file).map(|p| {
             let mut t = Table::new();
@@ -815,7 +1025,38 @@ impl<S: Storage> App<S> {
         t.set("book", self.book_state(book))
             .set("battery", self.battery.map(|b| b as Integer))
             .set("progress", progress)
+            .set("focus", if favorite { "favorite" } else { "read" })
             .set("total_pages", self.pages.get(file).map(|c| c.total() as Integer));
+        t
+    }
+
+    /// Each setting: its key, the value showing, whether it's at either end
+    /// of its options; the one with the focus; and the reading font's size,
+    /// margins and spacing for the sample.
+    fn settings_state(&self, selected: usize) -> Table {
+        let mut list = Table::new();
+        for (i, &s) in Setting::ALL.iter().enumerate() {
+            let at = self.settings.index(s);
+            let mut t = Table::new();
+            t.set("key", s.key())
+                .set("value", self.settings.label(s))
+                .set("first", at == 0)
+                .set("last", at + 1 == s.options().len())
+                .set("selected", i == selected);
+            list.push(t);
+        }
+        let mut t = Table::new();
+        t.set("settings", list)
+            .set("battery", self.battery.map(|b| b as Integer))
+            .set("font_size", self.settings.font_px as Integer)
+            .set("margin", self.settings.margin as Integer)
+            .set("line_spacing", self.settings.leading as Integer);
+        t
+    }
+
+    fn sleep_state(&self, book: Option<usize>) -> Table {
+        let mut t = Table::new();
+        t.set("book", book.map(|b| self.book_state(b))).set("cover", self.sleep_cover.is_some());
         t
     }
 
@@ -839,21 +1080,23 @@ impl<S: Storage> App<S> {
     }
 
     fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
+        let pb = page_box(&self.settings);
+        let rows = text_rows(&pb);
         let font = &self.fonts.reader;
-        let style = font.style(READER_PX);
-        let (ascent, _, _) = font.vertical_metrics(READER_PX);
-        let space = font.measure(" ", READER_PX);
-        let indent = READER_PX as i32 * 3 / 2;
+        let style = font.style(pb.px);
+        let (ascent, _, _) = font.vertical_metrics(pb.px);
+        let space = font.measure(" ", pb.px);
+        let indent = pb.px as i32 * 3 / 2;
 
-        for (row, ln) in lines.iter().skip(page * ROWS).take(ROWS).enumerate() {
-            let baseline = READER_TOP + ascent + row as i32 * READER_LEADING;
-            let x0 = READER_SIDE + if ln.indent { indent } else { 0 };
-            let avail = READER_SIDE + READER_WIDTH - x0;
+        for (row, ln) in lines.iter().skip(page * rows).take(rows).enumerate() {
+            let baseline = pb.top + ascent + row as i32 * text_leading(&pb);
+            let x0 = pb.left + if ln.indent { indent } else { 0 };
+            let avail = pb.left + pb.width - x0;
             let words: Vec<&str> = text::words(&body[ln.range.clone()]).map(|(_, w)| w).collect();
             let widths: Vec<i32> = words.iter().map(|w| style.measure(w)).collect();
             let natural: i32 = widths.iter().sum();
             let gaps = words.len() as i32 - 1;
-            let loose = gaps > 0 && avail - natural > crate::typeset::max_gap(READER_PX) * gaps;
+            let loose = gaps > 0 && avail - natural > crate::typeset::max_gap(pb.px) * gaps;
             let gap = if ln.justify && gaps > 0 && !loose { (avail - natural) as f32 / gaps as f32 } else { space as f32 };
             let mut x = x0 as f32;
             for (w, width) in words.iter().zip(&widths) {
@@ -862,7 +1105,7 @@ impl<S: Storage> App<S> {
             }
         }
 
-        let pages = page_count(lines.len());
+        let pages = page_count(lines.len(), rows);
         let mut t = Table::new();
         t.set("title", b.title.as_str())
             .set("page", page as Integer + 1)
@@ -887,13 +1130,35 @@ fn draw_error(fb: &mut Framebuffer, fonts: &Fonts, msg: &str) {
         t.wrap = true;
     }
     root.children.push(body);
-    let ctx = Ctx { fonts, books: &[] };
+    let ctx = Ctx { fonts, books: &[], full_cover: None };
     root.layout(&ctx, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
     root.draw(fb, &ctx);
 }
 
-fn page_count(lines: usize) -> usize {
-    lines.div_ceil(ROWS).max(1)
+fn page_count(lines: usize, rows: usize) -> usize {
+    lines.div_ceil(rows).max(1)
+}
+
+/// Page counts for every EPUB from the card's caches, where they match
+/// `layout`; the books without one, to count.
+fn load_page_counts<S: Storage>(storage: &mut S, books: &[BookInfo], layout: u64) -> (BTreeMap<String, PageCounts>, VecDeque<usize>) {
+    let (mut pages, mut queue) = (BTreeMap::new(), VecDeque::new());
+    for (i, b) in books.iter().enumerate() {
+        if b.kind != Kind::Epub || b.problem.is_some() {
+            continue;
+        }
+        let cached = storage
+            .stamp(&b.file)
+            .and_then(|st| Some((st, storage.read_cache(&cache::key(&b.file, "pages"))?)))
+            .and_then(|(st, data)| cache::read_pages(&data, st, layout));
+        match cached {
+            Some(c) => {
+                pages.insert(b.file.clone(), c);
+            }
+            None => queue.push_back(i),
+        }
+    }
+    (pages, queue)
 }
 
 /// Percent read when `page` (0-based) of `pages` is showing.
@@ -905,11 +1170,15 @@ fn percent(page: usize, pages: usize) -> usize {
 /// version, and the face each text style uses. Bitmap faces by the layout
 /// hash in their header (measuring would load every size of every face);
 /// outline faces by the widths and heights they give a sample.
-fn layout_fingerprint(fonts: &Fonts) -> u64 {
-    let b = EPUB_BOX;
+fn layout_fingerprint(fonts: &Fonts, b: &PageBox) -> u64 {
     let mut h = cache::Hash::default().u64(LAYOUT_VERSION);
     for v in [b.width, b.height, b.px as i32] {
         h = h.u64(v as u64);
+    }
+    // Only when it isn't the default, so caches made before it was a
+    // setting still match.
+    if b.leading != crate::typeset::NORMAL_LEADING {
+        h = h.u64(b.leading as u64);
     }
     const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 1234567890 — “Ahab!” fiﬂ";
     let families = [Family::Serif, Family::Sans, Family::Mono];
@@ -995,15 +1264,18 @@ mod tests {
                 ("reader-italic", f.reader_italic.as_ref()), ("reader-bold-italic", f.reader_bold_italic.as_ref()),
                 ("mono", f.mono.as_ref()), ("mono-bold", f.mono_bold.as_ref()), ("icons", f.icons.as_ref()),
             ];
-            let (mut n, mut bytes, mut detail) = (0, 0, String::new());
+            let (mut n, mut bytes, mut metrics, mut detail) = (0, 0, 0, String::new());
             for (name, face) in faces {
-                if let Some((sn, sb)) = face.and_then(|f| f.loaded()).filter(|l| l.0 > 0) {
+                let Some(b) = face.and_then(Font::bitmap) else { continue };
+                metrics += b.metrics_bytes();
+                let (sn, sb) = b.loaded();
+                if sn > 0 {
                     n += sn;
                     bytes += sb;
                     detail += &alloc::format!(" {name}:{sn}");
                 }
             }
-            std::eprintln!("{when}: {n} sizes, {} KB of {} KB ({detail} )", bytes / 1024, all / 1024);
+            std::eprintln!("{when}: images of {n} sizes, {} KB of {} KB ({detail} ); metrics {} KB", bytes / 1024, all / 1024, metrics / 1024);
         };
         report(&a, "boot");
         let mut fb = Framebuffer::new();
@@ -1024,7 +1296,7 @@ mod tests {
     }
 
     fn app() -> App<Mem> {
-        let long = "word ".repeat(40 * ROWS * 3); // several pages
+        let long = "word ".repeat(40 * text_rows(&page_box(&Settings::default())) * 3); // several pages
         App::new(
             mem(vec![
                 ("a.txt".to_owned(), b"short".to_vec()),
@@ -1116,7 +1388,7 @@ mod tests {
         assert!(b.problem.is_some());
         a.handle(Event::Prev); // wraps to the last row
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Full));
-        assert!(matches!(a.screen, Screen::Detail { book: 2 }));
+        assert!(matches!(a.screen, Screen::Detail { book: 2, .. }));
         a.render(&mut Framebuffer::new());
         assert_eq!(a.handle(Event::Tap { x: 30, y: 30 }), Some(RefreshMode::Full), "back link");
         assert!(matches!(a.screen, Screen::Library { selected: 2 }));
@@ -1155,6 +1427,108 @@ mod tests {
         a.handle(Event::Home);
         assert_eq!(a.tab, Tab::Library);
         assert!(matches!(a.screen, Screen::Library { selected: 1 }), "still the same book");
+    }
+
+    #[test]
+    fn favorites_toggle_list_and_survive_a_restart() {
+        let mut a = app();
+        // broken.epub: its detail page can't read, so Power is Favorites.
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Detail { book: 2, .. }));
+        assert_eq!(a.handle(Event::Next), None, "nothing to move the focus to");
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.handle(Event::Power), Some(RefreshMode::Fast));
+        assert!(a.favorites.contains("broken.epub"));
+        a.handle(Event::Home);
+        a.handle(Event::Home);
+        a.handle(Event::Home);
+        assert_eq!((a.tab, a.shelf()), (Tab::Favorites, alloc::vec![2]));
+        let mut a = restart(a);
+        assert!(a.favorites.contains("broken.epub"), "saved on the card");
+        // And off again, by a tap on the button.
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        let tree = a.screen_tree("detail", a.detail_state(2, false)).unwrap();
+        let at = find_tap(&tree, "favorite").expect("a Favorites button");
+        assert_eq!(a.handle(Event::Tap { x: at.0, y: at.1 }), Some(RefreshMode::Fast));
+        assert!(restart(a).favorites.is_empty());
+    }
+
+    /// The centre of the node whose tap is `tap`.
+    fn find_tap(n: &Node, tap: &str) -> Option<(u16, u16)> {
+        if n.tap.as_deref() == Some(tap) {
+            let c = n.rect.center();
+            return Some((c.x as u16, c.y as u16));
+        }
+        n.children.iter().find_map(|c| find_tap(c, tap))
+    }
+
+    #[test]
+    fn settings_change_the_page_and_are_kept() {
+        let mut a = app();
+        let pages = |a: &mut App<Mem>| {
+            a.screen = Screen::Library { selected: 1 };
+            a.handle(Event::Power);
+            let Screen::Reader { lines, .. } = &a.screen else { panic!("not reading") };
+            let n = page_count(lines.len(), text_rows(&page_box(&a.settings)));
+            a.handle(Event::Home);
+            n
+        };
+        let before = pages(&mut a);
+        // The bottom bar's Settings.
+        let tree = a.screen_tree("library", a.library_state(1)).unwrap();
+        let at = find_tap(&tree, "nav:settings").expect("a Settings button");
+        assert_eq!(a.handle(Event::Tap { x: at.0, y: at.1 }), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Settings { selected: 0, .. }));
+        a.render(&mut Framebuffer::new());
+        // Buttons: Power steps the focused setting (font size); Next moves on.
+        assert_eq!(a.handle(Event::Power), Some(RefreshMode::Fast));
+        assert_eq!(a.settings.font_px, 26);
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        assert_eq!((a.settings.full_every, a.policy.full_every), (20, 20), "refresh applies at once");
+        // A tap on +: line spacing.
+        let tree = a.screen_tree("settings", a.settings_state(3)).unwrap();
+        let at = find_tap(&tree, "set:line_spacing:+1").unwrap();
+        a.handle(Event::Tap { x: at.0, y: at.1 });
+        assert_eq!(a.settings.label(Setting::LineSpacing), "Relaxed");
+        assert!(matches!(a.screen, Screen::Settings { selected: 2, .. }), "the tapped one gets the focus");
+        let layout = a.layout;
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { selected: 1 }), "back where it was");
+        assert_ne!(a.layout, layout, "page counts are for the new page shape");
+        assert!(pages(&mut a) > before, "bigger, wider-spaced text takes more pages");
+        let a = restart(a);
+        assert_eq!((a.settings.font_px, a.settings.full_every), (26, 20), "saved on the card");
+        assert_eq!(a.policy.full_every, 20);
+    }
+
+    #[test]
+    fn sleep_shows_the_book_and_wakes_where_it_was() {
+        let mut a = app();
+        a.handle(Event::Next);
+        a.handle(Event::Power);
+        a.handle(Event::Next);
+        assert_eq!(a.handle(Event::Sleep), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Sleep { book: Some(1), .. }));
+        assert!(a.unsaved.is_empty(), "the position is saved before sleeping");
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        assert!(fb.as_bytes().iter().any(|b| *b != 0xFF), "its title page");
+        assert_eq!(a.handle(Event::Sleep), None, "already asleep");
+        // Any key wakes, without acting: still page 2.
+        assert_eq!(a.handle(Event::Next), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Reader { page: 1, .. }));
+        // From the library after a restart: the book last opened.
+        a.handle(Event::Home);
+        let mut a = restart(a);
+        a.handle(Event::Sleep);
+        assert!(matches!(a.screen, Screen::Sleep { book: Some(1), .. }));
     }
 
     #[test]

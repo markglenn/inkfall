@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/epub", "crates/fontgen", "crates/lua", "crates/sim"]
-exclude = ["firmware"]
+exclude = ["firmware", "vendor"]
 # firmware/ is deliberately NOT a member: it builds for xtensa-esp32s3-none-elf
 # with the Espressif toolchain (espup), while this workspace builds on stock Rust.
 
@@ -11,3 +11,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 embedded-graphics = "0.8"
+
+# zune-jpeg with its Huffman tables boxed (vendor/zune-jpeg, see
+# vendor/README.md): unpatched, decoding one cover took ~250 KB of stack.
+[patch.crates-io]
+zune-jpeg = { path = "vendor/zune-jpeg" }
