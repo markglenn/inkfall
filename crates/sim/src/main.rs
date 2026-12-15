@@ -15,7 +15,11 @@
 //!
 //! Window keys: Left/A = Prev button, Right/D/Space = Next button,
 //! Enter/P = Power, H/Backspace = Home pad, S = sleep (any key wakes),
-//! mouse click = touch, Esc/Q = quit.
+//! mouse click = touch, mouse drag = swipe (from the top edge down: the
+//! quick menu), Down/Up = swipe down from the top / up, Esc/Q = quit.
+//!
+//! The paper is tinted by the frontlight (brighter, warmer), roughly as
+//! it would look in a dim room.
 
 use std::{
     fs,
@@ -37,6 +41,7 @@ use inkfall_core::{
     app::App,
     display::{Framebuffer, HEIGHT, Panel, RefreshMode, WIDTH},
     input::Event,
+    settings::Frontlight,
 };
 
 mod host;
@@ -54,18 +59,38 @@ struct SimPanel {
     fast: u32,
     /// The display changed since the window last showed it.
     dirty: bool,
+    /// The frontlight, which tints the paper (window only: screenshots
+    /// show the page as printed).
+    light: Frontlight,
+    /// The last frame presented, to redraw it when the light changes.
+    last: Option<Box<Framebuffer>>,
 }
 
 impl SimPanel {
     fn blit(&mut self, fb: &Framebuffer, invert: bool) {
+        let light = if self.window.is_some() { self.light } else { Frontlight::default() };
+        let colors = [0, 1, 2, 3].map(|l| shade(l, light));
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
                 let mut level = if self.bw_only { if fb.is_ink(x, y) { 3 } else { 0 } } else { fb.level(x, y) };
                 if invert {
                     level = 3 - level;
                 }
-                let _ = Pixel(Point::new(x as i32, y as i32), shade(level)).draw(&mut self.display);
+                let _ = Pixel(Point::new(x as i32, y as i32), colors[level as usize]).draw(&mut self.display);
             }
+        }
+    }
+
+    /// Show the frontlight at `light`, redrawing the last frame if it changed.
+    fn set_light(&mut self, light: Frontlight) {
+        if light == self.light {
+            return;
+        }
+        self.light = light;
+        if let Some(fb) = self.last.take() {
+            self.blit(&fb, false);
+            self.last = Some(fb);
+            self.dirty = true;
         }
     }
 }
@@ -86,16 +111,27 @@ impl Panel for SimPanel {
         }
         self.blit(fb, false);
         self.dirty = true;
+        if self.window.is_some() {
+            let last = self.last.get_or_insert_with(|| Box::new(Framebuffer::new()));
+            (**last).clone_from(fb);
+        }
         Ok(())
     }
 }
 
-/// Ink level 0..=3 as a screen color, between e-paper white and ink.
-fn shade(level: u8) -> Rgb888 {
-    const PAPER: [u8; 3] = [0xEC, 0xE9, 0xE0];
-    const INK: [u8; 3] = [0x22, 0x22, 0x22];
-    let mix = |p: u8, i: u8| (p as i32 + (i as i32 - p as i32) * level as i32 / 3) as u8;
-    Rgb888::new(mix(PAPER[0], INK[0]), mix(PAPER[1], INK[1]), mix(PAPER[2], INK[2]))
+/// Ink level 0..=3 as a screen color, between e-paper white and ink. The
+/// frontlight lifts the paper: its cool LEDs toward white, its warm ones
+/// toward amber (in thousandths of full duty).
+fn shade(level: u8, light: Frontlight) -> Rgb888 {
+    const UNLIT: [f32; 3] = [0xEC as f32, 0xE9 as f32, 0xE0 as f32];
+    const COOL: [f32; 3] = [0x13 as f32, 0x16 as f32, 0x1F as f32];
+    const WARM: [f32; 3] = [0x13 as f32, 0x00 as f32, -0x40 as f32];
+    const INK: [f32; 3] = [0x22 as f32, 0x22 as f32, 0x22 as f32];
+    // Duty is roughly the square of what the eye sees.
+    let (c, w) = ((light.cool as f32 / 1000.0).sqrt(), (light.warm as f32 / 1000.0).sqrt());
+    let paper = [0, 1, 2].map(|i| (UNLIT[i] + COOL[i] * c + WARM[i] * w).clamp(0.0, 255.0));
+    let mix = |i: usize| (paper[i] + (INK[i] - paper[i]) * level as f32 / 3.0) as u8;
+    Rgb888::new(mix(0), mix(1), mix(2))
 }
 
 fn output_settings() -> OutputSettings {
@@ -109,15 +145,30 @@ fn parse_key(s: &str) -> Result<Event, String> {
         "power" => Event::Power,
         "home" => Event::Home,
         "sleep" => Event::Sleep,
-        _ => match s.strip_prefix("tap:").and_then(|r| r.split_once(':')) {
-            Some((x, y)) => Event::Tap {
-                x: x.parse().map_err(|_| format!("bad tap x in {s}"))?,
-                y: y.parse().map_err(|_| format!("bad tap y in {s}"))?,
-            },
-            None => return Err(format!("unknown key {s:?} (prev|next|power|home|sleep|tap:X:Y)")),
-        },
+        "pull" => PULL_DOWN,
+        "push" => PUSH_UP,
+        _ => {
+            let num = |v: &str| v.parse::<u16>().map_err(|_| format!("bad number in {s}"));
+            if let Some(r) = s.strip_prefix("tap:") {
+                let (x, y) = r.split_once(':').ok_or_else(|| format!("tap needs X:Y in {s}"))?;
+                Event::Tap { x: num(x)?, y: num(y)? }
+            } else if let Some(r) = s.strip_prefix("swipe:") {
+                let v: Vec<&str> = r.split(':').collect();
+                let [x0, y0, x1, y1] = v[..] else { return Err(format!("swipe needs X0:Y0:X1:Y1 in {s}")) };
+                Event::Swipe { x0: num(x0)?, y0: num(y0)?, x1: num(x1)?, y1: num(y1)? }
+            } else {
+                return Err(format!("unknown key {s:?} (prev|next|power|home|sleep|pull|push|tap:X:Y|swipe:X0:Y0:X1:Y1)"));
+            }
+        }
     })
 }
+
+/// A swipe down from the top edge, and back up: the quick menu.
+const PULL_DOWN: Event = Event::Swipe { x0: 240, y0: 4, x1: 240, y1: 360 };
+const PUSH_UP: Event = Event::Swipe { x0: 240, y0: 500, x1: 240, y1: 100 };
+
+/// A touch that moved this far (in pixels, either way) is a swipe.
+const SWIPE_MIN: i32 = 24;
 
 fn map_key(k: Keycode) -> Option<Event> {
     Some(match k {
@@ -126,6 +177,8 @@ fn map_key(k: Keycode) -> Option<Event> {
         Keycode::Return | Keycode::P => Event::Power,
         Keycode::H | Keycode::Backspace => Event::Home,
         Keycode::S => Event::Sleep,
+        Keycode::Down => PULL_DOWN,
+        Keycode::Up => PUSH_UP,
         _ => return None,
     })
 }
@@ -204,7 +257,10 @@ fn main() -> ExitCode {
         full: 0,
         fast: 0,
         dirty: true,
+        light: Frontlight::default(),
+        last: None,
     };
+    panel.set_light(app.frontlight());
 
     app.render(&mut fb);
     let _ = panel.present(&fb, RefreshMode::Full);
@@ -224,6 +280,7 @@ fn main() -> ExitCode {
             };
             let shown = t.elapsed();
             let _ = panel.present(fb, mode);
+            panel.set_light(app.frontlight());
             let t = Instant::now();
             app.tick(); // e.g. lay out the next document, if near the end of this one
             let ahead = app.draw_ahead(spare);
@@ -265,6 +322,8 @@ fn main() -> ExitCode {
     // sleeps, as the device will (it waits on its buttons instead).
     let mut shown_at = Instant::now();
     let mut checked_ui = Instant::now();
+    // Where the mouse went down: a tap if it comes up near there, else a swipe.
+    let mut pressed: Option<Point> = None;
     loop {
         let window = panel.window.as_mut().expect("window mode");
         if panel.dirty || shown_at.elapsed() >= Duration::from_secs(1) {
@@ -281,8 +340,20 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 SimulatorEvent::KeyDown { keycode, repeat: false, .. } => map_key(keycode),
-                SimulatorEvent::MouseButtonUp { point, .. } if point.x >= 0 && point.y >= 0 => {
-                    Some(Event::Tap { x: point.x as u16, y: point.y as u16 })
+                SimulatorEvent::MouseButtonDown { point, .. } => {
+                    pressed = Some(point);
+                    None
+                }
+                SimulatorEvent::MouseButtonUp { point, .. } => {
+                    let clamp = |p: Point| (p.x.clamp(0, WIDTH as i32 - 1) as u16, p.y.clamp(0, HEIGHT as i32 - 1) as u16);
+                    let (x1, y1) = clamp(point);
+                    match pressed.take() {
+                        Some(down) if (down - point).x.abs().max((down - point).y.abs()) >= SWIPE_MIN => {
+                            let (x0, y0) = clamp(down);
+                            Some(Event::Swipe { x0, y0, x1, y1 })
+                        }
+                        _ => Some(Event::Tap { x: x1, y: y1 }),
+                    }
                 }
                 _ => None,
             };

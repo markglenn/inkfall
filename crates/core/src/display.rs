@@ -53,6 +53,7 @@ pub trait Panel {
 /// A pixel's ink level runs 0 (paper) to 3 (black). `bw` holds bit 0 for
 /// levels 2-3 and bit 1 for 0-1 (the SSD1677/UC81xx convention, so it streams
 /// to controller RAM unchanged); `odd` holds bit 1 for levels 1 and 3.
+#[derive(Clone)]
 pub struct Framebuffer {
     bw: [u8; BUFFER_LEN],
     odd: [u8; BUFFER_LEN],

@@ -4,7 +4,9 @@
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>", "item:<menu item>",
---   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>".
+--   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>";
+--   the quick menu: "<brightness|warmth|font_size>:<+1|-1|step>", "light",
+--   "refresh", "settings", "sleep", "close".
 
 local SIDE = 24          -- left and right margin
 local VIEWER_BAR = 64    -- the image viewer's top bar (App's VIEWER_BAR)
@@ -547,6 +549,104 @@ function screens.note(s)
         },
       },
     },
+  }
+end
+
+-- Quick menu -----------------------------------------------------------------
+
+-- A small square button with an icon or a glyph; no frame at the end of
+-- its range.
+local function quick_step(content, tap, at_end)
+  return row{ width = 52, height = 48, radius = 10, border = at_end and 0 or 2,
+              justify = "center", align = "center", tap = not at_end and tap or nil,
+    content,
+  }
+end
+
+-- A level (brightness, warmth) as a bar of steps, each tapped to set it:
+-- filled up to the level, solid while the light is on, gray while off.
+local function level_bar(key, lv, on)
+  local bar = row{ grow = 1, height = 48, align = "center", gap = 3 }
+  for k = 1, lv.steps do
+    local filled = k <= lv.step
+    bar[#bar + 1] = row{ grow = 1, height = 48, align = "center", tap = key .. ":" .. k,
+      column{ grow = 1, height = filled and 14 or 4, radius = filled and 3 or 0,
+              fill = filled and (on and "ink" or "gray") or "gray" },
+    }
+  end
+  return bar
+end
+
+-- One level: its name and value above, then − bar +, framed when focused.
+local function level_row(s, key, label, glyph, less, more, sizes)
+  local lv, on = s[key], s.light
+  return column{ pad = { 2, 12 },
+    column{ border = s.focus == key and 3 or 0, radius = 12, pad = { 6, 10, 6, 10 }, gap = 2,
+      row{ height = 28, pad = { 0, 4 }, align = "center", gap = 10,
+        icon{ glyph, size = 24 },
+        text{ label, size = 22, grow = 1 },
+        text{ on and lv.value or "Off", font = "ui_bold", size = 22 },
+      },
+      row{ align = "center", gap = 12,
+        quick_step(icon{ less, size = sizes[1] }, key .. ":-1", lv.first),
+        level_bar(key, lv, on),
+        quick_step(icon{ more, size = sizes[2] }, key .. ":+1", lv.last),
+      },
+    },
+  }
+end
+
+-- A square button under the levels: an icon and a word; filled while
+-- its thing is on (the light), framed thick when focused.
+local function quick_button(s, key, glyph, label, on)
+  local focused = s.focus == key
+  return column{ grow = 1, height = 84, radius = 12, tap = key,
+                 fill = on and "ink" or nil, border = on and 0 or (focused and 3 or 2),
+                 justify = "center", align = "center", gap = 6,
+    icon{ glyph, size = 28, invert = on },
+    text{ label, size = 18, color = on and "paper" or "ink", font = focused and "ui_bold" or "ui" },
+  }
+end
+
+-- Pulled down from the top over the screen (a swipe down from the top
+-- edge): brightness, warmth, the font size, and buttons for the light, a
+-- full refresh, all settings and sleep. The screen below shows through
+-- under it; a tap there, a swipe up or Home puts it away.
+function screens.quick(s)
+  local fs = s.font_size
+  local sheet = column{ fill = "paper", pad = { 0, 0, 0, 0 },
+    row{ height = 52, pad = { 0, SIDE }, align = "center",
+      text{ "Quick settings", font = "ui_bold", size = 26 },
+      space{ grow = 1 },
+      status(s),
+    },
+    level_row(s, "brightness", "Brightness", "sun", "sun_dim", "sun", { 20, 28 }),
+    level_row(s, "warmth", "Warmth", "flame", "sun", "flame", { 24, 24 }),
+    row{ pad = { 2, 12 },
+      row{ grow = 1, height = 60, border = s.focus == "font_size" and 3 or 0, radius = 12,
+           pad = { 0, 10, 0, 14 }, align = "center", gap = 10,
+        icon{ "text", size = 24 },
+        text{ "Font size", size = 22, grow = 1 },
+        quick_step(text{ "A", size = 18 }, "font_size:-1", fs.first),
+        text{ fs.value, font = "ui_bold", size = 22, width = 44, align = "center" },
+        quick_step(text{ "A", font = "ui_bold", size = 28 }, "font_size:+1", fs.last),
+      },
+    },
+    row{ pad = { 8, SIDE, 0, SIDE }, gap = 12,
+      quick_button(s, "light", s.light and "light" or "light_off", s.light and "Light on" or "Light off", s.light),
+      quick_button(s, "refresh", "refresh", "Refresh"),
+      quick_button(s, "settings", "settings", "Settings"),
+      quick_button(s, "sleep", "moon", "Sleep"),
+    },
+    -- The grabber: a reminder that it slides back up.
+    row{ height = 30, justify = "center", align = "center", tap = "close",
+      column{ width = 56, height = 5, radius = 3, fill = "ink" },
+    },
+    rule{ height = 3 },
+  }
+  return column{
+    sheet,
+    space{ grow = 1, tap = "close" },
   }
 end
 

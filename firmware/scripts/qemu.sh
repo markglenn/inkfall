@@ -10,7 +10,8 @@
 # - card: sdcard/ (or $INKFALL_CARD) is compiled into the image at build time,
 #   minus .inkfall/ and files over 4 MB. Positions are kept in RAM only.
 # - buttons: keys typed in THIS terminal (not the window): a or Left = prev,
-#   d, Right or Space = next, Enter or p = power, h = home, s = sleep.
+#   d, Right or Space = next, Enter or p = power, h = home, s = sleep,
+#   Down/Up = swipe down from the top (the quick menu) / back up.
 #
 # Timings in the log are QEMU's, not the device's: the order of magnitude only.
 # Ctrl-C quits.

@@ -1,5 +1,5 @@
 //! Reader settings: font size, margins, line spacing, what the footer
-//! shows and how often the panel does a full refresh. Saved on the card (`.inkfall/settings`) as
+//! shows, how often the panel does a full refresh, and the frontlight. Saved on the card (`.inkfall/settings`) as
 //! `key=value` lines, so a newer or older file still reads: unknown keys
 //! are skipped, and values snap to the nearest option.
 
@@ -15,10 +15,27 @@ pub enum Setting {
     LineSpacing,
     Footer,
     Refresh,
+    /// Frontlight brightness, while it's on.
+    Brightness,
+    /// How much of the frontlight is the warm LEDs.
+    Warmth,
+    /// The frontlight on (1) or off (0).
+    Light,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 5] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh];
+    pub const ALL: [Setting; 8] = [
+        Setting::FontSize,
+        Setting::Margins,
+        Setting::LineSpacing,
+        Setting::Footer,
+        Setting::Refresh,
+        Setting::Brightness,
+        Setting::Warmth,
+        Setting::Light,
+    ];
+    /// The ones the Settings screen lists; the light is in the quick menu.
+    pub const TEXT: [Setting; 5] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh];
 
     /// The name the UI scripts and the settings file use.
     pub fn key(self) -> &'static str {
@@ -28,6 +45,9 @@ impl Setting {
             Setting::LineSpacing => "line_spacing",
             Setting::Footer => "footer",
             Setting::Refresh => "refresh",
+            Setting::Brightness => "brightness",
+            Setting::Warmth => "warmth",
+            Setting::Light => "light",
         }
     }
 
@@ -48,13 +68,24 @@ impl Setting {
             Setting::Footer => &[(0, "Chapter"), (1, "Book"), (2, "Minimal"), (3, "Off")],
             // A full refresh (clears ghosting, flashes) every this many pages.
             Setting::Refresh => &[(1, "Each page"), (5, "5 pages"), (10, "10 pages"), (20, "20 pages")],
+            // Percent of full brightness: ten steps (off is `Light`).
+            Setting::Brightness => &[
+                (10, "10%"), (20, "20%"), (30, "30%"), (40, "40%"), (50, "50%"),
+                (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%"), (100, "100%"),
+            ],
+            // Percent of the light from the warm LEDs: eleven steps, cool to warm.
+            Setting::Warmth => &[
+                (0, "0%"), (10, "10%"), (20, "20%"), (30, "30%"), (40, "40%"), (50, "50%"),
+                (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%"), (100, "100%"),
+            ],
+            Setting::Light => &[(0, "Off"), (1, "On")],
         }
     }
 
     /// Whether it changes where pages break (and so the page counts). The
     /// footer does only when it's turned off or back on.
     pub fn changes_layout(self) -> bool {
-        self != Setting::Refresh
+        matches!(self, Setting::FontSize | Setting::Margins | Setting::LineSpacing | Setting::Footer)
     }
 }
 
@@ -95,12 +126,28 @@ pub struct Settings {
     pub footer: u16,
     /// Pages between full refreshes.
     pub full_every: u16,
+    /// Frontlight brightness in percent, while it's on.
+    pub brightness: u16,
+    /// Percent of the light from the warm LEDs.
+    pub warmth: u16,
+    /// The frontlight is on.
+    pub light: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10 }
+        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false }
     }
+}
+
+/// What the frontlight's two LED channels should be driven at, in
+/// thousandths of full duty (the stock firmware's PWM is 10-bit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frontlight {
+    /// The cool (white) LEDs, GPIO8.
+    pub cool: u16,
+    /// The warm LEDs, GPIO9.
+    pub warm: u16,
 }
 
 impl Settings {
@@ -113,6 +160,9 @@ impl Settings {
             Setting::LineSpacing => self.leading,
             Setting::Footer => self.footer,
             Setting::Refresh => self.full_every,
+            Setting::Brightness => self.brightness,
+            Setting::Warmth => self.warmth,
+            Setting::Light => self.light as u16,
         }
     }
 
@@ -125,6 +175,9 @@ impl Settings {
             Setting::LineSpacing => self.leading = v,
             Setting::Footer => self.footer = v,
             Setting::Refresh => self.full_every = v,
+            Setting::Brightness => self.brightness = v,
+            Setting::Warmth => self.warmth = v,
+            Setting::Light => self.light = v != 0,
         }
     }
 
@@ -147,6 +200,19 @@ impl Settings {
     pub fn cycle(&mut self, s: Setting) {
         let i = (self.index(s) + 1) % s.options().len();
         self.set(s, s.options()[i].0);
+    }
+
+    /// The frontlight's channels: off, or the brightness split between
+    /// cool and warm. Perceived brightness is roughly the square root of
+    /// the duty, so the steps follow a square law to look even.
+    pub fn frontlight(&self) -> Frontlight {
+        if !self.light {
+            return Frontlight::default();
+        }
+        let b = self.brightness.min(100) as u32;
+        let duty = b * b / 10; // 0..=1000
+        let warm = duty * self.warmth.min(100) as u32 / 100;
+        Frontlight { cool: (duty - warm) as u16, warm: warm as u16 }
     }
 
     pub fn footer(&self) -> Footer {
@@ -217,5 +283,23 @@ mod tests {
         assert_eq!(s.label(Setting::Margins), "Narrow");
         assert!(s.step(Setting::FontSize, -1));
         assert_eq!(s.font_px, 22);
+    }
+
+    #[test]
+    fn frontlight_mixes_cool_and_warm() {
+        let mut s = Settings::default();
+        assert_eq!(s.frontlight(), Frontlight::default(), "off by default");
+        s.light = true;
+        s.brightness = 100;
+        s.warmth = 0;
+        assert_eq!(s.frontlight(), Frontlight { cool: 1000, warm: 0 });
+        s.warmth = 100;
+        assert_eq!(s.frontlight(), Frontlight { cool: 0, warm: 1000 });
+        s.brightness = 50;
+        s.warmth = 30;
+        assert_eq!(s.frontlight(), Frontlight { cool: 175, warm: 75 }, "a quarter of the duty at half brightness");
+        // Saved and read back with the rest.
+        assert_eq!(Settings::decode(&s.encode()), s);
+        assert!(!Setting::Brightness.changes_layout() && !Setting::Light.changes_layout());
     }
 }

@@ -248,6 +248,36 @@ change the text without leaving the book.
 - **Done when:** from any page, the contents can be opened, a chapter
   chosen, and the text size changed without losing the place.
 
+### 5c. Quick menu (done)
+
+A swipe down from the top edge (`Event::Swipe` starting in the top 64 px,
+mostly downwards; `Event::pulls_down`) pulls a sheet over the top half of
+any screen but sleep (`Screen::Quick`, `screens.quick`). The screen below
+still shows under it; a tap there, a swipe up, or Home puts it away.
+- Brightness (10-100%, ten steps) and warmth (0-100%, eleven) as bars of
+  steps, each tapped to set it, with − and + at the ends; changing either
+  turns the light on. Font size steps with A / **A**, and the book
+  underneath is laid out again at the same place while the menu is still
+  open (menus over the book are closed; under Settings, leaving Settings
+  does it). Buttons: Light on/off (keeps the level), Refresh (put away with
+  a full refresh, for ghosting), Settings (from a book, back to the book
+  after), Sleep. Prev/Next move a focus frame, Power steps the focused
+  level round or presses the button.
+- The light is three new settings (`brightness`, `warmth`, `light`), saved
+  with the rest when the menu closes, and not on the Settings screen
+  (`Setting::TEXT`). `App::frontlight()` gives the two LED channels'
+  duty in thousandths (cool GPIO8, warm GPIO9): brightness on a square
+  law, split by warmth; off while asleep. The simulator tints its paper
+  with it (window only; screenshots show the page as printed).
+- Simulator: a mouse drag is a swipe; Down/Up arrows (sim and QEMU) and
+  `--keys pull|push|swipe:X0:Y0:X1:Y1` stand in for the gestures.
+- Icons added: sun, sun-dim, flame, refresh-cw, moon, lightbulb,
+  lightbulb-off (Lucide).
+- Device (step 8): the GT911 driver must report a moved touch as a
+  `Swipe` (down and up points) rather than a tap, and the runner drives
+  the two PWM channels (25 kHz, 10-bit) from `App::frontlight()` after
+  each event.
+
 ### 6. Typography details (widows, orphans, line-start punctuation, small caps and ligatures done)
 - Inline images: JPEG and PNG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG too. Still open: GIF (a placeholder for now).
 - Ligatures: done, as CrossPoint does them. `.ifnt` v4 adds a file-level
@@ -431,7 +461,9 @@ First run (December 2026):
 Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - Device drivers so the real build runs `App`: the panel (SSD1677, UC8179,
   UC8279, picked at boot), the SDMMC card, buttons, GT911 touch (and its Home
-  key), the fuel gauge and charging pin. See `docs/hardware-x4pro.md`.
+  key), the fuel gauge and charging pin, the frontlight PWM (cool GPIO8,
+  warm GPIO9, from `App::frontlight()`). See `docs/hardware-x4pro.md`.
+  Touch reports swipes (`Event::Swipe`) as well as taps: the quick menu.
 - The device build links `inkfall-core` and Lua like the QEMU one (newlib,
   `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
 - Concurrency (see below): the background worker on core 1.

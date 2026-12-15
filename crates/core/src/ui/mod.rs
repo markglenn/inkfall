@@ -295,6 +295,13 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
                 "bookmark_remove" => Icon::BookmarkRemove,
                 "bookmarks" => Icon::Bookmarks,
                 "delete" => Icon::Delete,
+                "sun" => Icon::Sun,
+                "sun_dim" => Icon::SunDim,
+                "flame" => Icon::Flame,
+                "refresh" => Icon::Refresh,
+                "moon" => Icon::Moon,
+                "light" => Icon::Light,
+                "light_off" => Icon::LightOff,
                 _ => return Err(format!("unknown icon \"{name}\"")),
             };
             Kind::Icon {

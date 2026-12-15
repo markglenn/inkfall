@@ -69,8 +69,10 @@ cargo run -p inkfall-sim -- --keys power,next,next --shot page.png   # headless,
 ```
 
 Simulator keys: Left/A = prev button, Right/D/Space = next, Enter/P = power,
-H/Backspace = Home pad, mouse click = touch, Esc/Q = quit. A full refresh
-flashes the window the way the panel flashes.
+H/Backspace = Home pad, mouse click = touch, mouse drag = swipe, Down/Up =
+swipe down from the top (the quick menu) / back up, Esc/Q = quit. A full
+refresh flashes the window the way the panel flashes, and the frontlight
+tints the paper.
 
 ## Path to hardware
 

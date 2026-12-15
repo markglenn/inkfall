@@ -1,6 +1,7 @@
 //! Buttons from the serial console. QEMU puts the terminal in raw mode, so
-//! each key arrives as it is pressed; arrows come as `ESC [ C` / `ESC [ D`.
-//! The keys match the simulator's.
+//! each key arrives as it is pressed; arrows come as `ESC [ A` to `ESC [ D`.
+//! The keys match the simulator's: Down and Up stand in for a swipe down
+//! from the top edge (the quick menu) and back up.
 
 use inkfall_core::input::Event;
 
@@ -34,6 +35,8 @@ impl Keys {
             (1, b'[') => self.escape = 2,
             (2, b'D') => return self.end(Event::Prev),
             (2, b'C') => return self.end(Event::Next),
+            (2, b'B') => return self.end(Event::Swipe { x0: 240, y0: 4, x1: 240, y1: 360 }),
+            (2, b'A') => return self.end(Event::Swipe { x0: 240, y0: 500, x1: 240, y1: 100 }),
             (1 | 2, _) => self.escape = 0,
             (_, b'a') => return Some(Event::Prev),
             (_, b'd' | b' ') => return Some(Event::Next),

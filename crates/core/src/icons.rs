@@ -50,10 +50,24 @@ pub enum Icon {
     Bookmarks,
     /// A backspace key.
     Delete,
+    /// A sun (the frontlight, brighter).
+    Sun,
+    /// A small sun (the frontlight, dimmer).
+    SunDim,
+    /// A flame (a warmer light).
+    Flame,
+    /// Circling arrows (a full refresh of the screen).
+    Refresh,
+    /// A crescent moon (sleep).
+    Moon,
+    /// A light bulb (the frontlight on).
+    Light,
+    /// A light bulb struck through (the frontlight off).
+    LightOff,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 16] = [
+    pub const ALL: [Icon; 23] = [
         Icon::Back,
         Icon::Bookmark,
         Icon::Book,
@@ -70,6 +84,13 @@ impl Icon {
         Icon::BookmarkRemove,
         Icon::Bookmarks,
         Icon::Delete,
+        Icon::Sun,
+        Icon::SunDim,
+        Icon::Flame,
+        Icon::Refresh,
+        Icon::Moon,
+        Icon::Light,
+        Icon::LightOff,
     ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
@@ -93,6 +114,13 @@ impl Icon {
             Icon::BookmarkRemove => '\u{e23c}', // bookmark-minus
             Icon::Bookmarks => '\u{e3f1}',      // book-marked
             Icon::Delete => '\u{e0ae}',         // delete
+            Icon::Sun => '\u{e178}',            // sun
+            Icon::SunDim => '\u{e299}',         // sun-dim
+            Icon::Flame => '\u{e0d2}',          // flame
+            Icon::Refresh => '\u{e145}',        // refresh-cw
+            Icon::Moon => '\u{e11e}',           // moon
+            Icon::Light => '\u{e1c2}',          // lightbulb
+            Icon::LightOff => '\u{e208}',       // lightbulb-off
         }
     }
 
