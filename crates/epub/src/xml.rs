@@ -83,7 +83,9 @@ pub fn unescape(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Bytes, not a slice of the text: the 12th byte can be inside a
+        // character (a bare "&" before "’" or Chinese text).
+        let Some(semi) = rest.as_bytes()[..rest.len().min(12)].iter().position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -140,4 +142,17 @@ pub fn collapse(s: &str) -> String {
         out.push_str(w);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unescape;
+
+    #[test]
+    fn a_bare_ampersand_before_wide_characters() {
+        // The 12th byte after "&" falls inside a character: once a panic.
+        assert_eq!(unescape("Smith & Co.—’s"), "Smith & Co.—’s");
+        assert_eq!(unescape("&紅樓夢頌讚;"), "&紅樓夢頌讚;");
+        assert_eq!(unescape("a &amp; b &mdash; c"), "a & b — c");
+    }
 }

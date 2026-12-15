@@ -362,6 +362,37 @@ change the text without leaving the book.
   the same once it uses `inkfall-core` (core and Lua are `qemu`-only
   dependencies until then).
 
+### 7b. Book check (harness done; memory fix next)
+
+`bookcheck` (`cargo run --release -p inkfall-sim --bin bookcheck -- testbooks
+--report testbooks/report.md`) reads every EPUB in a folder the way the
+device would. It opens the book, counts pages in slices, turns every page
+with draw-ahead, follows every link and decodes every image. For each book
+it reports turn and slice times, blank pages, links that lead nowhere,
+images that don't show and why, and heap peaks by stage. A panic is
+reported and the run goes on. `testbooks/` (not in git) holds 27
+public-domain stress books from Gutenberg and Standard Ebooks: the Bible,
+complete Shakespeare, Gibbon, War and Peace, Ulysses, Chinese, Spanish and
+French texts, an SVG-heavy calculus book, and illustrated books.
+
+First run (December 2026):
+- Fixed: three books panicked in `xml::unescape` (a bare `&` with a
+  multi-byte character within 12 bytes). Every book now reads to the end.
+- **Memory, the next fix.** Parsing and laying out a document peaks at
+  about 10x its uncompressed size (KJV's 0.25 MB document: 3.4 MB), and up
+  to 9x stays held while it's read. Page counting, and the look-ahead
+  layout of the next document, hold one document while parsing another, so
+  peaks stack: KJV reaches 7.3 MB and SE Gibbon 8.0 MB, at the device's
+  8 MB PSRAM. The app itself is about 1 MB. Fix: a leaner parsed and
+  laid-out form, and never two documents' peaks at once.
+- PNGs are decoded whole, within the 2 MB budget, so ordinary
+  illustrations (604x346 palette PNGs need 2.2 MB) and Standard Ebooks
+  title pages are refused. Fix: decode PNGs a row at a time into the
+  shrinking, as JPEGs already are.
+- SVG images aren't drawn (Calculus Made Easy: 2,273 SVG equations).
+- Times on this machine are fine (slowest page turn 28 ms, slowest slice
+  28 ms); measure again on the device (step 8).
+
 ### 8. Device bring-up (final stage: once the app is solid)
 Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - Device drivers so the real build runs `App`: the panel (SSD1677, UC8179,
