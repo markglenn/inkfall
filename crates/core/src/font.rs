@@ -162,16 +162,23 @@ impl Font {
     }
 }
 
-/// Walk `text` with integer (hinted) advances and kerning, calling
-/// `f(glyph index, pen_x)` for each glyph drawn (a character the font lacks
+/// Walk `text` with integer (hinted) advances, ligatures and kerning,
+/// calling `f(glyph index, pen_x)` for each glyph drawn (a character the font lacks
 /// draws as `?`, else nothing). Returns the total advance.
 fn bitmap_run(m: &bitfont::Metrics, text: &str, mut f: impl FnMut(usize, i32)) -> i32 {
     let mut pen = 0;
     // The previous character's own glyph: kerning is between real glyphs,
     // never a `?` stand-in.
     let mut prev = None;
-    for c in text.chars() {
-        let own = m.index(c);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut own = m.index(c);
+        // Ligatures, as many as chain ("f" "f" "i" -> "ﬀ" "i" -> "ﬃ").
+        while let (Some(a), Some(b)) = (own, chars.peek().and_then(|&n| m.index(n))) {
+            let Some(l) = m.ligature_at(a, b) else { break };
+            own = Some(l);
+            chars.next();
+        }
         if let (Some(p), Some(i)) = (prev, own) {
             pen += m.kern_at(p, i) as i32;
         }
@@ -352,6 +359,25 @@ pub(crate) mod tests {
 
     /// Liberation Sans (SIL OFL 1.1), vendored for hermetic tests.
     pub(crate) const TEST_FONT: &[u8] = include_bytes!("../tests/fixtures/LiberationSans-Regular.ttf");
+
+    #[test]
+    fn ligatures_apply_in_measuring_and_drawing() {
+        let font = Font::from_bytes(&crate::bitfont::tests::with_ligatures().encode()).unwrap();
+        // ﬁ 6; ﬀ 7; ﬀ+i chains to ﬃ 9; f+l has no ligature: 4 + 3.
+        assert_eq!(font.measure("fi", 24), 6);
+        assert_eq!(font.measure("ff", 24), 7);
+        assert_eq!(font.measure("ffi", 24), 9);
+        assert_eq!(font.measure("fl", 24), 7);
+        assert_eq!(font.measure("ifi", 24), 3 + 6);
+        // Drawing walks the same glyphs.
+        let b = font.bitmap().unwrap();
+        let m = b.metrics(24);
+        let mut drawn = Vec::new();
+        bitmap_run(m, "affix", |i, pen| drawn.push((i, pen)));
+        let at = |c| m.lookup(c).unwrap();
+        // "a" and "x" aren't in the font (drawn as ?); "ffi" chains to ﬃ.
+        assert_eq!(drawn, [(at('?'), 0), (at('\u{FB03}'), 7), (at('?'), 16)]);
+    }
 
     #[test]
     fn measures_and_kerns() {

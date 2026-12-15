@@ -5,7 +5,9 @@
 //! Format (little-endian), one file holds several sizes of one face:
 //!
 //! ```text
-//! "IFNT" u16 version(=3) u16 size_count u64 layout_hash
+//! "IFNT" u16 version(=4) u16 size_count u64 layout_hash
+//! u32 ligature_count
+//! ligature_count x { u32 pair (left_cp << 16 | right_cp)  u32 ligature_cp }  (sorted by pair)
 //! per size:
 //!   u16 px  i16 ascent  i16 descent(neg)  i16 line_height  u16 bpp (1 or 2)
 //!   u32 glyph_count  u32 kern_count  u32 bitmap_bytes
@@ -19,6 +21,13 @@
 //! (which shows levels 2-3 as black) still gets crisp text.
 //! Glyphs are sorted by codepoint. `top` is the distance from the baseline up to
 //! the glyph's first row; `left` is the offset from the pen position.
+//!
+//! Ligatures work as in CrossPoint: a table of character pairs, each with the
+//! character drawn instead (U+FB01 "ﬁ" for "f" + "i"), applied while walking
+//! the text, left to right and repeatedly, so "ffi" is ("f" + "f") + "i" ->
+//! "ﬀ" + "i" -> "ﬃ". Only ligatures with a codepoint of their own can be
+//! listed; `inkfall-fontgen` finds them by shaping letter pairs and triples.
+//! Version 3 files (no ligature table) still read.
 //!
 //! `layout_hash` covers everything that decides where text breaks (sizes,
 //! vertical metrics, advances, kerning), so layout caches can be checked
@@ -40,9 +49,11 @@ use crate::cache::Hash;
 use inkfall_epub::Source;
 
 pub const MAGIC: &[u8; 4] = b"IFNT";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Magic, version, size count, layout hash.
 const FILE_HEADER: usize = 16;
+/// Pair, ligature.
+const LIGATURE: usize = 8;
 /// px, ascent, descent, line height, bpp; glyph, kerning and bitmap byte counts.
 const SIZE_HEADER: usize = 22;
 const GLYPH_HEAD: usize = 18;
@@ -125,6 +136,9 @@ impl Size {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapFont {
     pub sizes: Vec<Size>,
+    /// (left, right, ligature) codepoints, sorted by (left, right). Every
+    /// size has the ligatures' glyphs.
+    pub ligatures: Vec<(u32, u32, u32)>,
 }
 
 impl BitmapFont {
@@ -148,13 +162,19 @@ impl BitmapFont {
                 h = h.bytes(&a.to_le_bytes()).bytes(&b.to_le_bytes()).bytes(&dx.to_le_bytes());
             }
         }
+        // Only when there are any: a font without ligatures hashes as it
+        // did in version 3, so its layout caches stay valid.
+        for &(a, b, l) in &self.ligatures {
+            h = h.bytes(&a.to_le_bytes()).bytes(&b.to_le_bytes()).bytes(&l.to_le_bytes());
+        }
         h.0
     }
 
     /// Parse a whole file, every size.
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
         let mut r = Reader { data, pos: 0 };
-        let (count, _) = file_header(&mut r)?;
+        let (count, _, version) = file_header(&mut r)?;
+        let ligatures = if version >= 4 { ligature_table(&mut r)? } else { Vec::new() };
         let mut sizes = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let h = SizeHead::read(&mut r)?;
@@ -173,7 +193,7 @@ impl BitmapFont {
             sizes.push(Size { px: h.px, ascent: h.ascent, descent: h.descent, line_height: h.line_height, bpp: h.bpp, glyphs, kerning });
         }
         sizes.sort_by_key(|s| s.px);
-        Ok(Self { sizes })
+        Ok(Self { sizes, ligatures })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -182,6 +202,11 @@ impl BitmapFont {
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(self.sizes.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.layout_hash().to_le_bytes());
+        out.extend_from_slice(&(self.ligatures.len() as u32).to_le_bytes());
+        for &(a, b, l) in &self.ligatures {
+            out.extend_from_slice(&((a << 16) | b).to_le_bytes());
+            out.extend_from_slice(&l.to_le_bytes());
+        }
         for s in &self.sizes {
             for v in [s.px as i16, s.ascent, s.descent, s.line_height, s.bpp as i16] {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -232,6 +257,11 @@ pub struct Metrics {
     kern_pairs: Vec<u32>,
     /// Parallel to `kern_pairs`.
     kern_dx: Vec<i16>,
+    /// Ligatures as glyph indexes, left << 16 | right, sorted; only those
+    /// whose three glyphs this size has.
+    lig_pairs: Vec<u32>,
+    /// Parallel to `lig_pairs`: the ligature's glyph index.
+    lig_glyph: Vec<u16>,
 }
 
 impl Metrics {
@@ -245,6 +275,8 @@ impl Metrics {
             advances: Vec::new(),
             kern_pairs: Vec::new(),
             kern_dx: Vec::new(),
+            lig_pairs: Vec::new(),
+            lig_glyph: Vec::new(),
         }
     }
 
@@ -269,6 +301,15 @@ impl Metrics {
         self.kern_pairs.binary_search(&key).map_or(0, |i| self.kern_dx[i])
     }
 
+    /// The ligature glyph drawn for glyphs `a` then `b`, if the font has one.
+    pub fn ligature_at(&self, a: usize, b: usize) -> Option<usize> {
+        if self.lig_pairs.is_empty() {
+            return None;
+        }
+        let key = ((a as u32) << 16) | b as u32;
+        self.lig_pairs.binary_search(&key).ok().map(|i| self.lig_glyph[i] as usize)
+    }
+
     /// Kerning between two characters; 0 if either has no glyph.
     pub fn kern(&self, a: char, b: char) -> i16 {
         match (self.index(a), self.index(b)) {
@@ -280,6 +321,8 @@ impl Metrics {
     /// Heap bytes held.
     pub fn bytes(&self) -> usize {
         self.codepoints.capacity() * 4 + self.advances.capacity() * 2 + self.kern_pairs.capacity() * 4 + self.kern_dx.capacity() * 2
+            + self.lig_pairs.capacity() * 4
+            + self.lig_glyph.capacity() * 2
     }
 }
 
@@ -475,15 +518,34 @@ struct GlyphHead {
     offset: u32,
 }
 
-/// Count of sizes and the layout hash, after checking magic and version.
-fn file_header(r: &mut Reader) -> Result<(u16, u64), &'static str> {
+/// Count of sizes, the layout hash and the version, after checking magic
+/// and version.
+fn file_header(r: &mut Reader) -> Result<(u16, u64, u16), &'static str> {
     if r.take(4)? != MAGIC {
         return Err("not an .ifnt file");
     }
-    if r.u16()? != VERSION {
+    let version = r.u16()?;
+    if !matches!(version, 3 | VERSION) {
         return Err("unsupported .ifnt version (rebuild fonts with make-fonts.sh)");
     }
-    Ok((r.u16()?, r.u64()?))
+    Ok((r.u16()?, r.u64()?, version))
+}
+
+/// The ligature table, as (left, right, ligature) codepoints.
+fn ligature_table(r: &mut Reader) -> Result<Vec<(u32, u32, u32)>, &'static str> {
+    let n = r.u32()? as usize;
+    if n > 4096 {
+        return Err("too many ligatures");
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (pair, lig) = (r.u32()?, r.u32()?);
+        out.push((pair >> 16, pair & 0xFFFF, lig));
+    }
+    if !out.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)) {
+        return Err("ligatures not sorted");
+    }
+    Ok(out)
 }
 
 fn glyph_heads(r: &mut Reader, n: usize) -> Result<Vec<GlyphHead>, &'static str> {
@@ -532,6 +594,8 @@ struct Slot {
 pub struct LazyFont {
     src: RefCell<Box<dyn Source>>,
     layout_hash: u64,
+    /// (left, right, ligature) codepoints; a few entries.
+    ligatures: Vec<(u32, u32, u32)>,
     /// Sorted by px.
     slots: Vec<Slot>,
     /// Put images in [`FastMemory`].
@@ -543,11 +607,20 @@ impl LazyFont {
     pub fn open(src: impl Source + 'static) -> Result<Self, &'static str> {
         let mut src: Box<dyn Source> = Box::new(src);
         let file_len = src.size().map_err(|_| "cannot read .ifnt file")?;
-        let mut buf = [0u8; FILE_HEADER];
-        read(&mut *src, 0, &mut buf)?;
-        let (count, layout_hash) = file_header(&mut Reader { data: &buf, pos: 0 })?;
-        let mut slots = Vec::with_capacity(count as usize);
+        let mut buf = [0u8; FILE_HEADER + 4];
+        read(&mut *src, 0, &mut buf[..FILE_HEADER])?;
+        let (count, layout_hash, version) = file_header(&mut Reader { data: &buf, pos: 0 })?;
         let mut offset = FILE_HEADER as u64;
+        let mut ligatures = Vec::new();
+        if version >= 4 {
+            read(&mut *src, offset, &mut buf[..4])?;
+            let n = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+            let mut table = vec![0u8; 4 + n.min(4097) * LIGATURE];
+            read(&mut *src, offset, &mut table)?;
+            ligatures = ligature_table(&mut Reader { data: &table, pos: 0 })?;
+            offset += table.len() as u64;
+        }
+        let mut slots = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let mut buf = [0u8; SIZE_HEADER];
             read(&mut *src, offset, &mut buf)?;
@@ -562,7 +635,7 @@ impl LazyFont {
             return Err("font has no sizes");
         }
         slots.sort_by_key(|s| s.head.px);
-        Ok(Self { src: RefCell::new(src), layout_hash, slots, fast: Cell::new(false) })
+        Ok(Self { src: RefCell::new(src), layout_hash, ligatures, slots, fast: Cell::new(false) })
     }
 
     /// See [`BitmapFont::layout_hash`].
@@ -658,6 +731,18 @@ impl LazyFont {
         pairs.shrink_to_fit();
         dxs.shrink_to_fit();
         (m.kern_pairs, m.kern_dx) = (pairs, dxs);
+        // Ligatures by glyph index too, sorted again (a ligature's own
+        // codepoint, e.g. U+FB00, sorts after the letters).
+        let mut ligs: Vec<(u32, u16)> = self
+            .ligatures
+            .iter()
+            .filter_map(|&(a, b, l)| {
+                let at = |c| m.codepoints.binary_search(&c).ok();
+                Some((((at(a)? as u32) << 16) | at(b)? as u32, at(l)? as u16))
+            })
+            .collect();
+        ligs.sort_unstable();
+        (m.lig_pairs, m.lig_glyph) = ligs.into_iter().unzip();
         Ok(m)
     }
 
@@ -759,7 +844,7 @@ pub(crate) mod tests {
             }),
             kerning: vec![('A' as u32, 'V' as u32, -1)],
         };
-        BitmapFont { sizes: vec![size(16), size(24)] }
+        BitmapFont { sizes: vec![size(16), size(24)], ligatures: vec![] }
     }
 
     #[test]
@@ -792,6 +877,52 @@ pub(crate) mod tests {
         let mut bytes = sample().encode();
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
         assert!(BitmapFont::parse(&bytes).unwrap_err().contains("make-fonts"));
+    }
+
+    /// [`sample`] with "f", "i", "l" and the ligatures ﬀ ﬁ ﬃ (ff, fi, ffi).
+    pub(crate) fn with_ligatures() -> BitmapFont {
+        let mut f = sample();
+        for s in &mut f.sizes {
+            for (c, adv) in [('f', 4), ('i', 3), ('l', 3), ('\u{FB00}', 7), ('\u{FB01}', 6), ('\u{FB03}', 9)] {
+                s.glyphs.push(Glyph { codepoint: c as u32, advance: adv, left: 0, top: 8, width: 1, height: 1, bpp: 1, bits: vec![0x80] });
+            }
+            s.glyphs.sort_by_key(|g| g.codepoint);
+        }
+        let (f_, i_) = ('f' as u32, 'i' as u32);
+        f.ligatures = vec![(f_, f_, 0xFB00), (f_, i_, 0xFB01), (0xFB00, i_, 0xFB03)];
+        f.ligatures.sort_unstable();
+        f
+    }
+
+    #[test]
+    fn ligatures_round_trip_and_map_to_glyphs() {
+        let f = with_ligatures();
+        let bytes = f.encode();
+        assert_eq!(BitmapFont::parse(&bytes).unwrap(), f);
+        assert_ne!(f.layout_hash(), BitmapFont { ligatures: vec![], ..f.clone() }.layout_hash(), "ligatures change layout");
+        assert_eq!(sample().layout_hash(), BitmapFont::parse(&sample().encode()).unwrap().layout_hash());
+        let lazy = LazyFont::open(bytes).unwrap();
+        let m = lazy.metrics(24);
+        let at = |c: char| m.index(c).unwrap();
+        assert_eq!(m.ligature_at(at('f'), at('i')), Some(at('\u{FB01}')));
+        assert_eq!(m.ligature_at(at('\u{FB00}'), at('i')), Some(at('\u{FB03}')));
+        assert_eq!(m.ligature_at(at('i'), at('f')), None);
+        assert_eq!(m.ligature_at(at('f'), at('l')), None, "no fl in this font");
+        // Images line up with the metrics, ligature glyphs included.
+        assert!(lazy.images(24).glyph(at('\u{FB03}')).is_some());
+    }
+
+    #[test]
+    fn version_3_files_read_without_ligatures() {
+        // A v3 file is a v4 file without the ligature count.
+        let f = sample();
+        let mut bytes = f.encode();
+        bytes[4..6].copy_from_slice(&3u16.to_le_bytes());
+        bytes.drain(FILE_HEADER..FILE_HEADER + 4);
+        assert_eq!(BitmapFont::parse(&bytes).unwrap(), f);
+        let lazy = LazyFont::open(bytes).unwrap();
+        assert_eq!(lazy.metrics(24).kern('A', 'V'), -1);
+        assert_eq!(lazy.layout_hash(), f.layout_hash());
     }
 
     #[test]

@@ -10,6 +10,11 @@
 //! Kerning comes from shaping each letter pair with rustybuzz, which reads
 //! modern GPOS kerning as well as the old `kern` table.
 //!
+//! Ligatures, as CrossPoint does them: shaping a letter pair (then a
+//! ligature plus a letter) that comes out as one glyph with a codepoint of
+//! its own (U+FB01 "ﬁ") gives a pair -> ligature entry, and that glyph is
+//! rendered with the rest. Ligatures without a codepoint can't be listed.
+//!
 //! ```text
 //! inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2]
 //!     [--axes wght=500,opsz=12] [--charset latin|latin-ext|cyrillic|greek|all]
@@ -45,9 +50,15 @@ fn charset(name: &str) -> Result<Vec<(u32, u32)>, String> {
     Ok([COMMON, &extra].concat())
 }
 
-/// Characters whose pairs get kerning: letters, digits and common punctuation.
+/// Characters whose pairs get kerning: letters, digits, common punctuation
+/// and the Latin ligatures (ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ).
 fn kerned(c: char) -> bool {
-    c.is_ascii_graphic() || matches!(c, '‘' | '’' | '“' | '”' | '–' | '—' | '…')
+    c.is_ascii_graphic() || matches!(c, '‘' | '’' | '“' | '”' | '–' | '—' | '…' | '\u{FB00}'..='\u{FB06}')
+}
+
+/// Characters that may start or continue a ligature: letters.
+fn ligated(c: char) -> bool {
+    c.is_alphabetic() && !('\u{FB00}'..='\u{FB06}').contains(&c)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -158,7 +169,27 @@ fn run(args: &Args) -> Result<(), String> {
         .filter_map(char::from_u32)
         .filter(|&c| face.get_char_index(c as usize).is_some_and(|i| i != 0))
         .collect();
-    let kern_units = kerning_pairs(&data, &chars, &args.axes)?;
+    let shaper = Shaper::new(&data, &args.axes)?;
+    let Ligatures { pairs: ligatures, unmapped } = find_ligatures(&shaper, &chars);
+    // Kerning only between glyphs the font maps: shaping can't reach the
+    // unmapped ligatures by codepoint.
+    let kern_units = kerning_pairs(&shaper, &[&chars[..], &ligatures.iter().filter_map(|l| char::from_u32(l.2)).filter(|c| !unmapped.iter().any(|u| u.0 == *c)).collect::<Vec<_>>()].concat());
+    let mut chars = chars;
+    chars.extend(ligatures.iter().filter_map(|l| char::from_u32(l.2)));
+    chars.sort_unstable();
+    chars.dedup();
+    // FreeType loads a character by codepoint, or an unmapped ligature by glyph id.
+    let load = |face: &freetype::Face, c: char, flags: LoadFlag| match unmapped.iter().find(|u| u.0 == c) {
+        Some(&(_, gid)) => face.load_glyph(gid, flags),
+        None => face.load_char(c as usize, flags),
+    };
+    if !ligatures.is_empty() {
+        let shown: Vec<String> = ligatures
+            .iter()
+            .map(|&(a, b, l)| format!("{}{}>{}", char::from_u32(a).unwrap_or('?'), char::from_u32(b).unwrap_or('?'), char::from_u32(l).unwrap_or('?')))
+            .collect();
+        eprintln!("ligatures: {}", shown.join(" "));
+    }
     let upem = face.em_size() as f32;
 
     let auto = if args.hint == Hint::Auto { LoadFlag::FORCE_AUTOHINT } else { LoadFlag::empty() };
@@ -174,12 +205,12 @@ fn run(args: &Args) -> Result<(), String> {
         let m = face.size_metrics().ok_or("no size metrics")?;
         let mut glyphs = Vec::new();
         for &c in &chars {
-            face.load_char(c as usize, mono).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
+            load(&face, c, mono).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
             let slot = face.glyph();
             let m = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), true);
             let (advance, mut raster) = (((slot.advance().x + 32) >> 6) as i16, m.clone());
             if args.bpp == 2 {
-                face.load_char(c as usize, gray).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
+                load(&face, c, gray).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
                 let slot = face.glyph();
                 slot.render_glyph(RenderMode::Normal).map_err(|e| format!("rendering {c:?} at {px}px: {e}"))?;
                 let g = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), false);
@@ -210,7 +241,7 @@ fn run(args: &Args) -> Result<(), String> {
         sizes.push(Size { px, ascent: ascent as i16, descent: descent as i16, line_height: height as i16, bpp: args.bpp, glyphs, kerning });
     }
 
-    let font = BitmapFont { sizes };
+    let font = BitmapFont { sizes, ligatures };
     let bytes = font.encode();
     BitmapFont::parse(&bytes).map_err(|e| format!("self-check failed: {e}"))?;
     std::fs::write(&args.output, &bytes).map_err(|e| format!("writing {}: {e}", args.output))?;
@@ -218,29 +249,108 @@ fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Kerning in font units for every pair of kerned characters, found by shaping
-/// the pair and comparing with the two glyphs' plain advances.
-fn kerning_pairs(data: &[u8], chars: &[char], axes: &[([u8; 4], f32)]) -> Result<Vec<(char, char, i32)>, String> {
-    let mut face = rustybuzz::Face::from_slice(data, 0).ok_or("rustybuzz can't read the font")?;
-    let vars: Vec<rustybuzz::Variation> = axes
-        .iter()
-        .map(|(t, v)| rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(t), value: *v })
-        .collect();
-    face.set_variations(&vars);
-    let advance = |s: &str| -> Option<(usize, i32)> {
+/// A rustybuzz face at the chosen axis values.
+struct Shaper<'a> {
+    face: rustybuzz::Face<'a>,
+}
+
+impl<'a> Shaper<'a> {
+    fn new(data: &'a [u8], axes: &[([u8; 4], f32)]) -> Result<Self, String> {
+        let mut face = rustybuzz::Face::from_slice(data, 0).ok_or("rustybuzz can't read the font")?;
+        let vars: Vec<rustybuzz::Variation> = axes
+            .iter()
+            .map(|(t, v)| rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(t), value: *v })
+            .collect();
+        face.set_variations(&vars);
+        Ok(Self { face })
+    }
+
+    /// Shape `s` with the font's default features: (glyph ids, summed advance).
+    fn shape(&self, s: &str) -> (Vec<u32>, i32) {
         let mut buf = rustybuzz::UnicodeBuffer::new();
         buf.push_str(s);
-        let out = rustybuzz::shape(&face, &[], buf);
-        Some((out.len(), out.glyph_positions().iter().map(|p| p.x_advance).sum()))
+        let out = rustybuzz::shape(&self.face, &[], buf);
+        (out.glyph_infos().iter().map(|g| g.glyph_id).collect(), out.glyph_positions().iter().map(|p| p.x_advance).sum())
+    }
+
+    /// The codepoint whose glyph is `glyph`, if any (the lowest).
+    fn codepoint_of(&self, glyph: u32) -> Option<char> {
+        let cmap = self.face.tables().cmap?;
+        let mut found: Option<u32> = None;
+        for sub in cmap.subtables.into_iter().filter(|s| s.is_unicode()) {
+            sub.codepoints(|cp| {
+                if sub.glyph_index(cp).is_some_and(|g| g.0 as u32 == glyph) && found.is_none_or(|f| cp < f) {
+                    found = Some(cp);
+                }
+            });
+        }
+        found.and_then(char::from_u32)
+    }
+}
+
+/// The standard codepoints of the common Latin ligatures, for fonts whose
+/// ligature glyphs have none of their own (as in CrossPoint's converter).
+const STANDARD_LIGATURES: &[(&str, char)] =
+    &[("ff", '\u{FB00}'), ("fi", '\u{FB01}'), ("fl", '\u{FB02}'), ("ffi", '\u{FB03}'), ("ffl", '\u{FB04}'), ("ſt", '\u{FB05}'), ("st", '\u{FB06}')];
+
+/// What [`find_ligatures`] found.
+struct Ligatures {
+    /// (left, right, ligature) codepoints, sorted by (left, right).
+    pairs: Vec<(u32, u32, u32)>,
+    /// Ligature glyphs filed under a standard codepoint the font doesn't
+    /// map: rendered by glyph id.
+    unmapped: Vec<(char, u32)>,
+}
+
+/// Letter pairs that shape to one glyph, then (ligature, letter) for letter
+/// triples that do: each needs a codepoint for that glyph, its own or a
+/// standard one ([`STANDARD_LIGATURES`]); others ("Th") are skipped.
+fn find_ligatures(shaper: &Shaper, chars: &[char]) -> Ligatures {
+    let letters: Vec<char> = chars.iter().copied().filter(|&c| ligated(c)).collect();
+    let mut unmapped: Vec<(char, u32)> = Vec::new();
+    let mut single = |s: &str| match shaper.shape(s).0[..] {
+        [g] => shaper.codepoint_of(g).or_else(|| {
+            let (_, c) = STANDARD_LIGATURES.iter().find(|l| l.0 == s)?;
+            unmapped.push((*c, g));
+            Some(*c)
+        }),
+        _ => None,
+    };
+    let mut pairs = Vec::new();
+    for &a in &letters {
+        for &b in &letters {
+            let pair: String = [a, b].iter().collect();
+            let Some(l) = single(&pair) else { continue };
+            pairs.push((a as u32, b as u32, l as u32));
+            for &c in &letters {
+                if let Some(l3) = single(&format!("{pair}{c}")) {
+                    pairs.push((l as u32, c as u32, l3 as u32));
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup_by_key(|l| (l.0, l.1));
+    unmapped.sort_unstable();
+    unmapped.dedup();
+    Ligatures { pairs, unmapped }
+}
+
+/// Kerning in font units for every pair of kerned characters, found by shaping
+/// the pair and comparing with the two glyphs' plain advances.
+fn kerning_pairs(shaper: &Shaper, chars: &[char]) -> Vec<(char, char, i32)> {
+    let advance = |s: &str| {
+        let (glyphs, w) = shaper.shape(s);
+        (glyphs.len(), w)
     };
     let kc: Vec<char> = chars.iter().copied().filter(|&c| kerned(c)).collect();
-    let single: Vec<i32> = kc.iter().map(|c| advance(&c.to_string()).map_or(0, |a| a.1)).collect();
+    let single: Vec<i32> = kc.iter().map(|c| advance(&c.to_string()).1).collect();
     let mut out = Vec::new();
     for (i, &a) in kc.iter().enumerate() {
         for (j, &b) in kc.iter().enumerate() {
             let s: String = [a, b].iter().collect();
             // Skip pairs that became a ligature (e.g. "fi"): not a kerning pair.
-            if let Some((2, w)) = advance(&s) {
+            if let (2, w) = advance(&s) {
                 let k = w - single[i] - single[j];
                 if k != 0 {
                     out.push((a, b, k));
@@ -248,7 +358,7 @@ fn kerning_pairs(data: &[u8], chars: &[char], axes: &[([u8; 4], f32)]) -> Result
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Pick a variable font's instance: each named axis gets its value (clamped to

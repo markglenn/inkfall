@@ -171,10 +171,20 @@ Do this before hardware bring-up; the device is much slower.
   before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
-### 6. Typography details (widows, orphans, line-start punctuation and small caps done)
+### 6. Typography details (widows, orphans, line-start punctuation, small caps and ligatures done)
 - Inline images: JPEG and PNG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG too. Still open: GIF (a placeholder for now).
-- Ligatures (fi, fl) when the font has them: open (fontgen doesn't extract
-  them yet).
+- Ligatures: done, as CrossPoint does them. `.ifnt` v4 adds a file-level
+  table of (left << 16 | right) -> ligature codepoint pairs; `bitmap_run`
+  applies them greedily while walking text, for measuring and drawing
+  alike, so "ffi" is ("f" + "f") + "i" -> "ﬀ" + "i" -> "ﬃ", and kerns the
+  result. Fontgen finds them by shaping letter pairs, then (ligature,
+  letter) triples, with rustybuzz; a ligature glyph without a codepoint of
+  its own is filed under the standard one (ff ﬀ, fi ﬁ, fl ﬂ, ffi ﬃ, ffl ﬄ,
+  ſt ﬅ, st ﬆ) and rendered by glyph id; others (Literata's "Th") are
+  skipped. Literata gets ff, fi, fl, ffi, ffl (5 glyphs a size, ~1 KB at
+  24 px); Atkinson and Noto Sans Mono have none. Ligatures stop at style
+  and hyphenation-fragment boundaries. v3 fonts still load, without
+  ligatures. Rerun `make-fonts.sh` after pulling.
 - Small caps: done. While parsing (`content.rs`), lowercase letters in a
   `font-variant: small-caps` span become capitals in a run at 80% of its
   size, still marked `small_caps` (and left out of the block's main size);
