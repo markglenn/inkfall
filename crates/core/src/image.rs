@@ -415,6 +415,19 @@ impl Gray {
         Self { width: w, height: h, pixels }
     }
 
+    /// Turned a quarter clockwise: the top goes to the right-hand side.
+    pub fn turned(&self) -> Self {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut pixels = alloc::vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // (x, y) lands at column h-1-y of row x.
+                pixels[x * h + (h - 1 - y)] = self.pixels[y * w + x];
+            }
+        }
+        Self { width: self.height, height: self.width, pixels }
+    }
+
     /// Area-averaging resize (for shrinking; enlarging just repeats pixels).
     pub fn resize(&self, w: u32, h: u32) -> Self {
         if self.width == 0 || self.height == 0 || w == 0 || h == 0 {
@@ -774,5 +787,15 @@ mod tests {
         assert_eq!(Gray::size(&out), Some((1500, 1500)));
         assert!(decode_cost(&jpeg_header(0xC2, 1000, 1000, &[0x11])).unwrap() > DECODE_BUDGET);
         assert!(decode_cost(&jpeg_header(0xC0, 1000, 1000, &[0x11])).unwrap() <= DECODE_BUDGET);
+    }
+
+    #[test]
+    fn turning_moves_the_top_to_the_right() {
+        // 3 wide, 2 high: a b c / d e f.
+        let g = Gray { width: 3, height: 2, pixels: vec![1, 2, 3, 4, 5, 6] };
+        let t = g.turned();
+        assert_eq!((t.width, t.height), (2, 3));
+        // d a / e b / f c
+        assert_eq!(t.pixels, [4, 1, 5, 2, 6, 3]);
     }
 }

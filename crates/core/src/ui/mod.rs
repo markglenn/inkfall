@@ -50,7 +50,8 @@ use crate::{
 pub struct Ctx<'a> {
     pub fonts: &'a Fonts,
     pub books: &'a [BookInfo],
-    /// What `cover{size = "full"}` shows (the sleep screen's cover).
+    /// What `cover{size = "full"}` shows: the sleep screen's cover, or the
+    /// image viewer's picture.
     pub full_cover: Option<&'a Gray>,
 }
 
@@ -60,7 +61,8 @@ pub enum CoverSize {
     Thumb,
     /// The detail page's cover.
     Large,
-    /// The whole screen: [`Ctx::full_cover`], whatever `book` says.
+    /// A picture as big as the screen allows: [`Ctx::full_cover`], whatever
+    /// `book` says, at its own size (the screen made it to fit).
     Full,
 }
 
@@ -287,6 +289,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
                 "text" => Icon::Text,
                 "info" => Icon::Info,
                 "library" => Icon::Library,
+                "image" => Icon::Image,
                 _ => return Err(format!("unknown icon \"{name}\"")),
             };
             Kind::Icon {
@@ -576,6 +579,10 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
         }
         Kind::Icon { size, .. } => (*size as i32, *size as i32),
         Kind::Battery { width, .. } => (*width as i32, icons::battery_height(*width) as i32),
+        Kind::Cover { book, size: CoverSize::Full, .. } => {
+            // Its own size: placed (centred) by its parent like any node.
+            cover_image(ctx, *book, CoverSize::Full).map_or((0, 0), |g| (g.width as i32, g.height as i32))
+        }
         Kind::Cover { book, size, .. } => {
             let bx = cover_box(*size);
             let h = cover_image(ctx, *book, *size).map_or(bx.1, |g| g.height);
@@ -715,10 +722,9 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
         Kind::Icon { icon, size, filled, invert } => icon.draw(fb, ctx.fonts.icons.as_ref(), at, *size, *filled, *invert),
         Kind::Battery { percent, width, invert } => icons::draw_battery(fb, at, *width, *percent, *invert),
         Kind::Cover { book, size: CoverSize::Full, .. } => {
-            // Centred both ways, no frame: it is the whole screen.
+            // No frame: the picture is all there is.
             if let Some(g) = cover_image(ctx, *book, CoverSize::Full) {
-                let off = Point::new((WIDTH as i32 - g.width as i32) / 2, (crate::display::HEIGHT as i32 - g.height as i32) / 2);
-                g.dither().draw(fb, at + off);
+                g.dither().draw(fb, at);
             }
         }
         Kind::Cover { book, size, label } => {

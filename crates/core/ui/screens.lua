@@ -4,9 +4,10 @@
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>", "item:<menu item>",
---   "chapter:<index>", "page:<+1|-1>".
+--   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>".
 
 local SIDE = 24          -- left and right margin
+local VIEWER_BAR = 64    -- the image viewer's top bar (App's VIEWER_BAR)
 local NAV_H = 104        -- bottom bar
 local ROW_H = 112        -- one book in the library list
 local LIST_TOP = 134     -- where the list starts (header, tabs and rule above)
@@ -305,6 +306,7 @@ end
 
 local MENU_ITEMS = {
   contents = { icon = "contents", label = "Contents" },
+  image = { icon = "image", label = "View image" },
   settings = { icon = "text", label = "Text settings" },
   details = { icon = "info", label = "About this book" },
   library = { icon = "library", label = "Library" },
@@ -411,6 +413,37 @@ function screens.contents(s)
   }
 end
 
+-- Image viewer ---------------------------------------------------------------
+
+-- A small outlined button with a word on it.
+local function small_button(label, tap)
+  return row{ height = 44, pad = { 0, 14 }, radius = 8, border = 2, align = "center", tap = tap,
+    text{ label, size = 22 },
+  }
+end
+
+-- An image from the page, as big as it fits under the bar; "Turn" swaps
+-- upright and sideways, "‹ ›" step through the page's images.
+function screens.image(s)
+  local bar = row{ height = VIEWER_BAR, pad = { 0, SIDE, 0, 18 }, align = "center", gap = 12,
+    row{ align = "center", tap = "back", icon{ "back", size = 28 }, text{ "Book", size = 24 } },
+    space{ grow = 1 },
+  }
+  if s.count > 1 then
+    bar[#bar + 1] = small_button("‹", "image:-1")
+    bar[#bar + 1] = text{ s.index .. " of " .. s.count, size = 22 }
+    bar[#bar + 1] = small_button("›", "image:1")
+  end
+  bar[#bar + 1] = small_button("Turn", "turn")
+  local body = column{ grow = 1, justify = "center", align = "center" }
+  if s.shown then
+    body[1] = cover{ book = 0, size = "full" }
+  else
+    body[1] = text{ "This image can't be shown.", size = 24 }
+  end
+  return column{ bar, body }
+end
+
 -- Sleep ----------------------------------------------------------------------
 
 -- The cover of the book open or last read, the whole screen. Without one,
@@ -418,7 +451,7 @@ end
 function screens.sleep(s)
   local b = s.book
   if s.cover then
-    return column{ cover{ book = b.index, size = "full" } }
+    return column{ justify = "center", align = "center", cover{ book = b.index, size = "full" } }
   end
   local page = column{ grow = 1, justify = "center", align = "center", pad = { 0, 40 } }
   if b then

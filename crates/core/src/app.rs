@@ -186,13 +186,20 @@ enum Screen<F> {
     /// The table of contents of the book open; `selected` is the entry with
     /// the focus.
     Contents { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
+    /// An image from the page showing, on a screen of its own: `images` are
+    /// the page's (paths in the book), `index` the one shown, `sideways`
+    /// turned a quarter to fit a wide one bigger. The picture itself is
+    /// [`App::picture`].
+    Image { images: Vec<String>, index: usize, sideways: bool, reading: alloc::boxed::Box<Screen<F>> },
 }
 
 /// The reading screen underneath `screen`: itself, or the book a menu,
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Sleep { back: reading, .. } => underneath(reading),
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::Sleep { back: reading, .. } => {
+            underneath(reading)
+        }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
         other => other,
     }
@@ -202,21 +209,66 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Sleep { back: reading, .. } => reading_book(reading),
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::Sleep { back: reading, .. } => {
+            reading_book(reading)
+        }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
         _ => None,
     }
 }
 
 /// A book menu's items, as `screens.menu` names them: Contents when the
-/// book has a table of contents, then Text settings, then leaving the book
-/// for its detail page (EPUB) or the library (plain text).
-fn menu_items<F: inkfall_epub::Source>(reading: &Screen<F>) -> &'static [&'static str] {
+/// book has a table of contents, the page's images when it shows any, Text
+/// settings, then leaving the book for its detail page (EPUB) or the
+/// library (plain text).
+fn menu_items<F: inkfall_epub::Source>(reading: &Screen<F>) -> Vec<&'static str> {
     match reading {
-        Screen::Epub { reader, .. } if reader.chapter_number().1 > 0 => &["contents", "settings", "details"],
-        Screen::Epub { .. } => &["settings", "details"],
-        _ => &["settings", "library"],
+        Screen::Epub { reader, .. } => {
+            let mut items = Vec::with_capacity(4);
+            if reader.chapter_number().1 > 0 {
+                items.push("contents");
+            }
+            if !reader.page_images().is_empty() {
+                items.push("image");
+            }
+            items.extend(["settings", "details"]);
+            items
+        }
+        _ => alloc::vec!["settings", "library"],
     }
+}
+
+/// Height of the image viewer's top bar; the picture gets the rest.
+const VIEWER_BAR: u32 = 64;
+
+/// How much bigger an image may be shown than it is: past this, enlarged
+/// pixels are just blocks.
+const VIEWER_ZOOM: f32 = 3.0;
+
+/// The scale an image `w` x `h` is shown at in `aw` x `ah`.
+fn viewer_scale((w, h): (u32, u32), (aw, ah): (u32, u32)) -> f32 {
+    (aw as f32 / w.max(1) as f32).min(ah as f32 / h.max(1) as f32).min(VIEWER_ZOOM)
+}
+
+/// The viewer's room for a picture, upright or turned (before turning).
+fn viewer_room(sideways: bool) -> (u32, u32) {
+    let h = HEIGHT - VIEWER_BAR;
+    if sideways { (h, WIDTH) } else { (WIDTH, h) }
+}
+
+/// Whether an image shows clearly bigger turned on its side (a wide one).
+fn better_sideways(size: (u32, u32)) -> bool {
+    viewer_scale(size, viewer_room(true)) > viewer_scale(size, viewer_room(false)) * 1.15
+}
+
+/// An image's picture for the viewer: as big as it fits (at most
+/// [`VIEWER_ZOOM`] times), turned a quarter clockwise if `sideways`.
+fn viewer_picture(bytes: &[u8], sideways: bool) -> Option<Gray> {
+    let (sw, sh) = Gray::size(bytes)?;
+    let scale = viewer_scale((sw, sh), viewer_room(sideways));
+    let (w, h) = (((sw as f32 * scale) as u32).max(1), ((sh as f32 * scale) as u32).max(1));
+    let g = Gray::decode_resized(bytes, w, h)?;
+    Some(if sideways { g.turned() } else { g })
 }
 
 /// Entries of the table of contents shown at a time.
@@ -225,8 +277,13 @@ const CONTENTS_ROWS: usize = 10;
 /// A tap in the middle of a page opens the book's menu (the left third
 /// turns back, the rest forward).
 fn menu_zone(x: u16, y: u16) -> bool {
-    let (x, y) = (x as u32, y as u32);
-    (WIDTH / 3..WIDTH * 2 / 3).contains(&x) && (HEIGHT / 4..HEIGHT * 3 / 4).contains(&y)
+    centre_column(x) && (HEIGHT / 4..HEIGHT * 3 / 4).contains(&(y as u32))
+}
+
+/// The middle third across: taps there don't turn pages. On an image they
+/// open it, anywhere down the page.
+fn centre_column(x: u16) -> bool {
+    (WIDTH / 3..WIDTH * 2 / 3).contains(&(x as u32))
 }
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
@@ -384,6 +441,8 @@ pub struct App<S: Storage> {
     recent: Option<String>,
     /// The sleep screen's cover, full screen.
     sleep_cover: Option<Gray>,
+    /// The image viewer's picture, while it's open.
+    picture: Option<Gray>,
 }
 
 impl<S: Storage> App<S> {
@@ -438,6 +497,7 @@ impl<S: Storage> App<S> {
             favorites,
             recent,
             sleep_cover: None,
+            picture: None,
         }
     }
 
@@ -555,7 +615,10 @@ impl<S: Storage> App<S> {
             return None;
         }
         self.battery = p;
-        matches!(self.screen, Screen::Library { .. } | Screen::Detail { .. } | Screen::Settings { .. } | Screen::Menu { .. } | Screen::Contents { .. })
+        matches!(
+            self.screen,
+            Screen::Library { .. } | Screen::Detail { .. } | Screen::Settings { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::Image { .. }
+        )
             .then(|| self.policy.decide(RefreshMode::Fast))
     }
 
@@ -671,7 +734,7 @@ impl<S: Storage> App<S> {
                 }
             }
             Screen::Menu { selected, reading } => {
-                let (sel, items) = (*selected, menu_items(reading));
+                let (sel, items) = (*selected, menu_items(&**reading));
                 match ev {
                     Event::Home => self.resume(None),
                     Event::Next => self.focus_item((sel + 1) % items.len()),
@@ -686,6 +749,24 @@ impl<S: Storage> App<S> {
                         }
                     },
                     Event::Sleep => unreachable!("handled above"),
+                }
+            }
+            Screen::Image { images, index, sideways, .. } => {
+                let (n, i, side) = (images.len(), *index, *sideways);
+                match ev {
+                    Event::Home => self.resume(None),
+                    Event::Next if n > 1 => self.show_image((i + 1) % n, None),
+                    Event::Prev if n > 1 => self.show_image((i + n - 1) % n, None),
+                    Event::Power => self.show_image(i, Some(!side)),
+                    Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                        "back" => self.resume(None),
+                        "turn" => self.show_image(i, Some(!side)),
+                        "image:-1" if n > 1 => self.show_image((i + n - 1) % n, None),
+                        "image:1" if n > 1 => self.show_image((i + 1) % n, None),
+                        _ => return None,
+                    },
+                    Event::Sleep => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Contents { selected, reading } => {
@@ -746,6 +827,14 @@ impl<S: Storage> App<S> {
                     Event::Prev => false,
                     Event::Power => {
                         let mode = self.open_menu();
+                        return Some(self.policy.decide(mode));
+                    }
+                    Event::Tap { x, y }
+                        if centre_column(x)
+                            && let Some(i) = reader.page_images().iter().position(|(_, r)| r.contains(embedded_graphics::prelude::Point::new(x as i32, y as i32))) =>
+                    {
+                        // An image opens on its own screen.
+                        let mode = self.view_images(i);
                         return Some(self.policy.decide(mode));
                     }
                     Event::Tap { x, y } if menu_zone(x, y) => {
@@ -919,6 +1008,10 @@ impl<S: Storage> App<S> {
     /// settings), leaving the library in its place for the moment.
     fn take_reading(&mut self) -> Option<Screen<S::File>> {
         match core::mem::replace(&mut self.screen, Screen::Library { selected: 0 }) {
+            Screen::Image { reading, .. } => {
+                self.picture = None;
+                Some(*reading)
+            }
             Screen::Menu { reading, .. } | Screen::Contents { reading, .. } => Some(*reading),
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
@@ -963,6 +1056,10 @@ impl<S: Storage> App<S> {
                 let current = reader.chapter_number().0.saturating_sub(1);
                 self.screen = Screen::Contents { selected: current, reading: alloc::boxed::Box::new(reading) };
             }
+            "image" => {
+                self.screen = reading;
+                return self.view_images(0);
+            }
             "settings" => {
                 let library = reading_book(&reading).unwrap_or(0);
                 self.screen = Screen::Settings { selected: 0, library, before: self.settings, reading: Some(alloc::boxed::Box::new(reading)) };
@@ -988,6 +1085,35 @@ impl<S: Storage> App<S> {
             Screen::Reader { book, .. } => self.go_library(book),
             _ => self.go_library(0),
         }
+    }
+
+    /// Open the images of the page showing (the book's reader is the
+    /// screen), at image `i`.
+    fn view_images(&mut self, i: usize) -> RefreshMode {
+        let Screen::Epub { reader, .. } = &self.screen else { return RefreshMode::Full };
+        let images: Vec<String> = reader.page_images().into_iter().map(|(p, _)| p).collect();
+        if images.is_empty() {
+            return RefreshMode::Full;
+        }
+        self.note_progress();
+        self.save_progress();
+        self.turned_at = None;
+        let reading = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 });
+        self.screen = Screen::Image { images, index: 0, sideways: false, reading: alloc::boxed::Box::new(reading) };
+        self.show_image(i, None)
+    }
+
+    /// Show image `i` of the viewer's page, `sideways` or not (`None`: as
+    /// suits its shape).
+    fn show_image(&mut self, i: usize, sideways: Option<bool>) -> RefreshMode {
+        let Screen::Image { images, index, sideways: side, reading } = &mut self.screen else { return RefreshMode::Full };
+        let Screen::Epub { reader, .. } = &mut **reading else { return RefreshMode::Full };
+        *index = i.min(images.len() - 1);
+        self.picture = None; // the old one goes before the new one is made
+        let bytes = reader.read_file(&images[*index]);
+        *side = sideways.unwrap_or_else(|| bytes.as_deref().and_then(Gray::size).is_some_and(better_sideways));
+        self.picture = bytes.and_then(|b| viewer_picture(&b, *side));
+        RefreshMode::Full
     }
 
     /// Jump to chapter `i` of the contents and read on from there.
@@ -1158,6 +1284,7 @@ impl<S: Storage> App<S> {
             Screen::Sleep { book, .. } => self.draw_screen(fb, "sleep", self.sleep_state(*book)),
             Screen::Menu { selected, reading } => self.draw_screen(fb, "menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.draw_screen(fb, "contents", self.contents_state(*selected, reading)),
+            Screen::Image { images, index, sideways, .. } => self.draw_screen(fb, "image", self.image_state(images.len(), *index, *sideways)),
         }
         self.fonts.trim(GLYPH_BUDGET);
     }
@@ -1177,7 +1304,7 @@ impl<S: Storage> App<S> {
     }
 
     fn ctx(&self) -> Ctx<'_> {
-        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref() }
+        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref().or(self.picture.as_ref()) }
     }
 
     /// The script's tree for `name`, laid out on the whole screen. Screens
@@ -1215,6 +1342,7 @@ impl<S: Storage> App<S> {
             Screen::Settings { selected, .. } => self.screen_tree("settings", self.settings_state(*selected)),
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
+            Screen::Image { images, index, sideways, .. } => self.screen_tree("image", self.image_state(images.len(), *index, *sideways)),
             _ => return None,
         };
         tree.ok()?.hit(x as i32, y as i32).map(String::from)
@@ -1353,6 +1481,16 @@ impl<S: Storage> App<S> {
             .set("list_page", (first / CONTENTS_ROWS + 1) as Integer)
             .set("list_pages", all.len().div_ceil(CONTENTS_ROWS) as Integer)
             .set("title", reader.title());
+        t
+    }
+
+    fn image_state(&self, count: usize, index: usize, sideways: bool) -> Table {
+        let mut t = Table::new();
+        t.set("count", count as Integer)
+            .set("index", (index + 1) as Integer)
+            .set("sideways", sideways)
+            .set("shown", self.picture.is_some())
+            .set("battery", self.battery.map(|b| b as Integer));
         t
     }
 
@@ -1914,7 +2052,9 @@ mod tests {
         a.handle(Event::Power); // reading
         a.handle(Event::Power); // menu
         let Screen::Menu { reading, .. } = &a.screen else { panic!("no menu") };
-        assert_eq!(menu_items(reading), ["contents", "settings", "details"]);
+        // (Its first page may be a cover: "image" comes second then.)
+        let items = menu_items(reading);
+        assert_eq!((items[0], &items[items.len() - 2..]), ("contents", &["settings", "details"][..]));
         a.handle(Event::Power); // contents
         let Screen::Contents { selected, .. } = a.screen else { panic!("no contents") };
         a.render(&mut Framebuffer::new());
@@ -1953,6 +2093,109 @@ mod tests {
         a.handle(Event::Prev);
         a.handle(Event::Power);
         assert!(matches!(a.screen, Screen::Detail { .. }));
+    }
+
+    /// A stored (uncompressed) zip of `files`.
+    fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        for (name, data) in files {
+            let offset = out.len() as u32;
+            let header = |sig: u32, central: bool| {
+                let mut h = Vec::new();
+                h.extend(sig.to_le_bytes());
+                if central {
+                    h.extend(20u16.to_le_bytes());
+                }
+                h.extend([20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, stored, time, date, crc
+                h.extend((data.len() as u32).to_le_bytes());
+                h.extend((data.len() as u32).to_le_bytes());
+                h.extend((name.len() as u16).to_le_bytes());
+                h.extend(0u16.to_le_bytes());
+                if central {
+                    h.extend([0u8; 10]);
+                    h.extend(offset.to_le_bytes());
+                }
+                h.extend(name.as_bytes());
+                h
+            };
+            out.extend(header(0x0403_4b50, false));
+            out.extend(*data);
+            central.extend(header(0x0201_4b50, true));
+        }
+        let cd = out.len() as u32;
+        out.extend(&central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend((files.len() as u16).to_le_bytes());
+        out.extend((files.len() as u16).to_le_bytes());
+        out.extend((central.len() as u32).to_le_bytes());
+        out.extend(cd.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    /// A gray PNG, `w` x `h`, darker to the right.
+    fn gray_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let data: Vec<u8> = (0..h).flat_map(|_| (0..w).map(move |x| (255 - x * 255 / w) as u8)).collect();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+        out
+    }
+
+    /// One chapter: a line of text, a wide image, a tall one.
+    fn epub_with_images() -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Figures</dc:title></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="w" href="wide.png" media-type="image/png"/><item id="t" href="tall.png" media-type="image/png"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+        let chapter = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>A figure follows.</p><p><img src="wide.png"/></p><p><img src="tall.png"/></p></body></html>"#;
+        let (wide, tall) = (gray_png(600, 150), gray_png(100, 160));
+        stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("c.xhtml", chapter), ("wide.png", &wide), ("tall.png", &tall)])
+    }
+
+    #[test]
+    fn images_open_on_their_own_page() {
+        let mut a = App::new(mem(vec![("f.epub".to_owned(), epub_with_images())]), fonts());
+        a.handle(Event::Power); // detail
+        a.handle(Event::Power); // reading
+        let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
+        let images = reader.page_images();
+        assert_eq!(images.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["wide.png", "tall.png"]);
+        let page = reader.position();
+        // A tap on the second image, in the middle column, opens it upright
+        // (tall); the wide one shows turned, nearly the screen's height.
+        let r = images[1].1;
+        let (cx, cy) = ((WIDTH / 2) as u16, (r.top_left.y + r.size.height as i32 / 2) as u16);
+        assert!(r.contains(embedded_graphics::prelude::Point::new(cx as i32, cy as i32)), "the tall image spans the middle: {r:?}");
+        assert_eq!(a.handle(Event::Tap { x: cx, y: cy }), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Image { index: 1, sideways: false, .. }));
+        let g = a.picture.as_ref().expect("a picture");
+        assert_eq!((g.width, g.height), (300, 480), "3x at most, not the whole height");
+        a.handle(Event::Next); // the page's next image, wrapping round
+        assert!(matches!(a.screen, Screen::Image { index: 0, sideways: true, .. }));
+        let g = a.picture.as_ref().unwrap();
+        assert_eq!((g.width, g.height), (WIDTH * 150 / 600 * (HEIGHT - VIEWER_BAR) / WIDTH, HEIGHT - VIEWER_BAR));
+        a.render(&mut Framebuffer::new());
+        // Power turns it upright: the width of the screen.
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Image { sideways: false, .. }));
+        assert_eq!(a.picture.as_ref().map(|g| (g.width, g.height)), Some((WIDTH, 120)));
+        // Back to the same page, the picture let go.
+        let tree = a.screen_tree("image", a.image_state(2, 0, false)).unwrap();
+        let at = find_tap(&tree, "back").expect("a back button");
+        a.handle(Event::Tap { x: at.0, y: at.1 });
+        let Screen::Epub { reader, .. } = &a.screen else { panic!("not back to the book") };
+        assert_eq!(reader.position(), page);
+        assert!(a.picture.is_none());
+        // The menu offers the images too.
+        a.handle(Event::Power);
+        let Screen::Menu { reading, .. } = &a.screen else { panic!("no menu") };
+        assert_eq!(menu_items(reading), ["image", "settings", "details"]);
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Image { index: 0, .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
     }
 
     #[test]

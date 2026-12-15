@@ -30,8 +30,9 @@ mkdir -p "$out"
 # Interface icons: Lucide (ISC, lucide.dev; fonts-src/lucide.ttf is
 # lucide-static 1.91.0's font/lucide.ttf). Only the icons crates/core/src/icons.rs
 # uses, by codepoint (font/codepoints.json): chevron-left, bookmark, book-open,
-# compass, folder, settings, table-of-contents, a-large-small, info, library.
+# compass, folder, settings, table-of-contents, a-large-small, info, library,
+# image.
 # Unhinted: the auto-hinter bends their curves.
 "$gen" "$src/lucide.ttf" "$out/icons.ifnt" --sizes 20,24,28,32,40 --hint native \
-  --chars e06e,e060,e05f,e09b,e0d7,e154,e61e,e587,e0f9,e100
+  --chars e06e,e060,e05f,e09b,e0d7,e154,e61e,e587,e0f9,e100,e0f6
 cp "$src"/LICENSE-*.txt "$out"/
