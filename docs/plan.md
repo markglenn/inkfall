@@ -321,6 +321,16 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - The device build links `inkfall-core` and Lua like the QEMU one (newlib,
   `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
 - Concurrency (see below): the background worker on core 1.
+- An event loop that waits, never polls: button and touch interrupts
+  (`Input::wait_for_*`, the GT911's INT line) and timers are awaited with
+  embassy, so the CPU only wakes for input, for background work the app
+  says it has (`App::busy`), or for a timer (battery, idle sleep). The QEMU
+  loop polls today (serial keys and a 20 ms timer, ~50 wake-ups a second
+  when idle; it reads UART0's registers directly because the logger shares
+  the UART): move it to the same shape (UART RX interrupt, or a longer idle
+  timer if QEMU's UART raises none) so it stays a model of the device loop.
+  The simulator already idles near zero (window redrawn only on change: 0.3%
+  of a core, from 13%).
 - Measure on the device: page draw, layout, refresh times (step 4's numbers
   are the simulator's and QEMU's).
 
@@ -330,8 +340,12 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - Verify the grayscale pass on the real panel (text falls back to crisp 1-bit if not).
 
 ### 10. Power
-- Deep sleep with button wake; sleep screen.
-- Measure and tune battery life.
+- Light sleep whenever idle: with the loop in step 8 waiting on interrupts,
+  the S3 should sit in light sleep between page turns (check with embassy's
+  idle hook / esp-hal's power management that it actually gets there).
+- Deep sleep with button wake; sleep screen (done in the app: `Event::Sleep`).
+- Measure and tune battery life: current while idle on a page, per turn,
+  and asleep.
 
 ## Decisions
 

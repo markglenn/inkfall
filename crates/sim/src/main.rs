@@ -114,6 +114,8 @@ struct SimPanel {
     bw_only: bool,
     full: u32,
     fast: u32,
+    /// The display changed since the window last showed it.
+    dirty: bool,
 }
 
 impl SimPanel {
@@ -145,6 +147,7 @@ impl Panel for SimPanel {
             thread::sleep(Duration::from_millis(120));
         }
         self.blit(fb, false);
+        self.dirty = true;
         Ok(())
     }
 }
@@ -295,6 +298,7 @@ fn main() -> ExitCode {
         bw_only,
         full: 0,
         fast: 0,
+        dirty: true,
     };
 
     app.render(&mut fb);
@@ -350,10 +354,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Idle costs next to nothing: the window is redrawn only when the
+    // picture changed (and once a second, in case the desktop lost it), the
+    // screens file is looked at twice a second, and between events the loop
+    // sleeps, as the device will (it waits on its buttons instead).
+    let mut shown_at = Instant::now();
+    let mut checked_ui = Instant::now();
     loop {
-        let display = panel.display.clone();
         let window = panel.window.as_mut().expect("window mode");
-        window.update(&display);
+        if panel.dirty || shown_at.elapsed() >= Duration::from_secs(1) {
+            window.update(&panel.display);
+            panel.dirty = false;
+            shown_at = Instant::now();
+        }
         let events: Vec<_> = window.events().collect();
         for e in events {
             let ev = match e {
@@ -375,7 +388,11 @@ fn main() -> ExitCode {
         }
         // Hot reload: a saved screens file redraws the screen.
         if let Some(p) = &ui_path
-            && modified(p) != ui_stamp
+            && checked_ui.elapsed() >= Duration::from_millis(500)
+            && {
+                checked_ui = Instant::now();
+                modified(p) != ui_stamp
+            }
         {
             ui_stamp = load_ui(&mut app, p);
             app.render(&mut fb);
@@ -392,7 +409,7 @@ fn main() -> ExitCode {
             }
         } else {
             app.draw_ahead(&mut spare);
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(30));
         }
     }
 }
