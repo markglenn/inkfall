@@ -526,6 +526,30 @@ function screens.go_to(s)
   }
 end
 
+-- Notes ----------------------------------------------------------------------
+
+-- A note over the bottom of the page: tall enough for its length (the
+-- longest end in "…"; "Go to note" shows it all). A tap above it closes it.
+function screens.note(s)
+  local height = s.length < 160 and 250 or s.length < 500 and 400 or 560
+  return column{
+    space{ grow = 1, tap = "close" },
+    column{ height = height, pad = { 0, 10, 10, 10 },
+      column{ grow = 1, fill = "paper", border = 2, radius = 14, pad = { 16, 20, 12, 20 }, gap = 10,
+        text{ s.text, font = "reader", size = 22, wrap = true, max_lines = "fit", grow = 1 },
+        row{ height = 48, gap = 12, justify = "end", align = "center",
+          row{ height = 44, pad = { 0, 16 }, radius = 10, border = 2, align = "center", tap = "jump",
+            text{ "Go to note", size = 22 },
+          },
+          row{ height = 44, pad = { 0, 16 }, radius = 10, fill = "ink", align = "center", tap = "close",
+            text{ "Close", font = "ui_bold", size = 22, color = "paper" },
+          },
+        },
+      },
+    },
+  }
+end
+
 -- Image viewer ---------------------------------------------------------------
 
 -- A small outlined button with a word on it.
@@ -584,12 +608,15 @@ end
 -- Reading footers ------------------------------------------------------------
 
 -- Left, middle (centred on the page if it fits) and right, with a bar below.
--- A bookmarked page has a filled bookmark in its top right corner. The
--- footer's style (a setting): "minimal" keeps only the right-hand text and
--- the bar, "off" shows nothing.
-local function footer(style, left, middle, right, done, total, marked)
+-- A bookmarked page has a filled bookmark in its top right corner; after
+-- following a link, "‹ Back" in the top left goes back. The footer's style
+-- (a setting): "minimal" keeps only the right-hand text and the bar, "off"
+-- shows nothing.
+local function footer(style, left, middle, right, done, total, marked, back)
   local page = column{
-    row{ height = 30, pad = { 0, 18 }, justify = "end",
+    row{ height = 30, pad = { 0, 18, 0, 10 }, align = "center",
+      back and row{ align = "center", gap = 2, icon{ "back", size = 20 }, text{ "Back", size = 18 } } or nil,
+      space{ grow = 1 },
       marked and icon{ "bookmark", size = 28, filled = true } or nil,
     },
     space{ grow = 1 },
@@ -624,7 +651,7 @@ function screens.epub_footer(s)
   else
     left = s.chapter_page and (s.chapter_page .. "/" .. s.chapter_pages)
   end
-  return footer(s.style, left, s.chapter or s.title, right, s.percent, 100, s.bookmarked)
+  return footer(s.style, left, s.chapter or s.title, right, s.percent, 100, s.bookmarked, s.back)
 end
 
 -- Plain text: page of pages, the title, percent.

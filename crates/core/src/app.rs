@@ -12,6 +12,7 @@ use core::cell::RefCell;
 use embedded_graphics::{prelude::*, primitives::Rectangle, text::Baseline};
 use lua_nostd::{Integer, Table};
 
+use crate::reader::LinkTarget;
 use crate::{
     cache,
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
@@ -199,13 +200,15 @@ enum Screen<F> {
     GoTo { value: usize, typing: bool, reading: alloc::boxed::Box<Screen<F>> },
     /// The open book's bookmarks; `selected` has the focus.
     Bookmarks { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
+    /// A note, over the page its reference is on: its text, and where it is.
+    Note { text: String, at: Position, reading: alloc::boxed::Box<Screen<F>> },
 }
 
 /// The reading screen underneath `screen`: itself, or the book a menu,
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
@@ -217,7 +220,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -419,6 +422,11 @@ impl Bookmark {
 /// Bookmarks listed a page at a time.
 const MARK_ROWS: usize = 8;
 
+/// After following a link, a tap in the page's top left corner goes back.
+fn back_zone(x: u16, y: u16) -> bool {
+    x < 180 && y < 56
+}
+
 /// A tap in the page's top right corner bookmarks it (or takes the mark off).
 fn mark_zone(x: u16, y: u16) -> bool {
     x as u32 >= WIDTH - 72 && y < 72
@@ -520,6 +528,8 @@ pub struct App<S: Storage> {
     picture: Option<Gray>,
     /// The open EPUB's bookmarks, in reading order.
     marks: Vec<Bookmark>,
+    /// Where a followed link was (book, place), to go back to.
+    link_back: Option<(usize, Position)>,
 }
 
 impl<S: Storage> App<S> {
@@ -576,6 +586,7 @@ impl<S: Storage> App<S> {
             sleep_cover: None,
             picture: None,
             marks: Vec::new(),
+            link_back: None,
         }
     }
 
@@ -712,6 +723,7 @@ impl<S: Storage> App<S> {
                 | Screen::Image { .. }
                 | Screen::GoTo { .. }
                 | Screen::Bookmarks { .. }
+                | Screen::Note { .. }
         )
             .then(|| self.policy.decide(RefreshMode::Fast))
     }
@@ -863,6 +875,16 @@ impl<S: Storage> App<S> {
                     _ => return None,
                 }
             }
+            Screen::Note { .. } => match ev {
+                Event::Power => self.jump_to_note()?,
+                Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                    "jump" => self.jump_to_note()?,
+                    "close" => self.resume_fast(),
+                    _ => return None,
+                },
+                Event::Sleep => unreachable!("handled above"),
+                _ => self.resume_fast(),
+            },
             Screen::Bookmarks { selected, .. } => {
                 let (sel, n) = (*selected, self.marks.len());
                 if n == 0 {
@@ -981,6 +1003,16 @@ impl<S: Storage> App<S> {
                     }
                     Event::Tap { x, y } if mark_zone(x, y) => {
                         let mode = self.toggle_bookmark();
+                        return Some(self.policy.decide(mode));
+                    }
+                    Event::Tap { x, y } if back_zone(x, y) && self.link_back.is_some_and(|(b, _)| b == *book) => {
+                        let mode = self.link_return()?;
+                        return Some(self.policy.decide(mode));
+                    }
+                    Event::Tap { x, y }
+                        if let Some(i) = reader.link_at(x as i32, y as i32, &Typeset { fonts: &self.fonts, hyph: &self.hyph }) =>
+                    {
+                        let mode = self.follow_link(i)?;
                         return Some(self.policy.decide(mode));
                     }
                     Event::Tap { x, y }
@@ -1166,9 +1198,11 @@ impl<S: Storage> App<S> {
                 self.picture = None;
                 Some(*reading)
             }
-            Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } => {
-                Some(*reading)
-            }
+            Screen::Menu { reading, .. }
+            | Screen::Contents { reading, .. }
+            | Screen::GoTo { reading, .. }
+            | Screen::Bookmarks { reading, .. }
+            | Screen::Note { reading, .. } => Some(*reading),
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
                 self.screen = other;
@@ -1249,6 +1283,7 @@ impl<S: Storage> App<S> {
     /// and go to its detail page (EPUB) or the library (plain text).
     fn close_book(&mut self, reading: Screen<S::File>) -> RefreshMode {
         self.screen = reading;
+        self.link_back = None;
         self.note_progress();
         self.save_progress();
         self.turned_at = None;
@@ -1289,6 +1324,57 @@ impl<S: Storage> App<S> {
         *side = sideways.unwrap_or_else(|| bytes.as_deref().and_then(Gray::size).is_some_and(better_sideways));
         self.picture = bytes.and_then(|b| viewer_picture(&b, *side));
         RefreshMode::Full
+    }
+
+    /// Follow link `i` on the page showing (the reader is the screen): a
+    /// note opens over the page; anything else is a jump, remembered so the
+    /// page's top left corner comes back.
+    fn follow_link(&mut self, i: usize) -> Option<RefreshMode> {
+        let Screen::Epub { reader, .. } = &mut self.screen else { return None };
+        match reader.follow(i)? {
+            LinkTarget::Note { text, at } => {
+                let reading = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 });
+                self.screen = Screen::Note { text, at, reading: alloc::boxed::Box::new(reading) };
+                Some(RefreshMode::Fast)
+            }
+            LinkTarget::Jump(at) => Some(self.jump(at)),
+        }
+    }
+
+    /// Go to `at` in the book open (the reader is the screen), remembering
+    /// where it was.
+    fn jump(&mut self, at: Position) -> RefreshMode {
+        let Screen::Epub { book, reader } = &mut self.screen else { return RefreshMode::Full };
+        self.link_back = Some((*book, reader.position()));
+        reader.go_to(at, &Typeset { fonts: &self.fonts, hyph: &self.hyph });
+        self.ahead = None;
+        self.turned_at = self.now;
+        self.note_progress();
+        RefreshMode::Full
+    }
+
+    /// From a note to where it is in the book.
+    fn jump_to_note(&mut self) -> Option<RefreshMode> {
+        let Screen::Note { at, .. } = self.screen else { return None };
+        self.resume(None);
+        Some(self.jump(at))
+    }
+
+    /// Back from a note to the page, as it was.
+    fn resume_fast(&mut self) -> RefreshMode {
+        self.resume(None);
+        RefreshMode::Fast
+    }
+
+    /// Back to where the last link was followed from.
+    fn link_return(&mut self) -> Option<RefreshMode> {
+        let (_, at) = self.link_back.take()?;
+        let Screen::Epub { reader, .. } = &mut self.screen else { return None };
+        reader.go_to(at, &Typeset { fonts: &self.fonts, hyph: &self.hyph });
+        self.ahead = None;
+        self.turned_at = self.now;
+        self.note_progress();
+        Some(RefreshMode::Full)
     }
 
     /// Bookmark the page showing, or take its bookmark off (the reader is
@@ -1545,6 +1631,12 @@ impl<S: Storage> App<S> {
             Screen::Image { images, index, sideways, .. } => self.draw_screen(fb, "image", self.image_state(images.len(), *index, *sideways)),
             Screen::GoTo { value, typing, reading } => self.draw_screen(fb, "go_to", self.goto_state(*value, *typing, reading)),
             Screen::Bookmarks { selected, reading } => self.draw_screen(fb, "bookmarks", self.bookmarks_state(*selected, reading)),
+            Screen::Note { text, reading, .. } => {
+                if let Screen::Epub { book, reader } = &**reading {
+                    self.render_epub(fb, &self.books[*book], reader);
+                }
+                self.draw_screen(fb, "note", self.note_state(text));
+            }
         }
         self.fonts.trim(GLYPH_BUDGET);
     }
@@ -1610,6 +1702,7 @@ impl<S: Storage> App<S> {
             Screen::Image { images, index, sideways, .. } => self.screen_tree("image", self.image_state(images.len(), *index, *sideways)),
             Screen::GoTo { value, typing, reading } => self.screen_tree("go_to", self.goto_state(*value, *typing, reading)),
             Screen::Bookmarks { selected, reading } => self.screen_tree("bookmarks", self.bookmarks_state(*selected, reading)),
+            Screen::Note { text, .. } => self.screen_tree("note", self.note_state(text)),
             _ => return None,
         };
         tree.ok()
@@ -1752,6 +1845,12 @@ impl<S: Storage> App<S> {
         t
     }
 
+    fn note_state(&self, text: &str) -> Table {
+        let mut t = Table::new();
+        t.set("text", text).set("length", text.chars().count() as Integer);
+        t
+    }
+
     fn bookmarks_state(&self, selected: usize, reading: &Screen<S::File>) -> Table {
         let mut t = Table::new();
         t.set("battery", self.battery.map(|b| b as Integer));
@@ -1828,6 +1927,7 @@ impl<S: Storage> App<S> {
         t.set("title", b.title.as_str())
             .set("chapter", chapter)
             .set("bookmarked", marked)
+            .set("back", self.link_back.is_some_and(|(book, _)| self.books.get(book).is_some_and(|x| core::ptr::eq(x, b))))
             .set("style", self.settings.footer().key())
             .set("page", f.page.map(|p| p.0 as Integer))
             .set("pages", f.page.map(|p| p.1 as Integer))
@@ -2679,6 +2779,75 @@ mod tests {
             a.settings.set(Setting::Footer, style);
             a.render(&mut Framebuffer::new());
         }
+    }
+
+    /// A chapter with a footnote (EPUB 3), a note in a notes file (a
+    /// numbered link, as many books do it) and a link to a section of the
+    /// next chapter.
+    fn epub_with_links() -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Links</dc:title></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/><item id="n" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="n"/></spine></package>"#;
+        let filler = "<p>".to_owned() + &"The whale moved slowly across the grey water, and the men watched. ".repeat(4) + "</p>";
+        let c1 = format!(
+            r##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><h1>One</h1>
+<p>Sailed at dawn.<a epub:type="noteref" href="#fn1">1</a> Crew from every port,<a href="notes.xhtml#n2">[2]</a> few had seen a whale. See <a href="c2.xhtml#harpoon">the chapter on harpoons</a> for more.</p>
+{filler}<aside epub:type="footnote" id="fn1"><p>In some editions, at noon.</p></aside></body></html>"##
+        );
+        let c2 = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Two</h1>{filler}{filler}{filler}{filler}<h2 id="harpoon">Harpoons</h2>{filler}</body></html>"#);
+        let notes = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h2>Notes</h2><table><tr><td><a id="n2" href="c1.xhtml">[2]</a></td><td><p>Nantucket, mostly.</p></td></tr></table></body></html>"#;
+        stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("c1.xhtml", c1.as_bytes()), ("c2.xhtml", c2.as_bytes()), ("notes.xhtml", notes)])
+    }
+
+    /// Where on the page link `n` (in the page's order) is drawn.
+    fn link_point(a: &App<Mem>, n: usize) -> (u16, u16) {
+        let r = reader_of(a);
+        let faces = Typeset { fonts: &a.fonts, hyph: &a.hyph };
+        // Scan the text column for the spots that hit each link, in order.
+        let mut seen: Vec<(usize, (u16, u16))> = Vec::new();
+        for y in (30..700).step_by(4) {
+            for x in (24..456).step_by(4) {
+                if let Some(i) = r.link_at(x, y, &faces)
+                    && !seen.iter().any(|s| s.0 == i)
+                {
+                    seen.push((i, (x as u16 + 24, y as u16 + 14)));
+                }
+            }
+        }
+        seen.sort_by_key(|s| s.0);
+        seen[n].1
+    }
+
+    #[test]
+    fn links_open_notes_and_jump_with_a_way_back() {
+        let mut a = App::new(mem(vec![("l.epub".to_owned(), epub_with_links())]), fonts());
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        let start = reader_of(&a).position();
+        // The footnote: its text over the page.
+        let (x, y) = link_point(&a, 0);
+        assert_eq!(a.handle(Event::Tap { x, y }), Some(RefreshMode::Fast));
+        let Screen::Note { text, .. } = &a.screen else { panic!("no note") };
+        assert_eq!(text, "In some editions, at noon.");
+        a.render(&mut Framebuffer::new());
+        tap(&mut a, "close");
+        assert_eq!(reader_of(&a).position(), start);
+        // A numbered link to a notes file: the number and the cell after it.
+        let (x, y) = link_point(&a, 1);
+        a.handle(Event::Tap { x, y });
+        let Screen::Note { text, .. } = &a.screen else { panic!("no note") };
+        assert_eq!(text, "[2] Nantucket, mostly.");
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
+        // A cross-reference jumps; the top left corner comes back.
+        let (x, y) = link_point(&a, 2);
+        assert_eq!(a.handle(Event::Tap { x, y }), Some(RefreshMode::Full));
+        let r = reader_of(&a);
+        assert_eq!(r.position().spine, 1);
+        assert!(r.page_snippet(20).starts_with("Harpoons"), "{:?}", r.page_snippet(20));
+        assert!(a.link_back.is_some());
+        a.handle(Event::Tap { x: 30, y: 15 });
+        assert_eq!(reader_of(&a).position(), start, "back");
+        assert!(a.link_back.is_none());
     }
 
     #[test]
