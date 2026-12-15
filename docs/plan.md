@@ -62,7 +62,7 @@ Gutenberg's header page currently gets paragraph indents it shouldn't.
   poem and a hanging-indent list from a test EPUB look right; tests cover the
   parser and each property.
 
-### 2. Layout cache (done; resume still lays out the current document)
+### 2. Layout cache (done, instant resume too)
 Lay out the book once, store it on the SD card, and use it for everything
 position-related.
 
@@ -76,6 +76,33 @@ position-related.
   size-based estimates.
 - **Done when:** reopening a book shows the right page with no relayout; the
   detail page and footer show exact page counts; the library starts without decoding covers.
+- Instant resume: done. With the position, `.inkfall/<book>.page` (`IKPH`,
+  keyed by book stamp and layout fingerprint) stores where that page lies in
+  its document: its page number and count, and its first line and the next
+  page's as (block, line within the block) (`PageHint`). Reopening with page
+  counts known, `EpubReader::open_with` parses the chapter but typesets only
+  the blocks the page spans (`typeset_blocks`: a block's lines don't depend
+  on the blocks around it, only on the previous block's kind and whether a
+  line came before) and cuts them to the page. The rest of the document is
+  laid out from the parsed chapter at the next idle tick, or before any
+  event (`EpubReader::complete`); until then nothing is drawn ahead. A hint
+  that doesn't fit (another page, book or layout) falls back to the whole
+  document.
+  - Every eligible page of the 27 stress books (59,000) reopened this way is
+    pixel-identical to the whole-document page, with the same footer,
+    position, snippet and bookmark state, and lands on the same page once
+    completed (`pages_opened_from_hints_match_whole_layouts`;
+    `INKFALL_BOOKS=testbooks` runs it over the stress books).
+  - Mid-way through each book's biggest document, on this machine: 165 ms
+    in total for the 27 before, 85 ms after; about 3× for big chapters (KJV
+    12.4 -> 4.3 ms, Les Misérables 8.0 -> 2.5 ms). What remains is opening
+    the zip, parsing the chapter and decoding the page's images.
+  - Found doing this, not yet fixed: a position is only (document, block),
+    and reopening goes to the *last* page starting in that block, so a page
+    that isn't (long paragraphs, poems set as one block) reopens a page or
+    more later. Origin of Species and Leaves of Grass have dozens of such
+    pages mid-book. Fix: save the line within the block too (the hint
+    already has it) and resume to the page holding it.
 
 ### 2b. Technical-book support (done, links and footnotes too; still missing: `all`-style resets beyond margins)
 Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
@@ -291,13 +318,15 @@ still shows under it; a tap there, a swipe up, or Home puts it away.
   skipped. Literata gets ff, fi, fl, ffi, ffl (5 glyphs a size, ~1 KB at
   24 px); Atkinson and Noto Sans Mono have none. v3 fonts still load,
   without ligatures. Rerun `make-fonts.sh` after pulling.
-  - Known issue, left until it shows up in real reading: ligatures stop
-    at style changes and at hyphenation points, because the typesetter
-    measures and draws each piece of a word separately. A word whose
-    hyphenation point falls inside "ffi"/"ffl"/"ff" ("dif-fi-cult",
-    "of-fice") draws as "f" + "ﬁ" instead of "ﬃ" even when it isn't
-    broken there. Fix if seen: when a line doesn't break inside a word,
-    draw the word's pieces as one run.
+  - Ligatures across hyphenation points: done. A word whose hyphenation
+    point falls inside "ffi"/"ffl"/"ff" ("dif-fi-cult", "of-fi-cers") drew
+    as "f" + "ﬁ". Now, when a line doesn't break inside a word, its pieces
+    (cut at hyphenation points or after dashes) are one run again, measured
+    and drawn whole, so ligatures and kerning hold across the cuts. Lines
+    still break where they did (the breaker uses the pieces' widths; joined,
+    a word is at most a pixel or two narrower), so page counts don't change.
+    Still separate: across style changes, and across soft hyphens (the
+    soft hyphen sits between the pieces in the text).
 - Small caps: done. While parsing (`content.rs`), lowercase letters in a
   `font-variant: small-caps` span become capitals in a run at 80% of its
   size, still marked `small_caps` (and left out of the block's main size);

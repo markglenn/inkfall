@@ -10,7 +10,10 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::{image::Gray, reader::PageCounts};
+use crate::{
+    image::Gray,
+    reader::{PageCounts, PageHint},
+};
 
 /// Bump when any cache record's layout changes.
 const VERSION: u16 = 1;
@@ -194,6 +197,39 @@ pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<PageCounts> {
     r.done().then_some(PageCounts { docs, entries })
 }
 
+/// Where the page a book was left at lies in its document, for one layout
+/// (so reopening lays out only that page; see [`PageHint`]).
+pub fn write_hint(stamp: u64, layout: u64, h: &PageHint) -> Vec<u8> {
+    let mut w = Writer::new(b"IKPH", stamp);
+    w.u64(layout);
+    for v in [h.spine, h.page, h.pages, h.start.0, h.start.1] {
+        w.u32(v as u32);
+    }
+    match h.end {
+        Some((b, l)) => {
+            w.u8(1);
+            w.u32(b as u32);
+            w.u32(l as u32);
+        }
+        None => w.u8(0),
+    }
+    w.0
+}
+
+pub fn read_hint(data: &[u8], stamp: u64, layout: u64) -> Option<PageHint> {
+    let mut r = Reader::new(data, b"IKPH", stamp)?;
+    if r.u64()? != layout {
+        return None;
+    }
+    let mut n = || r.u32().map(|v| v as usize);
+    let (spine, page, pages, block, line) = (n()?, n()?, n()?, n()?, n()?);
+    let end = match r.u8()? {
+        0 => None,
+        _ => Some((r.u32()? as usize, r.u32()? as usize)),
+    };
+    r.done().then_some(PageHint { spine, page, pages, start: (block, line), end })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +242,18 @@ mod tests {
         assert_eq!(read_pages(&d, 8, 99), None, "book changed");
         assert_eq!(read_pages(&d, 7, 98), None, "layout changed");
         assert_eq!(read_pages(&d[..d.len() - 1], 7, 99), None, "truncated");
+    }
+
+    #[test]
+    fn hints_round_trip_and_reject_mismatches() {
+        for end in [Some((40, 2)), None] {
+            let h = PageHint { spine: 3, page: 7, pages: 12, start: (31, 5), end };
+            let d = write_hint(7, 99, &h);
+            assert_eq!(read_hint(&d, 7, 99), Some(h));
+            assert_eq!(read_hint(&d, 8, 99), None, "book changed");
+            assert_eq!(read_hint(&d, 7, 98), None, "layout changed");
+            assert_eq!(read_hint(&d[..d.len() - 1], 7, 99), None, "truncated");
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::{
     display::Framebuffer,
     display::DARK,
     image::{Bitmap, Gray},
-    typeset::{Faces, Geometry, Layout, Piece, TLine, paginate, span_px, typeset_lines, typeset_with_images},
+    typeset::{Faces, Geometry, Layout, Piece, TLine, paginate, span_px, typeset_blocks, typeset_lines, typeset_with_images},
 };
 #[cfg(test)]
 use crate::typeset::typeset;
@@ -24,6 +24,22 @@ use crate::typeset::typeset;
 pub struct Position {
     pub spine: usize,
     pub block: usize,
+}
+
+/// Where a page lies in its document: enough to lay that page out alone, so
+/// a book reopens without laying out the whole chapter first (see
+/// [`EpubReader::open`]). Only good for the book file and layout settings it
+/// was taken with: store it under both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageHint {
+    pub spine: usize,
+    /// The page within its document (from 0), and the document's pages.
+    pub page: usize,
+    pub pages: usize,
+    /// Its first line, as (block, line within the block).
+    pub start: (usize, usize),
+    /// The next page's first line, or `None` at the document's end.
+    pub end: Option<(usize, usize)>,
 }
 
 /// Page geometry for book text.
@@ -49,6 +65,9 @@ struct Doc {
     /// Images ready to draw, by block: only those on the pages showing now
     /// or next (decoding is slow and a chapter's images can be large).
     images: BTreeMap<usize, Bitmap>,
+    /// Only the page showing is laid out (from a [`PageHint`]): `lines`
+    /// are its lines, and every other page is empty.
+    partial: bool,
 }
 
 /// What two laid-out documents may hold before background layout (page
@@ -68,7 +87,7 @@ impl Doc {
 
     /// Nothing laid out: one blank page.
     fn empty() -> Self {
-        Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pieces: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() }
+        Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pieces: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new(), partial: false }
     }
 
     fn pieces(&self, l: &TLine) -> &[Piece] {
@@ -114,6 +133,9 @@ pub struct EpubReader<F> {
     hyphenate: bool,
     /// Page counts for the whole book, once the layout cache has them.
     counts: Option<PageCounts>,
+    /// The hint the page showing was laid out from, while the rest of its
+    /// document isn't (see [`complete`](EpubReader::complete)).
+    hint: Option<PageHint>,
 }
 
 /// A table-of-contents entry: its document, fragment and nesting depth.
@@ -224,6 +246,19 @@ fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox
     typeset_with_images(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
 }
 
+/// The `(block, line within the block)` of line `i`, or `None` past the end.
+fn line_place(lines: &[TLine], i: usize) -> Option<(usize, usize)> {
+    let block = lines.get(i)?.block;
+    let first = lines[..i].iter().rposition(|l| l.block != block).map_or(0, |j| j + 1);
+    Some((block, i - first))
+}
+
+/// The index of the line at `(block, line within the block)`, if it's there.
+fn line_index(lines: &[TLine], (block, n): (usize, usize)) -> Option<usize> {
+    let i = lines.iter().position(|l| l.block == block)? + n;
+    (lines.get(i)?.block == block).then_some(i)
+}
+
 /// [`lay_out`]'s lines alone (for counting pages).
 fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
     let sizes = image_sizes(book, ch, pbox);
@@ -232,9 +267,14 @@ fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces
 
 /// The size each of a chapter's images is shown at, by path.
 fn image_sizes<'c, F: Source>(book: &mut Book<F>, ch: &'c Chapter, pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
+    image_sizes_in(book, &ch.blocks, pbox)
+}
+
+/// [`image_sizes`] for some of a chapter's blocks.
+fn image_sizes_in<'c, F: Source>(book: &mut Book<F>, blocks: &'c [inkfall_epub::content::Block], pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
     // Image sizes come from the files' headers (JPEG and PNG).
     let mut sizes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
-    for b in &ch.blocks {
+    for b in blocks {
         if let Kind::Image(path) = &b.kind
             && !sizes.contains_key(path.as_str())
             && let Some(size) = book.read(path).ok().and_then(|bytes| Gray::size(&bytes))
@@ -359,13 +399,34 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
 impl<F: Source> EpubReader<F> {
     /// Start reading `book` at `at`.
     pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
+        Self::open_with(book, at, None, faces, pbox)
+    }
+
+    /// Start reading `book` at `at`, laying out only the page that shows if
+    /// `hint` (taken with this book file and these layout settings) is for
+    /// it. The rest of the document is laid out by
+    /// [`complete`](Self::complete): call it before anything but drawing the
+    /// page and its footer. A hint that doesn't fit is ignored.
+    pub fn open_with(book: Book<F>, at: Position, hint: Option<PageHint>, faces: &impl Faces, pbox: PageBox) -> Self {
         let sizes = book.spine_sizes();
         let entries = toc_entries(&book);
         let top = entries.iter().enumerate().filter(|(_, e)| e.depth == 0).map(|(i, _)| i).collect();
         let hyphenate = hyphenates(&book);
         let empty = Doc::empty();
-        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None };
+        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None, hint: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
+        // The hint's page must be the one reopening at `at` shows: the last
+        // starting at or before its block.
+        if let Some(h) = hint.filter(|h| h.spine == spine && h.start.0 == at.block && h.end.is_none_or(|e| e.0 > at.block)) {
+            let chapter = r.book.chapter(spine).unwrap_or_default();
+            if let Some(doc) = r.layout_page(chapter, h, faces) {
+                r.doc = doc;
+                r.page = h.page;
+                r.hint = Some(h);
+                r.prepare_images();
+                return r;
+            }
+        }
         r.load(spine, faces);
         // The last page starting at or before the saved block.
         r.page = r.doc.pages.iter().rposition(|p| r.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
@@ -422,6 +483,7 @@ impl<F: Source> EpubReader<F> {
     /// [`contents`](Self::contents)): the first page at or after its block.
     /// False if the entry points outside the book.
     pub fn go_to_entry(&mut self, i: usize, faces: &impl Faces) -> bool {
+        self.complete(faces);
         let Some(Entry { spine: Some(spine), frag, .. }) = self.entries.get(i).cloned() else { return false };
         if spine >= self.book.spine_len() {
             return false;
@@ -438,6 +500,7 @@ impl<F: Source> EpubReader<F> {
     /// Go to page `n` of the book (from 0). Needs the page counts: false
     /// before they're known.
     pub fn go_to_page(&mut self, n: usize, faces: &impl Faces) -> bool {
+        self.complete(faces);
         let Some(c) = &self.counts else { return false };
         let total = c.total();
         if total == 0 {
@@ -459,6 +522,7 @@ impl<F: Source> EpubReader<F> {
     /// Go `percent` of the way into the book: by page when the counts are
     /// known, else by the documents' sizes.
     pub fn go_to_percent(&mut self, percent: u8, faces: &impl Faces) {
+        self.complete(faces);
         let percent = percent.min(100) as u64;
         if let Some(total) = self.counts.as_ref().map(PageCounts::total).filter(|&t| t > 0) {
             self.go_to_page((total as u64 * percent / 100) as usize, faces);
@@ -483,6 +547,7 @@ impl<F: Source> EpubReader<F> {
 
     /// Go to the page `at` is on (as opening the book at `at` would).
     pub fn go_to(&mut self, at: Position, faces: &impl Faces) {
+        self.complete(faces);
         let spine = at.spine.min(self.book.spine_len().saturating_sub(1));
         if spine != self.doc.spine {
             self.load(spine, faces);
@@ -609,10 +674,81 @@ impl<F: Source> EpubReader<F> {
     /// Lay out document `spine`. Unreadable documents become empty pages.
     fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
         let chapter = self.book.chapter(spine).unwrap_or_default();
+        self.layout_chapter(spine, chapter, faces)
+    }
+
+    /// Lay out document `spine`, already parsed.
+    fn layout_chapter(&mut self, spine: usize, chapter: Chapter, faces: &impl Faces) -> Doc {
         let Layout { lines, pieces, .. } = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
         let mut pages = paginate(&lines, self.pbox.height);
         pages.shrink_to_fit();
-        Doc { spine, chapter, lines, pieces, pages, images: BTreeMap::new() }
+        Doc { spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: false }
+    }
+
+    /// Lay out only the page `h` describes: the blocks it spans, cut to its
+    /// lines. `None` if the hint doesn't fit the document.
+    fn layout_page(&mut self, chapter: Chapter, h: PageHint, faces: &impl Faces) -> Option<Doc> {
+        let (b0, _) = h.start;
+        let b1 = h.end.map_or(chapter.blocks.len(), |(b, l)| if l > 0 { b + 1 } else { b });
+        if b0 >= b1 || b1 > chapter.blocks.len() || h.page >= h.pages {
+            return None;
+        }
+        let blocks = b0..b1;
+        let sizes = image_sizes_in(&mut self.book, &chapter.blocks[blocks.clone()], self.pbox);
+        let g = Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate, leading: self.pbox.leading };
+        let Layout { mut lines, mut pieces, .. } = typeset_blocks(&chapter, faces, &g, |p| sizes.get(p).copied(), blocks, h.page == 0);
+        drop(sizes);
+        let start = line_index(&lines, h.start)?;
+        // A page ending where a block starts ends with what was laid out.
+        let end = match h.end {
+            Some((_, 0)) | None => lines.len(),
+            Some(e) => line_index(&lines, e)?,
+        };
+        if start >= end {
+            return None;
+        }
+        lines.truncate(end);
+        lines.drain(..start);
+        lines.shrink_to_fit();
+        pieces.shrink_to_fit();
+        let mut pages = alloc::vec![0..0; h.pages];
+        pages[h.page] = 0..lines.len();
+        Some(Doc { spine: h.spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: true })
+    }
+
+    /// Is only the page showing laid out (opened from a [`PageHint`])?
+    pub fn partial(&self) -> bool {
+        self.doc.partial
+    }
+
+    /// Lay out the rest of the document a partial page is in (from the
+    /// chapter already parsed). Nothing to do otherwise.
+    pub fn complete(&mut self, faces: &impl Faces) {
+        if !self.doc.partial {
+            return;
+        }
+        let Doc { spine, chapter, images, .. } = core::mem::replace(&mut self.doc, Doc::empty());
+        let mut doc = self.layout_chapter(spine, chapter, faces);
+        doc.images = images;
+        self.doc = doc;
+        self.page = self.page.min(self.doc.pages.len().saturating_sub(1));
+        self.hint = None;
+        self.prepare_images();
+    }
+
+    /// Where the page showing lies in its document (see [`PageHint`]).
+    pub fn hint(&self) -> Option<PageHint> {
+        if self.doc.partial {
+            return self.hint;
+        }
+        let r = self.doc.pages.get(self.page)?;
+        Some(PageHint {
+            spine: self.doc.spine,
+            page: self.page,
+            pages: self.doc.pages.len(),
+            start: line_place(&self.doc.lines, r.start)?,
+            end: line_place(&self.doc.lines, r.end),
+        })
     }
 
     /// Decode the images of the page showing and the one after it (so it
@@ -657,12 +793,13 @@ impl<F: Source> EpubReader<F> {
     /// Is the reader close enough to the end of this document that the next
     /// should be laid out now (in idle time)?
     pub fn wants_look_ahead(&self) -> bool {
-        !self.looked_ahead && self.page + 3 >= self.doc.pages.len()
+        !self.doc.partial && !self.looked_ahead && self.page + 3 >= self.doc.pages.len()
     }
 
     /// Lay out the next document that has something to show. Background work:
     /// call when idle and [`wants_look_ahead`](Self::wants_look_ahead).
     pub fn look_ahead(&mut self, faces: &impl Faces) {
+        self.complete(faces);
         self.looked_ahead = true;
         for s in self.doc.spine + 1..self.book.spine_len() {
             let d = self.layout(s, faces);
@@ -677,6 +814,7 @@ impl<F: Source> EpubReader<F> {
     /// Next page, moving into the next document at the end of this one.
     /// Returns false at the end of the book.
     pub fn next(&mut self, faces: &impl Faces) -> bool {
+        self.complete(faces);
         let moved = self.step_next(faces);
         self.prepare_images();
         moved
@@ -713,6 +851,7 @@ impl<F: Source> EpubReader<F> {
 
     /// Previous page, moving to the end of the previous document.
     pub fn prev(&mut self, faces: &impl Faces) -> bool {
+        self.complete(faces);
         let moved = self.step_prev(faces);
         self.prepare_images();
         moved
@@ -746,6 +885,12 @@ impl<F: Source> EpubReader<F> {
     pub fn holds(&self, at: Position, next: bool) -> bool {
         let view = if next { self.next_view() } else { Some((&self.doc, self.page)) };
         let Some((doc, page)) = view else { return false };
+        if doc.partial {
+            // Only this page is known: it holds the blocks from its first
+            // to before the next page's first (the first page, any before).
+            let Some(h) = self.hint else { return false };
+            return at.spine == doc.spine && (at.block >= h.start.0 || page == 0) && h.end.is_none_or(|e| at.block < e.0);
+        }
         at.spine == doc.spine && doc.pages.iter().rposition(|p| doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0) == page
     }
 
@@ -780,7 +925,9 @@ impl<F: Source> EpubReader<F> {
 
     /// The page [`next`](Self::next) would show, if it's already laid out.
     fn next_view(&self) -> Option<(&Doc, usize)> {
-        if self.page + 1 < self.doc.pages.len() {
+        if self.doc.partial {
+            None
+        } else if self.page + 1 < self.doc.pages.len() {
             Some((&self.doc, self.page + 1))
         } else {
             self.ahead.as_ref().map(|d| (d, 0))
@@ -871,6 +1018,7 @@ impl<F: Source> EpubReader<F> {
                 let at = |(i, s, _): (usize, usize, Option<&str>)| c.entry_start(i, s);
                 (c.before(doc.spine) + page, this.map_or(0, at), next.map_or(c.total(), at))
             }
+            None if doc.partial => return None,
             None => {
                 let in_doc = |frag| start_page(&doc.lines, &doc.pages, chapter_block(&doc.chapter, frag));
                 let start = match this {
@@ -1155,8 +1303,9 @@ pub(crate) mod speed {
         })
     }
 
+    /// The books in sdcard/, or in `INKFALL_BOOKS` (a folder) if it's set.
     pub fn sd_books() -> Vec<std::path::PathBuf> {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+        let dir = std::env::var("INKFALL_BOOKS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard").into());
         let mut v: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "epub")).collect();
         v.sort();
         v
@@ -1273,5 +1422,68 @@ pub(crate) mod speed {
         }
     }
 
+    /// Real faces with English hyphenation, as the app typesets.
+    struct Hyphenated(Fonts, crate::hyphen::Hyphenator);
+    impl Faces for Hyphenated {
+        fn face(&self, s: inkfall_epub::content::Style) -> &Font {
+            self.0.face(s)
+        }
+        fn hyphenator(&self) -> Option<&crate::hyphen::Hyphenator> {
+            Some(&self.1)
+        }
+    }
+
+    /// Every page reopened from its hint, laid out alone, looks as it does
+    /// laid out with its whole document (text, footer, what it holds), and
+    /// completing it lands on the same page.
+    #[test]
+    fn pages_opened_from_hints_match_whole_layouts() {
+        let Some(fonts) = sd_fonts() else { return };
+        let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
+        for path in sd_books() {
+            let bytes = std::fs::read(&path).unwrap();
+            let open = || Book::open(bytes.clone()).unwrap();
+            let counts = PageCounts::build(&mut open(), &f, PBOX_SPEED);
+            let mut r = EpubReader::open(open(), Position::default(), &f, PBOX_SPEED);
+            r.set_page_counts(counts.clone());
+            let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+            let mut n = 0;
+            loop {
+                let (at, h) = (r.position(), r.hint().unwrap());
+                // Only the last page starting in a block is where reopening
+                // goes (and gets a hint).
+                if h.end.is_none_or(|e| e.0 > h.start.0) {
+                    let mut p = EpubReader::open_with(open(), at, Some(h), &f, PBOX_SPEED);
+                    p.set_page_counts(counts.clone());
+                    let what = format!("{} {h:?}", path.display());
+                    assert!(p.partial(), "{what}: not laid out from the hint");
+                    assert_eq!(p.hint(), Some(h), "{what}");
+                    let _ = a.clear(PAPER);
+                    let _ = b.clear(PAPER);
+                    r.render(&mut a, &f);
+                    p.render(&mut b, &f);
+                    assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{what}: drawn differently");
+                    assert_eq!(p.footer(), r.footer(), "{what}");
+                    assert_eq!((p.position(), p.key(), p.current_entry()), (r.position(), r.key(), r.current_entry()), "{what}");
+                    assert_eq!(p.page_snippet(70), r.page_snippet(70), "{what}");
+                    for block in at.block.saturating_sub(2)..at.block + 40 {
+                        let q = Position { spine: at.spine, block };
+                        assert_eq!(p.holds(q, false), r.holds(q, false), "{what}: holds block {block}");
+                    }
+                    p.complete(&f);
+                    assert!(!p.partial());
+                    assert_eq!((p.key(), p.hint(), p.next_key()), (r.key(), r.hint(), r.next_key()), "{what}: completed");
+                    n += 1;
+                }
+                if !r.next(&f) {
+                    break;
+                }
+            }
+            std::eprintln!("{}: {n} pages reopened from hints", path.display());
+            assert!(n > 100);
+        }
+    }
+
     const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING };
 }
+
