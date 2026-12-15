@@ -182,9 +182,15 @@ Do this before hardware bring-up; the device is much slower.
   its own is filed under the standard one (ff ﬀ, fi ﬁ, fl ﬂ, ffi ﬃ, ffl ﬄ,
   ſt ﬅ, st ﬆ) and rendered by glyph id; others (Literata's "Th") are
   skipped. Literata gets ff, fi, fl, ffi, ffl (5 glyphs a size, ~1 KB at
-  24 px); Atkinson and Noto Sans Mono have none. Ligatures stop at style
-  and hyphenation-fragment boundaries. v3 fonts still load, without
-  ligatures. Rerun `make-fonts.sh` after pulling.
+  24 px); Atkinson and Noto Sans Mono have none. v3 fonts still load,
+  without ligatures. Rerun `make-fonts.sh` after pulling.
+  - Known issue, left until it shows up in real reading: ligatures stop
+    at style changes and at hyphenation points, because the typesetter
+    measures and draws each piece of a word separately. A word whose
+    hyphenation point falls inside "ffi"/"ffl"/"ff" ("dif-fi-cult",
+    "of-fice") draws as "f" + "ﬁ" instead of "ﬃ" even when it isn't
+    broken there. Fix if seen: when a line doesn't break inside a word,
+    draw the word's pieces as one run.
 - Small caps: done. While parsing (`content.rs`), lowercase letters in a
   `font-variant: small-caps` span become capitals in a run at 80% of its
   size, still marked `small_caps` (and left out of the block's main size);
