@@ -4,6 +4,10 @@
 use alloc::{vec, vec::Vec};
 
 use embedded_graphics::prelude::*;
+use miniz_oxide::{
+    DataFormat, MZFlush, MZStatus,
+    inflate::stream::{InflateState, inflate},
+};
 use zune_jpeg::{JpegDecoder, RawImcuRowStatus};
 use zune_png::{
     PngDecoder,
@@ -228,6 +232,198 @@ fn jpeg_frame(bytes: &[u8]) -> Option<JpegFrame> {
     }
 }
 
+/// What the row-at-a-time PNG decode needs from the chunks before the
+/// image data.
+struct PngInfo<'a> {
+    width: usize,
+    height: usize,
+    depth: u8,
+    color: u8,
+    /// The PLTE chunk's RGB triples, and the tRNS chunk: alphas for palette
+    /// entries, or the one transparent gray or RGB value (16 bits a sample).
+    palette: &'a [u8],
+    trns: &'a [u8],
+    /// Where the first IDAT chunk starts.
+    idat: usize,
+}
+
+/// The chunks up to the image data of a PNG that is not interlaced, with a
+/// valid color type and bit depth.
+fn png_info(bytes: &[u8]) -> Option<PngInfo<'_>> {
+    let (width, height, depth, color) = png_header(bytes)?;
+    // IHDR: compression, filter method and interlace after depth and color.
+    let (compression, filter, interlace) = (bytes[26], bytes[27], bytes[28]);
+    let depth_ok = match color {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        2 | 4 | 6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
+    let fits = width > 0 && height > 0 && width <= MAX_DECODE && height <= MAX_DECODE;
+    if !depth_ok || !fits || compression != 0 || filter != 0 || interlace != 0 {
+        return None;
+    }
+    let (mut palette, mut trns): (&[u8], &[u8]) = (&[], &[]);
+    let mut at = PNG_MAGIC.len();
+    loop {
+        let (kind, data) = png_chunk(bytes, at)?;
+        match kind {
+            b"PLTE" => palette = data,
+            b"tRNS" => trns = data,
+            b"IDAT" => break,
+            b"IEND" => return None,
+            _ => {}
+        }
+        at = at.checked_add(12 + data.len())?;
+    }
+    if color == 3 && palette.is_empty() {
+        return None;
+    }
+    Some(PngInfo { width, height, depth: depth as u8, color, palette, trns, idat: at })
+}
+
+/// The type and data of the chunk at `at`; a chunk cut short by the end of
+/// the file keeps what is there.
+fn png_chunk(bytes: &[u8], at: usize) -> Option<(&[u8], &[u8])> {
+    let len = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
+    let kind = bytes.get(at + 4..at + 8)?;
+    let data = bytes.get(at + 8..)?;
+    Some((kind, &data[..len.min(data.len())]))
+}
+
+/// The data of each IDAT chunk in the run starting at `at`, in order.
+struct IdatChunks<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Iterator for IdatChunks<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let (kind, data) = png_chunk(self.bytes, self.at)?;
+        if kind != b"IDAT" {
+            return None;
+        }
+        // Past the end once the file runs out: the next call finds nothing.
+        self.at = self.at.saturating_add(12 + data.len());
+        Some(data)
+    }
+}
+
+impl PngInfo<'_> {
+    fn channels(&self) -> usize {
+        match self.color {
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 1,
+        }
+    }
+
+    /// Sample `i` of an unfiltered scanline, as stored: an index or level
+    /// below 8 bits, 16 bits whole.
+    fn sample(&self, row: &[u8], i: usize) -> u16 {
+        match self.depth {
+            16 => u16::from_be_bytes([row[2 * i], row[2 * i + 1]]),
+            8 => row[i] as u16,
+            d => {
+                let bit = i * d as usize;
+                ((row[bit / 8] >> (8 - d as usize - bit % 8)) & ((1 << d) - 1)) as u16
+            }
+        }
+    }
+
+    /// A gray or color level as 8 bits: the top byte of 16, levels below 8
+    /// bits stretched to 0..=255 (as zune-png does).
+    fn level(&self, v: u16) -> u32 {
+        match self.depth {
+            16 => (v >> 8) as u32,
+            8 => v as u32,
+            d => v as u32 * 255 / ((1 << d) - 1),
+        }
+    }
+
+    /// The transparent value of tRNS sample `c`, cut to the bit depth as
+    /// zune-png does.
+    fn transparent(&self, c: usize) -> Option<u16> {
+        let v = u16::from_be_bytes(self.trns.get(2 * c..2 * c + 2)?.try_into().ok()?);
+        Some(if self.depth == 16 { v } else { v & ((1 << self.depth) - 1) & 255 })
+    }
+
+    /// An unfiltered scanline to gray, as `from_png` converts: Rec. 601 luma,
+    /// composited onto white paper.
+    fn to_gray(&self, row: &[u8], out: &mut [u8]) {
+        let n = self.channels();
+        for (x, px) in out.iter_mut().enumerate() {
+            let s = |c: usize| self.sample(row, x * n + c);
+            let rgb = |r: u32, g: u32, b: u32| (r * 299 + g * 587 + b * 114) / 1000;
+            let (luma, a) = match self.color {
+                0 => {
+                    let v = s(0);
+                    (self.level(v), if self.transparent(0) == Some(v) { 0 } else { 255 })
+                }
+                2 => {
+                    let (r, g, b) = (s(0), s(1), s(2));
+                    let clear = self.trns.len() >= 6 && [r, g, b] == [0, 1, 2].map(|c| self.transparent(c).unwrap_or(0));
+                    (rgb(self.level(r), self.level(g), self.level(b)), if clear { 0 } else { 255 })
+                }
+                3 => {
+                    let i = s(0) as usize;
+                    // Entries past the palette are black, as in zune-png.
+                    let e = self.palette.get(3 * i..3 * i + 3).unwrap_or(&[0, 0, 0]);
+                    (rgb(e[0] as u32, e[1] as u32, e[2] as u32), self.trns.get(i).copied().unwrap_or(255) as u32)
+                }
+                4 => (self.level(s(0)), self.level(s(1))),
+                _ => (rgb(self.level(s(0)), self.level(s(1)), self.level(s(2))), self.level(s(3))),
+            };
+            *px = ((luma * a + 255 * (255 - a)) / 255) as u8;
+        }
+    }
+}
+
+/// Undo a PNG scanline's filter, given the unfiltered row above (zeros for
+/// the first). `false` for an unknown filter.
+fn unfilter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> bool {
+    match filter {
+        0 => {}
+        1 => {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+        2 => {
+            for (p, &up) in row.iter_mut().zip(prev) {
+                *p = p.wrapping_add(up);
+            }
+        }
+        3 => {
+            for i in 0..row.len() {
+                let left = if i >= bpp { row[i - bpp] } else { 0 };
+                row[i] = row[i].wrapping_add(((left as u16 + prev[i] as u16) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..row.len() {
+                let (a, c) = if i >= bpp { (row[i - bpp], prev[i - bpp]) } else { (0, 0) };
+                let b = prev[i];
+                let p = a as i16 + b as i16 - c as i16;
+                let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
+                let predictor = if pa <= pb && pa <= pc {
+                    a
+                } else if pb <= pc {
+                    b
+                } else {
+                    c
+                };
+                row[i] = row[i].wrapping_add(predictor);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn within_budget(bytes: &[u8]) -> bool {
     decode_cost(bytes).is_some_and(|c| c <= DECODE_BUDGET)
 }
@@ -263,15 +459,15 @@ impl Gray {
     /// Baseline JPEGs in YCbCr or gray, the usual kind, are decoded a strip of
     /// 8 or 16 rows at a time into the shrinking, so they never exist full
     /// size: Moby Dick's 1663x2560 cover takes about 80 KB on the way instead
-    /// of 4.3 MB, and any size works. Everything else is decoded whole first,
-    /// within [`DECODE_BUDGET`].
+    /// of 4.3 MB, and any size works. PNGs that aren't interlaced are
+    /// decoded a row at a time the same way (see [`png_rows`](Self::png_rows)).
+    /// Everything else is decoded whole first, within [`DECODE_BUDGET`].
     pub fn decode_resized(bytes: &[u8], w: u32, h: u32) -> Option<Self> {
         if w == 0 || h == 0 || (w as usize).saturating_mul(h as usize) > DECODE_BUDGET {
             return None;
         }
-        if !bytes.starts_with(PNG_MAGIC)
-            && let Some(streamed) = Self::jpeg_strips(bytes, w, h)
-        {
+        let streamed = if bytes.starts_with(PNG_MAGIC) { Self::png_rows(bytes, w, h) } else { Self::jpeg_strips(bytes, w, h) };
+        if let Some(streamed) = streamed {
             return streamed;
         }
         Self::decode(bytes).map(|g| g.resize(w, h))
@@ -333,6 +529,64 @@ impl Gray {
             return Some(None);
         }
         Some(Some(shrink.finish()))
+    }
+
+    /// The row-at-a-time PNG decode of [`decode_resized`](Self::decode_resized):
+    /// the image data is inflated a scanline at a time, unfiltered against the
+    /// row above, turned to gray as [`from_png`](Self::from_png) does and fed
+    /// to the shrinking. It holds the inflate window (about 43 KB), two
+    /// scanlines and the output, whatever the image's size. `None` if the PNG
+    /// is not one it handles (interlaced, or headers it can't read),
+    /// `Some(None)` if it is but no row decodes.
+    fn png_rows(bytes: &[u8], w: u32, h: u32) -> Option<Option<Self>> {
+        let png = png_info(bytes)?;
+        let channels = png.channels();
+        let bits = channels * png.depth as usize;
+        let stride = png.width.checked_mul(bits)?.div_ceil(8);
+        // Bytes per pixel for the filters (a byte, below 8 bits a pixel).
+        let bpp = (bits / 8).max(1);
+        // The scanline being inflated (its filter byte first) and the one
+        // above it, unfiltered: zeros above the first.
+        let mut cur = vec![0u8; 1 + stride];
+        let mut prev = vec![0u8; 1 + stride];
+        let mut gray = vec![0u8; png.width];
+        let mut state = InflateState::new_boxed(DataFormat::ZLibIgnoreChecksum);
+        let mut chunks = IdatChunks { bytes, at: png.idat };
+        let mut input: &[u8] = &[];
+        let mut shrink = Shrink::new(png.width as u32, png.height as u32, w, h);
+        let mut y = 0;
+        // Truncated or broken: the rows that arrived are kept, the rest is
+        // paper, as with JPEGs.
+        'rows: while y < png.height {
+            let mut filled = 0;
+            while filled < cur.len() {
+                // With the input used up, the window may still hold
+                // inflated bytes: keep asking until nothing comes.
+                if input.is_empty()
+                    && let Some(data) = chunks.next()
+                {
+                    input = data;
+                    continue;
+                }
+                let r = inflate(&mut state, input, &mut cur[filled..], MZFlush::None);
+                input = &input[r.bytes_consumed..];
+                filled += r.bytes_written;
+                let progress = r.bytes_consumed + r.bytes_written > 0;
+                match r.status {
+                    Ok(MZStatus::Ok) if progress => {}
+                    Ok(MZStatus::StreamEnd) if filled == cur.len() => {}
+                    _ => break 'rows,
+                }
+            }
+            if !unfilter(cur[0], &mut cur[1..], &prev[1..], bpp) {
+                break;
+            }
+            png.to_gray(&cur[1..], &mut gray);
+            shrink.row(&gray);
+            core::mem::swap(&mut cur, &mut prev);
+            y += 1;
+        }
+        Some((y > 0).then(|| shrink.finish()))
     }
 
     /// Decode a JPEG or PNG (told apart by their signatures).
@@ -701,6 +955,185 @@ mod tests {
         for cut in [3, 40, STRIPS_420.len() / 2, STRIPS_420.len() - 2] {
             let _ = Gray::decode_resized(&STRIPS_420[..cut], 20, 14);
         }
+    }
+
+    /// Pseudo-random bytes from a seed (xorshift), with some runs repeated
+    /// so the filters and tRNS matches see equal neighbours too.
+    fn noise(n: usize, seed: usize) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ seed as u64;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let b = (x >> 24) as u8;
+            let run = if x & 7 == 0 { 1 + (x >> 40) as usize % 6 } else { 1 };
+            out.extend(core::iter::repeat_n(b, run.min(n - out.len())));
+        }
+        out
+    }
+
+    /// Encode with the reference encoder: a filter, optional palette and
+    /// tRNS, and IDAT chunks of at most `idat` bytes (0: all in one).
+    #[allow(clippy::too_many_arguments)]
+    fn png_with(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth, filter: png::Filter, extra: (Option<&[u8]>, Option<&[u8]>), idat: usize, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(color);
+        enc.set_depth(depth);
+        enc.set_filter(filter);
+        if let Some(p) = extra.0 {
+            enc.set_palette(p.to_vec());
+        }
+        if let Some(t) = extra.1 {
+            enc.set_trns(t.to_vec());
+        }
+        let mut writer = enc.write_header().unwrap();
+        if idat == 0 {
+            writer.write_image_data(data).unwrap();
+        } else {
+            let mut stream = writer.stream_writer_with_size(idat).unwrap();
+            std::io::Write::write_all(&mut stream, data).unwrap();
+            stream.finish().unwrap();
+        }
+        drop(writer);
+        out
+    }
+
+    extern crate std;
+
+    #[test]
+    fn row_decode_matches_whole_png_decode() {
+        use png::{BitDepth::*, ColorType::*, Filter};
+        let palette: Vec<u8> = (0..=255u8).flat_map(|i| [i, i.wrapping_mul(37), 255 - i]).collect();
+        let short_palette: Vec<u8> = palette[..3 * 10].to_vec();
+        let alphas: Vec<u8> = (0..=255u8).map(|i| i.wrapping_mul(73)).collect();
+        type Case<'a> = (png::ColorType, png::BitDepth, Option<&'a [u8]>, Option<&'a [u8]>);
+        let cases: &[Case] = &[
+            (Grayscale, One, None, None),
+            (Grayscale, Two, None, None),
+            (Grayscale, Four, None, None),
+            (Grayscale, Eight, None, None),
+            (Grayscale, Sixteen, None, None),
+            (Grayscale, Four, None, Some(&[0, 5])),
+            (Grayscale, Eight, None, Some(&[0, 9])),
+            (Rgb, Eight, None, None),
+            (Rgb, Sixteen, None, None),
+            (Rgb, Eight, None, Some(&[0, 9, 0, 48, 0, 211])),
+            (Indexed, One, Some(&palette[..6]), None),
+            (Indexed, Two, Some(&palette[..12]), None),
+            (Indexed, Four, Some(&palette[..48]), None),
+            (Indexed, Eight, Some(&palette), None),
+            (Indexed, Eight, Some(&palette), Some(&alphas[..100])),
+            (Indexed, Four, Some(&palette[..48]), Some(&alphas[..7])),
+            // Indexes past a short palette.
+            (Indexed, Eight, Some(&short_palette), None),
+            (GrayscaleAlpha, Eight, None, None),
+            (GrayscaleAlpha, Sixteen, None, None),
+            (Rgba, Eight, None, None),
+            (Rgba, Sixteen, None, None),
+        ];
+        let (sw, sh) = (37u32, 23u32);
+        for (k, &(color, depth, plte, trns)) in cases.iter().enumerate() {
+            let samples = match color {
+                Rgb => 3,
+                GrayscaleAlpha => 2,
+                Rgba => 4,
+                _ => 1,
+            };
+            let stride = (sw as usize * samples * depth as usize).div_ceil(8);
+            let mut data = noise(stride * sh as usize, k);
+            // Hit the tRNS value now and then.
+            if color == Grayscale && depth == Eight && trns.is_some() {
+                data.iter_mut().step_by(5).for_each(|p| *p = 9);
+            }
+            if color == Rgb && trns.is_some() {
+                data.as_chunks_mut::<3>().0.iter_mut().step_by(4).for_each(|p| *p = [9, 48, 211]);
+            }
+            for filter in [Filter::Adaptive, Filter::NoFilter, Filter::Sub, Filter::Up, Filter::Avg, Filter::Paeth] {
+                for idat in [0, 7] {
+                    let bytes = png_with(sw, sh, color, depth, filter, (plte, trns), idat, &data);
+                    let whole = Gray::decode(&bytes).unwrap_or_else(|| panic!("{color:?} {depth:?}"));
+                    for (w, h) in [(sw, sh), (20, 14), (7, 5), (1, 1), (80, 50)] {
+                        let rows = Gray::png_rows(&bytes, w, h).unwrap_or_else(|| panic!("{color:?} {depth:?} not streamed")).unwrap();
+                        assert_eq!(rows, whole.resize(w, h), "{color:?} {depth:?} {filter:?} idat {idat} at {w}x{h}");
+                    }
+                    assert_eq!(Gray::decode_resized(&bytes, 20, 14), Some(whole.resize(20, 14)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_decode_matches_past_the_inflate_window() {
+        // Over 32 KB inflated, so the window fills and drains more than
+        // once, and the last of it comes after the input is used up (the
+        // Standard Ebooks logo stopped two thirds down this way).
+        use png::{BitDepth::Eight, ColorType::*};
+        for (k, (color, n)) in [(Grayscale, 1), (GrayscaleAlpha, 2), (Rgb, 3)].into_iter().enumerate() {
+            let (sw, sh) = (300u32, 211u32);
+            // Compressible, as drawings are: the input runs out well
+            // before the output.
+            let len = sw as usize * sh as usize * n;
+            let speckle = noise(len, 40 + k);
+            let data: Vec<u8> = (0..len).map(|i| if i % 97 == 0 { speckle[i] } else { (i / 640) as u8 }).collect();
+            // One IDAT, as most files have: the stream writer splits it.
+            let bytes = png(sw, sh, color, Eight, None, &data);
+            assert_eq!(IdatChunks { bytes: &bytes, at: png_info(&bytes).unwrap().idat }.count(), 1);
+            let whole = Gray::decode(&bytes).unwrap();
+            for (w, h) in [(sw, sh), (97, 61)] {
+                assert_eq!(Gray::png_rows(&bytes, w, h).unwrap().unwrap(), whole.resize(w, h), "{color:?} at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_decode_handles_sixteen_bit_transparency() {
+        // zune-png reads a 16-bit tRNS byte-swapped, so check this by hand.
+        let bytes = png_with(3, 1, png::ColorType::Grayscale, png::BitDepth::Sixteen, png::Filter::Adaptive, (None, Some(&[0x12, 0x34])), 0, &[0x12, 0x34, 0x34, 0x12, 0, 0]);
+        assert_eq!(Gray::decode_resized(&bytes, 3, 1).unwrap().pixels, [255, 0x34, 0]);
+    }
+
+    #[test]
+    fn row_decode_streams_big_pngs() {
+        // Gutenberg's covers: 1600x2400 RGB, 32 MB decoded whole.
+        let (w, h) = (1600u32, 2400u32);
+        let data: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x / 7) as u8, (y / 9) as u8, ((x + y) / 13) as u8])).collect();
+        let bytes = png(w, h, png::ColorType::Rgb, png::BitDepth::Eight, None, &data);
+        assert!(decode_cost(&bytes).unwrap() > DECODE_BUDGET);
+        assert_eq!(Gray::decode(&bytes), None);
+        let g = Gray::decode_fit(&bytes, 120, 180).unwrap();
+        // The same as converting and shrinking the whole picture.
+        let pixels = data.as_chunks::<3>().0.iter().map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8).collect();
+        assert_eq!(g, Gray { width: w, height: h, pixels }.resize(120, 180));
+    }
+
+    #[test]
+    fn interlaced_pngs_decode_whole() {
+        let mut bytes = png(4, 4, png::ColorType::Grayscale, png::BitDepth::Eight, None, &[0; 16]);
+        bytes[28] = 1; // the IHDR's interlace method
+        assert!(Gray::png_rows(&bytes, 2, 2).is_none());
+    }
+
+    #[test]
+    fn truncated_pngs_keep_what_arrived() {
+        let data = noise(37 * 23, 3);
+        let bytes = png_with(37, 23, png::ColorType::Grayscale, png::BitDepth::Eight, png::Filter::Adaptive, (None, None), 64, &data);
+        let one_idat = png(37, 23, png::ColorType::Grayscale, png::BitDepth::Eight, None, &data);
+        let whole = Gray::decode(&bytes).unwrap();
+        for (bytes, cut) in [10, 40, 60, 100, bytes.len() / 2, bytes.len() - 20, bytes.len() - 1].map(|c| (&bytes, c)).into_iter().chain([60, 300, one_idat.len() / 2].map(|c| (&one_idat, c))) {
+            if let Some(g) = Gray::decode_resized(&bytes[..cut], 37, 23) {
+                // Rows that arrived match; the rest is paper.
+                let rows = g.pixels.as_chunks::<37>().0.iter().zip(whole.pixels.as_chunks::<37>().0).take_while(|(a, b)| a == b).count();
+                assert!(g.pixels[rows * 37..].iter().all(|&p| p == 255), "cut {cut}");
+            }
+        }
+        // A broken stream doesn't panic either.
+        let mut bad = bytes.clone();
+        for i in (60..bad.len() - 12).step_by(11) {
+            bad[i] ^= 0x5A;
+        }
+        let _ = Gray::decode_resized(&bad, 20, 14);
     }
 
     #[test]

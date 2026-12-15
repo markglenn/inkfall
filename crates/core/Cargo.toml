@@ -9,6 +9,8 @@ embedded-graphics.workspace = true
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 inkfall-epub = { path = "../epub" }
 lua-nostd = { path = "../lua" }
+# Streaming inflate for PNGs decoded a row at a time.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 # Pinned: 0.5 is a release candidate, and its raw row-by-row output (used to
 # shrink JPEGs a strip at a time) is new in it.
 zune-jpeg = { version = "=0.5.16-rc3", default-features = false }
