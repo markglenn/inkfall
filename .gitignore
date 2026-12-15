@@ -7,3 +7,4 @@ sdcard/*.epub
 sdcard/fonts/*.ifnt
 sdcard/fonts/*.alt
 sdcard/.inkfall/
+testbooks/

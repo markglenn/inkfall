@@ -526,6 +526,11 @@ impl<F: Source> EpubReader<F> {
         best.map(|b| b.1)
     }
 
+    /// How many links the current document has (for [`follow`](Self::follow)).
+    pub fn link_count(&self) -> usize {
+        self.doc.chapter.links.len()
+    }
+
     /// Where link `i` of the page's document leads (see
     /// [`link_at`](Self::link_at)): a note to show over the page, or a
     /// place to go. A link counts as a note when the book says so (a note
