@@ -251,6 +251,7 @@ local SETTING_NAMES = {
   font_size = "Font size",
   margins = "Margins",
   line_spacing = "Line spacing",
+  footer = "Footer",
   refresh = "Full refresh",
 }
 
@@ -307,6 +308,10 @@ end
 local MENU_ITEMS = {
   contents = { icon = "contents", label = "Contents" },
   image = { icon = "image", label = "View image" },
+  ["goto"] = { icon = "hash", label = "Go to page" },
+  bookmarks = { icon = "bookmarks", label = "Bookmarks" },
+  bookmark = { icon = "bookmark_add", label = "Bookmark this page" },
+  unbookmark = { icon = "bookmark_remove", label = "Remove bookmark" },
   settings = { icon = "text", label = "Text settings" },
   details = { icon = "info", label = "About this book" },
   library = { icon = "library", label = "Library" },
@@ -325,13 +330,14 @@ local function where_text(s)
 end
 
 -- One menu item: its icon and name; the focused one is framed.
+-- (Compact: up to seven fit under a two-line title.)
 local function menu_item(it)
   local m = MENU_ITEMS[it.key] or { icon = "book", label = it.key }
-  return row{ height = 76, pad = { 4, 12 },
+  return row{ height = 58, pad = { 2, 12 },
     row{ grow = 1, border = it.selected and 3 or 0, radius = 12, pad = { 0, 14 },
          align = "center", gap = 16, tap = "item:" .. it.key,
-      icon{ m.icon, size = 32 },
-      text{ m.label, size = 26, grow = 1 },
+      icon{ m.icon, size = 28 },
+      text{ m.label, size = 24, grow = 1 },
     },
   }
 end
@@ -360,25 +366,45 @@ function screens.menu(s)
     back_bar(s, "Book"),
     space(8),
     info,
-    space(28),
+    space(20),
     here,
-    space(28),
+    space(20),
     rule{ pad = { 0, SIDE } },
-    space(10),
+    space(8),
     column(items),
   }
 end
 
 -- Contents -------------------------------------------------------------------
 
+-- A list's pager: "‹  2 of 3  ›", taps "page:-1" and "page:1".
+local function pager(s)
+  if (s.list_pages or 1) <= 1 then
+    return nil
+  end
+  local first, last = s.list_page == 1, s.list_page == s.list_pages
+  return row{ height = 64, pad = { 0, SIDE }, align = "center",
+    row{ width = 64, height = 56, justify = "center", align = "center", tap = not first and "page:-1" or nil,
+      text{ first and "" or "‹", font = "ui_bold", size = 36 },
+    },
+    text{ s.list_page .. " of " .. s.list_pages, size = 22, grow = 1, align = "center" },
+    row{ width = 64, height = 56, justify = "center", align = "center", tap = not last and "page:1" or nil,
+      text{ last and "" or "›", font = "ui_bold", size = 36 },
+    },
+  }
+end
+
 -- One entry: the current chapter has a filled bookmark; the focused entry
 -- is framed; its page on the right once page counts are known.
+-- Nested entries (sections in a chapter) are indented, a step a level up
+-- to three, and a size smaller.
 local function contents_entry(e)
+  local depth = math.min(e.depth or 0, 3)
   return row{ height = 56, pad = { 2, 12 },
-    row{ grow = 1, border = e.selected and 3 or 0, radius = 10, pad = { 0, 12 },
+    row{ grow = 1, border = e.selected and 3 or 0, radius = 10, pad = { 0, 12, 0, 12 + depth * 22 },
          align = "center", gap = 10, tap = "chapter:" .. e.index,
       e.current and icon{ "bookmark", size = 24, filled = true } or space(24),
-      text{ e.title, font = e.current and "ui_bold" or "ui", size = 22, grow = 1, max_lines = 1 },
+      text{ e.title, font = e.current and "ui_bold" or "ui", size = depth > 0 and 20 or 22, grow = 1, max_lines = 1 },
       e.page and text{ tostring(e.page), size = 20, align = "end", width = 70 } or nil,
     },
   }
@@ -389,19 +415,6 @@ function screens.contents(s)
   for _, e in ipairs(s.entries or {}) do
     list[#list + 1] = contents_entry(e)
   end
-  local pager = nil
-  if (s.list_pages or 1) > 1 then
-    local first, last = s.list_page == 1, s.list_page == s.list_pages
-    pager = row{ height = 64, pad = { 0, SIDE }, align = "center",
-      row{ width = 64, height = 56, justify = "center", align = "center", tap = not first and "page:-1" or nil,
-        text{ first and "" or "‹", font = "ui_bold", size = 36 },
-      },
-      text{ s.list_page .. " of " .. s.list_pages, size = 22, grow = 1, align = "center" },
-      row{ width = 64, height = 56, justify = "center", align = "center", tap = not last and "page:1" or nil,
-        text{ last and "" or "›", font = "ui_bold", size = 36 },
-      },
-    }
-  end
   return column{
     back_bar(s, "Menu"),
     row{ height = 56, pad = { 0, SIDE }, align = "center",
@@ -409,7 +422,107 @@ function screens.contents(s)
     },
     space(6),
     column(list),
-    pager or space(16),
+    pager(s) or space(16),
+  }
+end
+
+-- Bookmarks ------------------------------------------------------------------
+
+-- One bookmark: its chapter (once page numbers are known) and the words
+-- the page starts with; its page (or percent) on the right, and a button
+-- that takes it off.
+local function bookmark_entry(e)
+  local words = column{ grow = 1, gap = 2,
+    e.chapter and text{ e.chapter, font = "ui_bold", size = 18, max_lines = 1 } or nil,
+    text{ e.label ~= "" and e.label or "(a page with no text)", size = 20, max_lines = e.chapter and 1 or 2 },
+  }
+  return row{ height = 70, pad = { 2, 12 }, gap = 4,
+    row{ grow = 1, border = e.selected and 3 or 0, radius = 10, pad = { 0, 12 },
+         align = "center", gap = 10, tap = "mark:" .. e.index,
+      icon{ "bookmark", size = 24, filled = e.current },
+      words,
+      text{ e.page and tostring(e.page) or (e.percent .. "%"), size = 20, align = "end", width = 64 },
+    },
+    row{ width = 48, justify = "center", align = "center", tap = "remove:" .. e.index,
+      text{ "×", size = 30 },
+    },
+  }
+end
+
+function screens.bookmarks(s)
+  local list = { gap = 0, grow = 1 }
+  for _, e in ipairs(s.entries or {}) do
+    list[#list + 1] = bookmark_entry(e)
+  end
+  return column{
+    back_bar(s, "Menu"),
+    row{ height = 56, pad = { 0, SIDE }, align = "center",
+      text{ "Bookmarks", font = "ui_bold", size = 36 },
+    },
+    space(6),
+    column(list),
+    pager(s) or space(16),
+  }
+end
+
+-- Go to page -----------------------------------------------------------------
+
+-- One key of the number pad.
+local function pad_key(content, tap, filled)
+  return row{ grow = 1, height = 62, radius = 12, border = 2, fill = filled and "ink" or nil,
+              justify = "center", align = "center", tap = tap,
+    content,
+  }
+end
+
+-- The page chosen (big), what's there, a bar to tap anywhere along, and a
+-- number pad. Before page counts are known it works in percent.
+function screens.go_to(s)
+  local pages = s.unit == "page"
+  local shown = (s.typing and s.value == 0) and "" or tostring(s.value)
+  local number = row{ height = 72, pad = { 0, SIDE }, align = "end", gap = 12,
+    text{ pages and shown or (shown .. "%"), font = "ui_bold", size = 56 },
+    pages and text{ "of " .. s.total, size = 26 } or nil,
+  }
+  local about = column{ pad = { 0, SIDE }, gap = 6 }
+  about[#about + 1] = text{ s.chapter or " ", size = 22, max_lines = 1 }
+  about[#about + 1] = text{ pages and ("You're on page " .. s.current)
+                              or ("You're " .. s.current .. "% in; page numbers are still being counted"),
+                            size = 20, wrap = true, max_lines = 2 }
+  -- The bar, in stretches: a tap picks the middle of one.
+  local bar = row{ height = 48, pad = { 0, SIDE }, align = "center" }
+  for k = 0, s.steps - 1 do
+    local filled = (k + 0.5) * 1000 / s.steps <= s.fraction
+    bar[#bar + 1] = row{ grow = 1, height = 48, align = "center", tap = "seek:" .. k,
+      column{ grow = 1, height = filled and 10 or 4, fill = filled and "ink" or "gray" },
+    }
+  end
+  local keys = column{ pad = { 0, SIDE }, gap = 10 }
+  for _, r in ipairs({ { "1", "2", "3" }, { "4", "5", "6" }, { "7", "8", "9" } }) do
+    local line = row{ gap = 10 }
+    for _, d in ipairs(r) do
+      line[#line + 1] = pad_key(text{ d, size = 28 }, "digit:" .. d)
+    end
+    keys[#keys + 1] = line
+  end
+  keys[#keys + 1] = row{ gap = 10,
+    pad_key(icon{ "delete", size = 28 }, "del"),
+    pad_key(text{ "0", size = 28 }, "digit:0"),
+    pad_key(text{ "Go", font = "ui_bold", size = 26, color = "paper" }, "go", true),
+  }
+  return column{
+    back_bar(s, "Menu"),
+    row{ height = 52, pad = { 0, SIDE }, align = "center",
+      text{ pages and "Go to page" or "Go to percent", font = "ui_bold", size = 32 },
+    },
+    number,
+    space(4),
+    about,
+    space(10),
+    bar,
+    space{ grow = 1 },
+    keys,
+    space(20),
   }
 end
 
@@ -471,32 +584,50 @@ end
 -- Reading footers ------------------------------------------------------------
 
 -- Left, middle (centred on the page if it fits) and right, with a bar below.
-local function footer(left, middle, right, done, total)
-  return column{
-    space{ grow = 1 },
-    column{ height = 64, pad = { 10, 28, 0, 28 },
-      row{ height = 32, gap = 20,
-        left and text{ left, size = 20 },
-        text{ middle, size = 20, grow = 1, align = "screen" },
-        text{ right, size = 20 },
-      },
-      progress{ done = done, total = total, height = 6 },
+-- A bookmarked page has a filled bookmark in its top right corner. The
+-- footer's style (a setting): "minimal" keeps only the right-hand text and
+-- the bar, "off" shows nothing.
+local function footer(style, left, middle, right, done, total, marked)
+  local page = column{
+    row{ height = 30, pad = { 0, 18 }, justify = "end",
+      marked and icon{ "bookmark", size = 28, filled = true } or nil,
     },
+    space{ grow = 1 },
   }
+  if style == "off" then
+    return page
+  end
+  if style == "minimal" then
+    left, middle = nil, ""
+  end
+  page[#page + 1] = column{ height = 64, pad = { 10, 28, 0, 28 },
+    row{ height = 32, gap = 20,
+      left and text{ left, size = 20 },
+      text{ middle, size = 20, grow = 1, align = "screen" },
+      text{ right, size = 20 },
+    },
+    progress{ done = done, total = total, height = 6 },
+  }
+  return page
 end
 
--- EPUB: page within the chapter, the chapter's name (the book's title before
--- the first), percent and time left.
+-- EPUB: page within the chapter ("book": within the book), the chapter's
+-- name (the book's title before the first), percent and time left.
 function screens.epub_footer(s)
   local right = s.percent .. "%"
-  if s.minutes_left then
+  if s.minutes_left and s.style ~= "minimal" then
     right = right .. "  •  " .. time_left(s.minutes_left)
   end
-  local left = s.chapter_page and (s.chapter_page .. "/" .. s.chapter_pages)
-  return footer(left, s.chapter or s.title, right, s.percent, 100)
+  local left
+  if s.style == "book" then
+    left = s.page and (s.page .. "/" .. s.pages)
+  else
+    left = s.chapter_page and (s.chapter_page .. "/" .. s.chapter_pages)
+  end
+  return footer(s.style, left, s.chapter or s.title, right, s.percent, 100, s.bookmarked)
 end
 
 -- Plain text: page of pages, the title, percent.
 function screens.text_footer(s)
-  return footer("Page " .. s.page .. " of " .. s.pages, s.title, s.percent .. "%", s.page, s.pages)
+  return footer(s.style, "Page " .. s.page .. " of " .. s.pages, s.title, s.percent .. "%", s.page, s.pages)
 end

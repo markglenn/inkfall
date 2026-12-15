@@ -171,7 +171,7 @@ Do this before hardware bring-up; the device is much slower.
   before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
-### 5b. In-book menu (menu, contents, text settings and image viewer done)
+### 5b. In-book menu (done: menu, contents, text settings, image viewer, go to page, bookmarks, footer setting)
 While reading there was no way to see the contents, jump to a chapter or
 change the text without leaving the book.
 
@@ -184,11 +184,15 @@ change the text without leaving the book.
   move the focus, Power chooses, taps work; "‹ Book" or Home goes back to
   the page as it was (the reader stays open under the menu, and still gets
   page counts finished meanwhile). The position is saved on opening it.
-- Contents: done. Top-level entries, 10 a page, with the page each starts
+- Contents: done. Every entry, nested ones (sections) indented under
+  their chapter, a step a level (up to three) and a size smaller; 10 a page, with the page each starts
   on once counts are known; the current chapter has a filled bookmark and
   the focus when it opens. Prev/Next move by one (a new page of entries is
-  a full refresh), "‹"/"›" by a page, Power or a tap jumps to the chapter's
-  first page (`EpubReader::go_to_chapter`). "‹ Menu" goes back to the menu.
+  a full refresh), "‹"/"›" by a page, Power or a tap jumps to the entry's
+  first page (`EpubReader::go_to_entry`). "‹ Menu" goes back to the menu.
+  The mark is on the deepest entry the page is in; the footer and menu
+  still count top-level chapters only. Page counts keep a start page for
+  every entry (`PageCounts::entries`; `LAYOUT_VERSION` 7 recounts).
 - Text settings: done. The Settings screen, with "‹ Book"; leaving it goes
   back to the book. If the page changed shape the book opens again at the
   same place (EPUB: the saved block; plain text: the page holding the first
@@ -206,10 +210,27 @@ change the text without leaving the book.
   "‹ n of m ›") step through them. "‹ Book" or Home returns to the page.
   Images under 48 px both ways (ornaments, icons) aren't offered. The
   picture (at most 480x736 gray, ~350 KB) is let go on leaving.
-- Icons added: table-of-contents, a-large-small, info, library, image (Lucide).
-- Next: go to a page or percent; bookmarks (a list in the menu); nested
-  contents entries (depth > 0); the footer's layout as a setting; panning
-  a zoomed image (for figures still too small at full screen).
+- Go to page: done. A number pad (digits, delete, Go), the page chosen
+  with the chapter it's in, and a bar tapped anywhere along (20 stretches).
+  Prev/Next step a hundredth of the book, Power goes. Before page counts
+  are known it works in percent (by document sizes), and switches to the
+  matching page when they arrive.
+- Bookmarks: done (EPUB). A tap in the page's top right corner, or
+  "Bookmark this page" / "Remove bookmark" in the menu, marks the page; a
+  filled bookmark shows in that corner. Saved per book at once
+  (`.inkfall/<book>.marks`: position, percent, page of pages, the page's
+  first words). "Bookmarks" in the menu (when there are any) lists them in
+  reading order with their chapter and page (percent if the page counts
+  changed since), opening on the one at or before the page; × removes one.
+- Footer setting: done. Settings > Footer: Chapter (page in the chapter,
+  as before), Book (page in the book), Minimal (percent and the bar), Off
+  (no footer; the text runs down to a 30 px margin, so pages are laid out
+  again and recounted). The menu's items are more compact (58 px) so up to
+  seven fit.
+- Icons added: table-of-contents, a-large-small, info, library, image,
+  hash, bookmark-plus, bookmark-minus, book-marked, delete (Lucide).
+- Next: panning a zoomed image (for figures still too small at full
+  screen); bookmarks and go to page for plain text; the image viewer's UX.
 - **Done when:** from any page, the contents can be opened, a chapter
   chosen, and the text size changed without losing the place.
 

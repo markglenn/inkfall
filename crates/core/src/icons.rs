@@ -40,10 +40,20 @@ pub enum Icon {
     Library,
     /// A framed picture (an image in a book).
     Image,
+    /// A number sign (go to a page).
+    Hash,
+    /// A bookmark with a plus (add one).
+    BookmarkAdd,
+    /// A bookmark with a minus (remove it).
+    BookmarkRemove,
+    /// A book with a bookmark (the list of bookmarks).
+    Bookmarks,
+    /// A backspace key.
+    Delete,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 11] = [
+    pub const ALL: [Icon; 16] = [
         Icon::Back,
         Icon::Bookmark,
         Icon::Book,
@@ -55,6 +65,11 @@ impl Icon {
         Icon::Info,
         Icon::Library,
         Icon::Image,
+        Icon::Hash,
+        Icon::BookmarkAdd,
+        Icon::BookmarkRemove,
+        Icon::Bookmarks,
+        Icon::Delete,
     ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
@@ -73,6 +88,11 @@ impl Icon {
             Icon::Info => '\u{e0f9}',     // info
             Icon::Library => '\u{e100}',  // library
             Icon::Image => '\u{e0f6}',    // image
+            Icon::Hash => '\u{e0ef}',     // hash
+            Icon::BookmarkAdd => '\u{e23d}',    // bookmark-plus
+            Icon::BookmarkRemove => '\u{e23c}', // bookmark-minus
+            Icon::Bookmarks => '\u{e3f1}',      // book-marked
+            Icon::Delete => '\u{e0ae}',         // delete
         }
     }
 

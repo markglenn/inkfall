@@ -20,7 +20,8 @@ column   = kind("column")    -- children top to bottom
 row      = kind("row")       -- children left to right
 text     = kind("text")      -- text{"words", font=, size=, color=, wrap=, max_lines=, align=, leading=percent}
 icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}: back, bookmark, book,
-                             -- compass, folder, settings, contents, text, info, library, image
+                             -- compass, folder, settings, contents, text, info, library, image,
+                             -- hash, bookmark_add, bookmark_remove, bookmarks, delete
 battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
                              -- ("full": the sleep cover or the viewed image, at its own size)

@@ -80,8 +80,10 @@ pub struct EpubReader<F> {
     looked_ahead: bool,
     /// Uncompressed size of each document, for percent read.
     sizes: Vec<u64>,
-    /// Top-level table-of-contents entries: document index and fragment.
-    chapters: Vec<(Option<usize>, Option<String>)>,
+    /// Every table-of-contents entry, nested ones too, in order.
+    entries: Vec<Entry>,
+    /// The top-level ones (the book's chapters), as indexes into `entries`.
+    top: Vec<usize>,
     pbox: PageBox,
     /// The book is in English (or doesn't say): our patterns apply.
     hyphenate: bool,
@@ -89,9 +91,27 @@ pub struct EpubReader<F> {
     counts: Option<PageCounts>,
 }
 
-/// Top-level table-of-contents entries: document index and fragment.
-fn top_chapters<F: Source>(book: &Book<F>) -> Vec<(Option<usize>, Option<String>)> {
-    book.toc.iter().filter(|t| t.depth == 0).map(|t| (book.spine_index(&t.path), t.fragment.clone())).collect()
+/// A table-of-contents entry: its document, fragment and nesting depth.
+#[derive(Clone, Debug)]
+struct Entry {
+    spine: Option<usize>,
+    frag: Option<String>,
+    depth: u8,
+}
+
+/// Every table-of-contents entry, nested ones too.
+fn toc_entries<F: Source>(book: &Book<F>) -> Vec<Entry> {
+    book.toc.iter().map(|t| Entry { spine: book.spine_index(&t.path), frag: t.fragment.clone(), depth: t.depth }).collect()
+}
+
+/// One entry in the contents, as [`EpubReader::contents`] lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentsEntry {
+    pub title: String,
+    /// 0 for a chapter, 1 for a section in it, and so on.
+    pub depth: u8,
+    /// The page from 1 where it starts, once page counts are known.
+    pub page: Option<usize>,
 }
 
 /// Where a chapter starting at `block` begins: the first page that starts
@@ -108,12 +128,12 @@ fn chapter_block(ch: &Chapter, frag: Option<&str>) -> usize {
 
 /// Page counts for a whole book, built one document at a time (in the
 /// background) and cached: pages per document, and the page within its
-/// document where each top-level chapter starts.
+/// document where each table-of-contents entry starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageCounts {
     pub docs: Vec<u32>,
-    /// One per top-level table-of-contents entry.
-    pub chapters: Vec<u32>,
+    /// One per table-of-contents entry, nested ones too.
+    pub entries: Vec<u32>,
 }
 
 impl PageCounts {
@@ -125,8 +145,8 @@ impl PageCounts {
     /// Count the next document.
     pub fn add_document<F: Source>(&mut self, book: &mut Book<F>, faces: &impl Faces, pbox: PageBox) {
         let spine = self.docs.len();
-        let chapters = top_chapters(book);
-        self.chapters.resize(chapters.len(), 0);
+        let entries = toc_entries(book);
+        self.entries.resize(entries.len(), 0);
         let ch = book.chapter(spine).unwrap_or_default();
         let lines = lay_out(book, &ch, faces, pbox, hyphenates(book));
         if lines.is_empty() {
@@ -135,9 +155,9 @@ impl PageCounts {
         }
         let pages = paginate(&lines, pbox.height);
         self.docs.push(pages.len() as u32);
-        for (i, (s, frag)) in chapters.iter().enumerate() {
-            if *s == Some(spine) {
-                self.chapters[i] = start_page(&lines, &pages, chapter_block(&ch, frag.as_deref())) as u32;
+        for (i, e) in entries.iter().enumerate() {
+            if e.spine == Some(spine) {
+                self.entries[i] = start_page(&lines, &pages, chapter_block(&ch, e.frag.as_deref())) as u32;
             }
         }
     }
@@ -153,6 +173,11 @@ impl PageCounts {
 
     pub fn total(&self) -> usize {
         self.docs.iter().map(|&n| n as usize).sum()
+    }
+
+    /// Where entry `i` starts, counted from the book's first page (from 0).
+    fn entry_start(&self, i: usize, spine: usize) -> usize {
+        self.before(spine) + self.entries.get(i).copied().unwrap_or(0) as usize
     }
 
     /// Pages in the documents before `spine`.
@@ -214,10 +239,11 @@ impl<F: Source> EpubReader<F> {
     /// Start reading `book` at `at`.
     pub fn open(book: Book<F>, at: Position, faces: &impl Faces, pbox: PageBox) -> Self {
         let sizes = book.spine_sizes();
-        let chapters = top_chapters(&book);
+        let entries = toc_entries(&book);
+        let top = entries.iter().enumerate().filter(|(_, e)| e.depth == 0).map(|(i, _)| i).collect();
         let hyphenate = hyphenates(&book);
         let empty = Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new() };
-        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, chapters, pbox, hyphenate, counts: None };
+        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         r.load(spine, faces);
         // The last page starting at or before the saved block.
@@ -237,27 +263,45 @@ impl<F: Source> EpubReader<F> {
         (!t.is_empty()).then_some(t)
     }
 
-    /// The table of contents' top-level entries, in order: (title, the
-    /// page from 1 where it starts once page counts are known). Entries
+    /// The whole table of contents, nested entries too, in order. Entries
     /// pointing outside the book have no page and can't be opened.
-    pub fn contents(&self) -> Vec<(String, Option<usize>)> {
-        let titles = self.book.toc.iter().filter(|t| t.depth == 0).map(|t| t.title.trim());
-        titles
-            .zip(&self.chapters)
+    pub fn contents(&self) -> Vec<ContentsEntry> {
+        self.book
+            .toc
+            .iter()
+            .zip(&self.entries)
             .enumerate()
-            .map(|(i, (title, (spine, _)))| {
-                let page = self.counts.as_ref().zip(*spine).map(|(c, s)| (c.before(s) + c.chapters[i] as usize + 1).min(c.total().max(1)));
-                let title = if title.is_empty() { alloc::format!("Chapter {}", i + 1) } else { String::from(title) };
-                (title, page)
+            .map(|(i, (t, e))| {
+                let page = self.counts.as_ref().zip(e.spine).map(|(c, s)| (c.entry_start(i, s) + 1).min(c.total().max(1)));
+                let title = t.title.trim();
+                let title = if title.is_empty() { alloc::format!("Section {}", i + 1) } else { String::from(title) };
+                ContentsEntry { title, depth: e.depth, page }
             })
             .collect()
     }
 
-    /// Go to the start of top-level chapter `i` (from 0, as in
+    /// How many entries the contents has, nested ones too.
+    pub fn contents_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The contents entry the page showing is in: the last one (in the
+    /// contents' order) that starts at or before it, at any depth.
+    pub fn current_entry(&self) -> Option<usize> {
+        let block = self.doc.block_at(self.page);
+        let spine = self.doc.spine;
+        self.entries.iter().rposition(|e| match e.spine {
+            Some(s) if s < spine => true,
+            Some(s) if s == spine => chapter_block(&self.doc.chapter, e.frag.as_deref()) <= block,
+            _ => false,
+        })
+    }
+
+    /// Go to the start of contents entry `i` (from 0, as in
     /// [`contents`](Self::contents)): the first page at or after its block.
     /// False if the entry points outside the book.
-    pub fn go_to_chapter(&mut self, i: usize, faces: &impl Faces) -> bool {
-        let Some((Some(spine), frag)) = self.chapters.get(i).cloned() else { return false };
+    pub fn go_to_entry(&mut self, i: usize, faces: &impl Faces) -> bool {
+        let Some(Entry { spine: Some(spine), frag, .. }) = self.entries.get(i).cloned() else { return false };
         if spine >= self.book.spine_len() {
             return false;
         }
@@ -268,6 +312,84 @@ impl<F: Source> EpubReader<F> {
         self.page = start_page(&self.doc.lines, &self.doc.pages, block).min(self.doc.pages.len().saturating_sub(1));
         self.prepare_images();
         true
+    }
+
+    /// Go to page `n` of the book (from 0). Needs the page counts: false
+    /// before they're known.
+    pub fn go_to_page(&mut self, n: usize, faces: &impl Faces) -> bool {
+        let Some(c) = &self.counts else { return false };
+        let total = c.total();
+        if total == 0 {
+            return false;
+        }
+        let n = n.min(total - 1);
+        let (mut spine, mut before) = (0, 0);
+        for (s, &d) in c.docs.iter().enumerate() {
+            if n < before + d as usize {
+                spine = s;
+                break;
+            }
+            before += d as usize;
+        }
+        self.show(spine, n - before, faces);
+        true
+    }
+
+    /// Go `percent` of the way into the book: by page when the counts are
+    /// known, else by the documents' sizes.
+    pub fn go_to_percent(&mut self, percent: u8, faces: &impl Faces) {
+        let percent = percent.min(100) as u64;
+        if let Some(total) = self.counts.as_ref().map(PageCounts::total).filter(|&t| t > 0) {
+            self.go_to_page((total as u64 * percent / 100) as usize, faces);
+            return;
+        }
+        let total: u64 = self.sizes.iter().sum();
+        let target = total * percent / 100;
+        let mut before = 0;
+        for (spine, &size) in self.sizes.iter().enumerate() {
+            if target < before + size || spine + 1 == self.sizes.len() {
+                if spine != self.doc.spine {
+                    self.load(spine, faces);
+                }
+                let pages = self.doc.pages.len() as u64;
+                let page = ((target.saturating_sub(before)) * pages).checked_div(size).unwrap_or(0);
+                self.show(spine, page as usize, faces);
+                return;
+            }
+            before += size;
+        }
+    }
+
+    /// Go to the page `at` is on (as opening the book at `at` would).
+    pub fn go_to(&mut self, at: Position, faces: &impl Faces) {
+        let spine = at.spine.min(self.book.spine_len().saturating_sub(1));
+        if spine != self.doc.spine {
+            self.load(spine, faces);
+        }
+        let page = self.doc.pages.iter().rposition(|p| self.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        self.show(spine, page, faces);
+    }
+
+    /// Show page `page` of document `spine` (clamped to its pages).
+    fn show(&mut self, spine: usize, page: usize, faces: &impl Faces) {
+        if spine != self.doc.spine {
+            self.load(spine, faces);
+        }
+        self.page = page.min(self.doc.pages.len().saturating_sub(1));
+        self.prepare_images();
+    }
+
+    /// The title of the chapter page `n` (from 0) is in, once page counts
+    /// are known; `None` before the first chapter.
+    pub fn chapter_at_page(&self, n: usize) -> Option<&str> {
+        let c = self.counts.as_ref()?;
+        let (k, _) = self
+            .top
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| self.entries[i].spine.is_some_and(|s| c.entry_start(i, s) <= n))
+            .last()?;
+        self.chapter_title(k + 1)
     }
 
     /// The images on the page showing, worth a closer look, top to bottom:
@@ -420,6 +542,41 @@ impl<F: Source> EpubReader<F> {
         Position { spine: self.doc.spine, block: self.doc.block_at(self.page) }
     }
 
+    /// Is `at` on the page showing (or, with `next`, the one after it): the
+    /// page reopening at `at` would show?
+    pub fn holds(&self, at: Position, next: bool) -> bool {
+        let view = if next { self.next_view() } else { Some((&self.doc, self.page)) };
+        let Some((doc, page)) = view else { return false };
+        at.spine == doc.spine && doc.pages.iter().rposition(|p| doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0) == page
+    }
+
+    /// The text the page showing starts with, about `chars` characters,
+    /// cut at a word (for a bookmark's label).
+    pub fn page_snippet(&self, chars: usize) -> String {
+        let mut out = String::new();
+        let Some(range) = self.doc.pages.get(self.page) else { return out };
+        let Some(first) = self.doc.lines.get(range.start) else { return out };
+        let start = first.pieces.iter().find_map(|p| match p.source {
+            crate::typeset::Source::Text { start, .. } => Some(start as usize),
+            _ => None,
+        });
+        let blocks = &self.doc.chapter.blocks[first.block..];
+        for (i, b) in blocks.iter().enumerate().take(8) {
+            let text = if i == 0 { b.text.get(start.unwrap_or(0)..).unwrap_or("") } else { b.text.as_str() };
+            for word in text.split_whitespace() {
+                if out.chars().count() + word.chars().count() > chars && !out.is_empty() {
+                    out.push('…');
+                    return out;
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+        }
+        out
+    }
+
     /// The page showing now, as (document, page): identifies a screen.
     pub fn key(&self) -> (usize, usize) {
         (self.doc.spine, self.page)
@@ -441,7 +598,7 @@ impl<F: Source> EpubReader<F> {
     /// Give the reader the book's page counts (from the layout cache).
     /// Ignored if they don't fit this book.
     pub fn set_page_counts(&mut self, counts: PageCounts) {
-        if counts.docs.len() == self.book.spine_len() && counts.chapters.len() == self.chapters.len() {
+        if counts.docs.len() == self.book.spine_len() && counts.entries.len() == self.entries.len() {
             self.counts = Some(counts);
         }
     }
@@ -489,15 +646,15 @@ impl<F: Source> EpubReader<F> {
         };
         let block = doc.block_at(page);
         let current = self
-            .chapters
+            .top
             .iter()
-            .filter(|(s, frag)| match s {
-                Some(s) if *s < spine => true,
-                Some(s) if *s == spine => chapter_block(&doc.chapter, frag.as_deref()) <= block,
+            .filter(|&&i| match self.entries[i].spine {
+                Some(s) if s < spine => true,
+                Some(s) if s == spine => chapter_block(&doc.chapter, self.entries[i].frag.as_deref()) <= block,
                 _ => false,
             })
             .count();
-        Footer { chapter: (current, self.chapters.len()), percent, page: page_number, chapter_page: self.chapter_page(doc, page, current) }
+        Footer { chapter: (current, self.top.len()), percent, page: page_number, chapter_page: self.chapter_page(doc, page, current) }
     }
 
     /// Where `page` of `doc` is in its chapter, the first `current` entries
@@ -506,12 +663,16 @@ impl<F: Source> EpubReader<F> {
     /// book's start and end). Exact from page counts; before they're known,
     /// only when the whole chapter is in this document.
     fn chapter_page(&self, doc: &Doc, page: usize, current: usize) -> Option<(usize, usize)> {
-        let entry = |i: usize| Some((i, self.chapters.get(i)?.0?, self.chapters[i].1.as_deref()));
-        let this = (0..current.min(self.chapters.len())).rev().find_map(entry);
-        let next = (current..self.chapters.len()).find_map(entry);
+        // (index into `entries`, document, fragment) of top-level chapter `n`.
+        let entry = |n: usize| {
+            let i = *self.top.get(n)?;
+            Some((i, self.entries[i].spine?, self.entries[i].frag.as_deref()))
+        };
+        let this = (0..current.min(self.top.len())).rev().find_map(entry);
+        let next = (current..self.top.len()).find_map(entry);
         let (here, start, end) = match &self.counts {
             Some(c) => {
-                let at = |(i, s, _): (usize, usize, Option<&str>)| c.before(s) + c.chapters[i] as usize;
+                let at = |(i, s, _): (usize, usize, Option<&str>)| c.entry_start(i, s);
                 (c.before(doc.spine) + page, this.map_or(0, at), next.map_or(c.total(), at))
             }
             None => {

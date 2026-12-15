@@ -172,7 +172,7 @@ pub fn key(file: &str, ext: &str) -> String {
 pub fn write_pages(stamp: u64, layout: u64, counts: &PageCounts) -> Vec<u8> {
     let mut w = Writer::new(b"IKPC", stamp);
     w.u64(layout);
-    for list in [&counts.docs, &counts.chapters] {
+    for list in [&counts.docs, &counts.entries] {
         w.u32(list.len() as u32);
         for &c in list {
             w.u32(c);
@@ -190,8 +190,8 @@ pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<PageCounts> {
         let n = r.u32()? as usize;
         (0..n.min(100_000)).map(|_| r.u32()).collect()
     };
-    let (docs, chapters) = (list()?, list()?);
-    r.done().then_some(PageCounts { docs, chapters })
+    let (docs, entries) = (list()?, list()?);
+    r.done().then_some(PageCounts { docs, entries })
 }
 
 #[cfg(test)]
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn pages_round_trip_and_reject_mismatches() {
-        let c = PageCounts { docs: alloc::vec![3, 0, 12], chapters: alloc::vec![0, 4] };
+        let c = PageCounts { docs: alloc::vec![3, 0, 12], entries: alloc::vec![0, 4] };
         let d = write_pages(7, 99, &c);
         assert_eq!(read_pages(&d, 7, 99), Some(c));
         assert_eq!(read_pages(&d, 8, 99), None, "book changed");
