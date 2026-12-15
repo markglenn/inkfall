@@ -3,7 +3,8 @@
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
---   "back", "read", "favorite", "set:<setting>:<+1|-1>".
+--   "back", "read", "favorite", "set:<setting>:<+1|-1>", "item:<menu item>",
+--   "chapter:<index>", "page:<+1|-1>".
 
 local SIDE = 24          -- left and right margin
 local NAV_H = 104        -- bottom bar
@@ -18,6 +19,17 @@ local function status(s)
   return row{ align = "center", gap = 10,
     text{ s.battery .. "%", size = 24 },
     battery{ s.battery, size = 40 },
+  }
+end
+
+-- The top bar of a screen with somewhere to go back to: "‹ <label>" on
+-- the left (tap "back"), the battery on the right.
+local function back_bar(s, label)
+  return row{ height = 64, pad = { 0, SIDE, 0, 18 }, align = "center", tap = "back",
+    icon{ "back", size = 28 },
+    text{ label, size = 24 },
+    space{ grow = 1 },
+    status(s),
   }
 end
 
@@ -275,12 +287,7 @@ function screens.settings(s)
   -- The sample is set as the book would be: the reading font, its size,
   -- margins and line spacing (wrapped, not justified).
   return column{
-    row{ height = 64, pad = { 0, SIDE, 0, 18 }, align = "center", tap = "back",
-      icon{ "back", size = 28 },
-      text{ "Library", size = 24 },
-      space{ grow = 1 },
-      status(s),
-    },
+    back_bar(s, s.back == "book" and "Book" or "Library"),
     row{ height = 56, pad = { 0, SIDE }, align = "center",
       text{ "Settings", font = "ui_bold", size = 36 },
     },
@@ -291,6 +298,116 @@ function screens.settings(s)
     space(16),
     text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing,
           wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } },
+  }
+end
+
+-- Book menu ------------------------------------------------------------------
+
+local MENU_ITEMS = {
+  contents = { icon = "contents", label = "Contents" },
+  settings = { icon = "text", label = "Text settings" },
+  details = { icon = "info", label = "About this book" },
+  library = { icon = "library", label = "Library" },
+}
+
+-- How far in: "Chapter 3 of 36" and "42%  •  page 161 of 384  •  1h 17m left".
+local function where_text(s)
+  local parts = { s.percent .. "%" }
+  if s.page then
+    parts[#parts + 1] = "page " .. s.page .. " of " .. s.pages
+  end
+  if s.minutes_left then
+    parts[#parts + 1] = time_left(s.minutes_left)
+  end
+  return table.concat(parts, "  •  ")
+end
+
+-- One menu item: its icon and name; the focused one is framed.
+local function menu_item(it)
+  local m = MENU_ITEMS[it.key] or { icon = "book", label = it.key }
+  return row{ height = 76, pad = { 4, 12 },
+    row{ grow = 1, border = it.selected and 3 or 0, radius = 12, pad = { 0, 14 },
+         align = "center", gap = 16, tap = "item:" .. it.key,
+      icon{ m.icon, size = 32 },
+      text{ m.label, size = 26, grow = 1 },
+    },
+  }
+end
+
+function screens.menu(s)
+  local b = s.book
+  local items = { gap = 0 }
+  for _, it in ipairs(s.items) do
+    items[#items + 1] = menu_item(it)
+  end
+  local info = column{ pad = { 0, SIDE }, gap = 6,
+    text{ b.title, font = "ui_bold", size = 30, wrap = true, max_lines = 2 },
+    b.author and text{ b.author, size = 22, max_lines = 1 },
+  }
+  local here = column{ pad = { 0, SIDE }, gap = 8 }
+  if s.chapter then
+    local label = s.chapters and s.chapters > 0 and ("Chapter " .. s.chapter_number .. " of " .. s.chapters) or nil
+    if label then
+      here[#here + 1] = text{ label, size = 20 }
+    end
+    here[#here + 1] = text{ s.chapter, font = "ui_bold", size = 24, wrap = true, max_lines = 2 }
+  end
+  here[#here + 1] = text{ where_text(s), size = 22 }
+  here[#here + 1] = progress{ done = s.percent, total = 100, height = 8 }
+  return column{
+    back_bar(s, "Book"),
+    space(8),
+    info,
+    space(28),
+    here,
+    space(28),
+    rule{ pad = { 0, SIDE } },
+    space(10),
+    column(items),
+  }
+end
+
+-- Contents -------------------------------------------------------------------
+
+-- One entry: the current chapter has a filled bookmark; the focused entry
+-- is framed; its page on the right once page counts are known.
+local function contents_entry(e)
+  return row{ height = 56, pad = { 2, 12 },
+    row{ grow = 1, border = e.selected and 3 or 0, radius = 10, pad = { 0, 12 },
+         align = "center", gap = 10, tap = "chapter:" .. e.index,
+      e.current and icon{ "bookmark", size = 24, filled = true } or space(24),
+      text{ e.title, font = e.current and "ui_bold" or "ui", size = 22, grow = 1, max_lines = 1 },
+      e.page and text{ tostring(e.page), size = 20, align = "end", width = 70 } or nil,
+    },
+  }
+end
+
+function screens.contents(s)
+  local list = { gap = 0, grow = 1 }
+  for _, e in ipairs(s.entries or {}) do
+    list[#list + 1] = contents_entry(e)
+  end
+  local pager = nil
+  if (s.list_pages or 1) > 1 then
+    local first, last = s.list_page == 1, s.list_page == s.list_pages
+    pager = row{ height = 64, pad = { 0, SIDE }, align = "center",
+      row{ width = 64, height = 56, justify = "center", align = "center", tap = not first and "page:-1" or nil,
+        text{ first and "" or "‹", font = "ui_bold", size = 36 },
+      },
+      text{ s.list_page .. " of " .. s.list_pages, size = 22, grow = 1, align = "center" },
+      row{ width = 64, height = 56, justify = "center", align = "center", tap = not last and "page:1" or nil,
+        text{ last and "" or "›", font = "ui_bold", size = 36 },
+      },
+    }
+  end
+  return column{
+    back_bar(s, "Menu"),
+    row{ height = 56, pad = { 0, SIDE }, align = "center",
+      text{ "Contents", font = "ui_bold", size = 36 },
+    },
+    space(6),
+    column(list),
+    pager or space(16),
   }
 end
 

@@ -283,6 +283,10 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
                 "compass" => Icon::Compass,
                 "folder" => Icon::Folder,
                 "settings" => Icon::Settings,
+                "contents" => Icon::Contents,
+                "text" => Icon::Text,
+                "info" => Icon::Info,
+                "library" => Icon::Library,
                 _ => return Err(format!("unknown icon \"{name}\"")),
             };
             Kind::Icon {

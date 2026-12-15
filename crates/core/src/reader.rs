@@ -237,6 +237,39 @@ impl<F: Source> EpubReader<F> {
         (!t.is_empty()).then_some(t)
     }
 
+    /// The table of contents' top-level entries, in order: (title, the
+    /// page from 1 where it starts once page counts are known). Entries
+    /// pointing outside the book have no page and can't be opened.
+    pub fn contents(&self) -> Vec<(String, Option<usize>)> {
+        let titles = self.book.toc.iter().filter(|t| t.depth == 0).map(|t| t.title.trim());
+        titles
+            .zip(&self.chapters)
+            .enumerate()
+            .map(|(i, (title, (spine, _)))| {
+                let page = self.counts.as_ref().zip(*spine).map(|(c, s)| (c.before(s) + c.chapters[i] as usize + 1).min(c.total().max(1)));
+                let title = if title.is_empty() { alloc::format!("Chapter {}", i + 1) } else { String::from(title) };
+                (title, page)
+            })
+            .collect()
+    }
+
+    /// Go to the start of top-level chapter `i` (from 0, as in
+    /// [`contents`](Self::contents)): the first page at or after its block.
+    /// False if the entry points outside the book.
+    pub fn go_to_chapter(&mut self, i: usize, faces: &impl Faces) -> bool {
+        let Some((Some(spine), frag)) = self.chapters.get(i).cloned() else { return false };
+        if spine >= self.book.spine_len() {
+            return false;
+        }
+        if spine != self.doc.spine {
+            self.load(spine, faces);
+        }
+        let block = chapter_block(&self.doc.chapter, frag.as_deref());
+        self.page = start_page(&self.doc.lines, &self.doc.pages, block).min(self.doc.pages.len().saturating_sub(1));
+        self.prepare_images();
+        true
+    }
+
     /// Lay out document `spine`. Unreadable documents become empty pages.
     fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
         let chapter = self.book.chapter(spine).unwrap_or_default();
