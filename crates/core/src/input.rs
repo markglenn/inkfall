@@ -16,4 +16,22 @@ pub enum Event {
     Sleep,
     /// Touch, in logical coordinates (0..480, 0..800).
     Tap { x: u16, y: u16 },
+    /// A touch that moved: down at (`x0`, `y0`), lifted at (`x1`, `y1`).
+    /// The runner sends it instead of a tap once the finger has moved
+    /// more than a few pixels.
+    Swipe { x0: u16, y0: u16, x1: u16, y1: u16 },
+}
+
+impl Event {
+    /// A swipe down from the top edge of the screen (it opens the quick menu).
+    pub fn pulls_down(self) -> bool {
+        matches!(self, Event::Swipe { x0, y0, x1, y1 }
+            if y0 < 64 && y1 >= y0 + 80 && (y1 - y0) > x0.abs_diff(x1))
+    }
+
+    /// A swipe mostly upwards (it closes the quick menu).
+    pub fn pushes_up(self) -> bool {
+        matches!(self, Event::Swipe { x0, y0, x1, y1 }
+            if y0 >= y1 + 60 && (y0 - y1) > x0.abs_diff(x1))
+    }
 }

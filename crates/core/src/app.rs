@@ -22,7 +22,7 @@ use crate::{
     library::{self, BookInfo, Kind},
     image::Gray,
     reader::{self, EpubReader, PageBox, PageCounts, Position},
-    settings::{Setting, Settings},
+    settings::{Frontlight, Setting, Settings},
     storage::Storage,
     text::{self, Layout, Line},
     typeset::Faces,
@@ -202,13 +202,23 @@ enum Screen<F> {
     Bookmarks { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
     /// A note, over the page its reference is on: its text, and where it is.
     Note { text: String, at: Position, reading: alloc::boxed::Box<Screen<F>> },
+    /// The quick menu, pulled down from the top over `back`: the light,
+    /// the font size and a few buttons. `focus`: the item the buttons are
+    /// on (see [`QUICK_ITEMS`]). `opened`: the settings when it opened (it
+    /// saves them on closing if they changed); `laid`: the ones the book
+    /// underneath, if any, is laid out with.
+    Quick { focus: usize, opened: Settings, laid: Settings, back: alloc::boxed::Box<Screen<F>> },
 }
+
+/// What the quick menu's items are called, top to bottom, left to right:
+/// `screens.quick`'s focus and the taps it sends.
+const QUICK_ITEMS: [&str; 7] = ["brightness", "warmth", "font_size", "light", "refresh", "settings", "sleep"];
 
 /// The reading screen underneath `screen`: itself, or the book a menu,
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
@@ -220,7 +230,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -234,7 +244,7 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
 fn holding_ahead<F: inkfall_epub::Source>(screen: &Screen<F>) -> bool {
     match screen {
         Screen::Epub { reader, .. } => reader.heavy_ahead(),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             holding_ahead(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => holding_ahead(reading),
@@ -688,7 +698,9 @@ impl<S: Storage> App<S> {
         // numbers redraw.
         let shown = match &self.screen {
             Screen::Detail { book, .. } => *book == job.book,
-            Screen::Epub { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::GoTo { .. } => reading_book(&self.screen) == Some(job.book),
+            Screen::Epub { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::GoTo { .. } | Screen::Quick { .. } => {
+                reading_book(&self.screen) == Some(job.book)
+            }
             _ => false,
         };
         if let Screen::Epub { book, reader } = underneath(&mut self.screen)
@@ -740,6 +752,7 @@ impl<S: Storage> App<S> {
                 | Screen::GoTo { .. }
                 | Screen::Bookmarks { .. }
                 | Screen::Note { .. }
+                | Screen::Quick { .. }
         )
             .then(|| self.policy.decide(RefreshMode::Fast))
     }
@@ -830,6 +843,41 @@ impl<S: Storage> App<S> {
                 self.ahead = None;
                 return Some(self.policy.decide(RefreshMode::Full));
             }
+            // Swipes: down from the top edge opens the quick menu, up
+            // closes it; others do nothing (yet).
+            _ if matches!(ev, Event::Swipe { .. }) => {
+                let quick = matches!(self.screen, Screen::Quick { .. });
+                let mode = if !quick && ev.pulls_down() {
+                    self.open_quick()
+                } else if quick && ev.pushes_up() {
+                    self.close_quick()
+                } else {
+                    return None;
+                };
+                return Some(self.policy.decide(mode));
+            }
+            Screen::Quick { focus, .. } => {
+                let (f, n) = (*focus, QUICK_ITEMS.len());
+                match ev {
+                    Event::Home => self.close_quick(),
+                    Event::Next => self.focus_quick((f + 1) % n),
+                    Event::Prev => self.focus_quick((f + n - 1) % n),
+                    Event::Power => return self.quick_choose(QUICK_ITEMS[f], None),
+                    Event::Tap { x, y } => {
+                        let action = self.tap_action(x, y)?;
+                        let (item, arg) = match action.split_once(':') {
+                            Some((item, arg)) => (item, Some(arg)),
+                            None => (action.as_str(), None),
+                        };
+                        let item = *QUICK_ITEMS.iter().chain(&["close"]).find(|i| **i == item)?;
+                        if let (Some(i), Screen::Quick { focus, .. }) = (QUICK_ITEMS.iter().position(|i| *i == item), &mut self.screen) {
+                            *focus = i;
+                        }
+                        return self.quick_choose(item, arg);
+                    }
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                }
+            }
             Screen::Library { selected } => {
                 let s = *selected;
                 self.library_event(ev, s)?
@@ -870,7 +918,7 @@ impl<S: Storage> App<S> {
                             self.menu_choose(item)
                         }
                     },
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 }
             }
             Screen::Image { images, index, sideways, .. } => {
@@ -887,7 +935,7 @@ impl<S: Storage> App<S> {
                         "image:1" if n > 1 => self.show_image((i + 1) % n, None),
                         _ => return None,
                     },
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                     _ => return None,
                 }
             }
@@ -898,7 +946,7 @@ impl<S: Storage> App<S> {
                     "close" => self.resume_fast(),
                     _ => return None,
                 },
-                Event::Sleep => unreachable!("handled above"),
+                Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 _ => self.resume_fast(),
             },
             Screen::Bookmarks { selected, .. } => {
@@ -921,7 +969,7 @@ impl<S: Storage> App<S> {
                             a => self.go_to_mark(a.strip_prefix("mark:")?.parse().ok()?)?,
                         }
                     }
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 }
             }
             Screen::GoTo { value, typing, reading } => {
@@ -954,7 +1002,7 @@ impl<S: Storage> App<S> {
                             _ => return None,
                         }
                     }
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 }
             }
             Screen::Contents { selected, reading } => {
@@ -974,18 +1022,18 @@ impl<S: Storage> App<S> {
                             a => self.go_to_entry(a.strip_prefix("chapter:")?.parse().ok()?)?,
                         }
                     }
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 }
             }
             Screen::Settings { selected, .. } => {
                 let sel = *selected;
-                let n = Setting::ALL.len();
+                let n = Setting::TEXT.len();
                 match ev {
                     Event::Home => self.leave_settings(),
                     Event::Next => self.focus_setting((sel + 1) % n),
                     Event::Prev => self.focus_setting((sel + n - 1) % n),
                     Event::Power => {
-                        self.settings.cycle(Setting::ALL[sel]);
+                        self.settings.cycle(Setting::TEXT[sel]);
                         self.settings_changed()
                     }
                     Event::Tap { x, y } => {
@@ -995,7 +1043,7 @@ impl<S: Storage> App<S> {
                         } else {
                             let (key, step) = action.strip_prefix("set:")?.split_once(':')?;
                             let s = Setting::from_key(key)?;
-                            let i = Setting::ALL.iter().position(|&x| x == s)?;
+                            let i = Setting::TEXT.iter().position(|&x| x == s)?;
                             let changed = self.settings.step(s, step.parse().ok()?);
                             if let Screen::Settings { selected, .. } = &mut self.screen {
                                 *selected = i;
@@ -1006,7 +1054,7 @@ impl<S: Storage> App<S> {
                             self.settings_changed()
                         }
                     }
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                 }
             }
             Screen::Epub { book, reader } => {
@@ -1044,7 +1092,7 @@ impl<S: Storage> App<S> {
                         return Some(self.policy.decide(mode));
                     }
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                     Event::Home => {
                         let b = *book;
                         self.note_progress();
@@ -1092,7 +1140,7 @@ impl<S: Storage> App<S> {
                     }
                     // Tap zones: left third back, rest forward.
                     Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
-                    Event::Sleep => unreachable!("handled above"),
+                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                     Event::Home => {
                         let b = *book;
                         self.note_progress();
@@ -1178,6 +1226,162 @@ impl<S: Storage> App<S> {
     fn go_settings(&mut self, library: usize) -> RefreshMode {
         self.screen = Screen::Settings { selected: 0, library, before: self.settings, reading: None };
         RefreshMode::Full
+    }
+
+    /// What the frontlight should show now: off while asleep.
+    pub fn frontlight(&self) -> Frontlight {
+        if matches!(self.screen, Screen::Sleep { .. }) {
+            return Frontlight::default();
+        }
+        self.settings.frontlight()
+    }
+
+    /// Pull the quick menu down over whatever is showing (saving where
+    /// the reader is first, as the book's menu does).
+    fn open_quick(&mut self) -> RefreshMode {
+        self.note_progress();
+        self.save_progress();
+        self.turned_at = None;
+        let back = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 });
+        self.screen = Screen::Quick { focus: 0, opened: self.settings, laid: self.settings, back: alloc::boxed::Box::new(back) };
+        RefreshMode::Fast
+    }
+
+    /// Put the quick menu away, saving the settings if they changed.
+    fn close_quick(&mut self) -> RefreshMode {
+        let Screen::Quick { opened, back, .. } = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 }) else { unreachable!("not open") };
+        self.screen = *back;
+        if self.settings != opened {
+            self.storage.write_cache(Settings::FILE, &self.settings.encode());
+        }
+        if matches!(self.screen, Screen::Epub { .. } | Screen::Reader { .. }) {
+            self.turned_at = self.now;
+        }
+        RefreshMode::Fast
+    }
+
+    fn focus_quick(&mut self, i: usize) -> RefreshMode {
+        if let Screen::Quick { focus, .. } = &mut self.screen {
+            *focus = i;
+        }
+        RefreshMode::Fast
+    }
+
+    /// Do what a quick menu item says. `arg`: a tap's "+1" or "-1" (step
+    /// a level), or a step to set it to (from 1); without one (Power), a
+    /// level steps up, round to the first after the last.
+    fn quick_choose(&mut self, item: &str, arg: Option<&str>) -> Option<RefreshMode> {
+        let mode = match item {
+            "brightness" | "warmth" | "font_size" => {
+                let s = Setting::from_key(item)?;
+                let n = s.options().len();
+                let before = self.settings;
+                match arg {
+                    None => self.settings.cycle(s),
+                    Some(a) if a.starts_with(['+', '-']) => {
+                        self.settings.step(s, a.parse().ok()?);
+                    }
+                    Some(a) => {
+                        let step: usize = a.parse().ok()?;
+                        self.settings.set(s, s.options()[step.clamp(1, n) - 1].0);
+                    }
+                }
+                // Changing the light turns it on.
+                if s != Setting::FontSize {
+                    self.settings.light = true;
+                }
+                if self.settings == before {
+                    return None;
+                }
+                if s.changes_layout() {
+                    self.quick_relayout();
+                }
+                RefreshMode::Fast
+            }
+            "light" => {
+                self.settings.light = !self.settings.light;
+                RefreshMode::Fast
+            }
+            // Away, with a full refresh to clear the ghosts.
+            "refresh" => {
+                self.close_quick();
+                RefreshMode::Full
+            }
+            "settings" => {
+                self.close_quick();
+                if matches!(self.screen, Screen::Settings { .. }) {
+                    return Some(self.policy.decide(RefreshMode::Fast));
+                }
+                match reading_book(&self.screen) {
+                    // From a book: back to it afterwards, as from its menu.
+                    Some(book) => {
+                        let reading = match self.take_reading() {
+                            Some(r) => r,
+                            None => core::mem::replace(&mut self.screen, Screen::Library { selected: 0 }),
+                        };
+                        self.screen = Screen::Settings { selected: 0, library: book, before: self.settings, reading: Some(alloc::boxed::Box::new(reading)) };
+                        RefreshMode::Full
+                    }
+                    None => {
+                        let library = match self.screen {
+                            Screen::Library { selected } | Screen::Detail { book: selected, .. } => selected,
+                            _ => 0,
+                        };
+                        self.go_settings(library)
+                    }
+                }
+            }
+            "sleep" => return self.sleep(),
+            "close" => self.close_quick(),
+            _ => return None,
+        };
+        Some(self.policy.decide(mode))
+    }
+
+    /// The font size changed in the quick menu: lay the book underneath
+    /// out again at the same place, so the page shows the new size while
+    /// the menu is still open; menus over it are closed. Under the
+    /// Settings screen nothing happens yet: leaving it does this.
+    fn quick_relayout(&mut self) {
+        let Screen::Quick { back, laid, .. } = &self.screen else { return };
+        if matches!(**back, Screen::Settings { .. }) {
+            return;
+        }
+        let old = *laid;
+        let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
+        if layout == self.layout {
+            return;
+        }
+        self.layout = layout;
+        self.job = None;
+        (self.pages, self.queue) = load_page_counts(&mut self.storage, &self.books, layout);
+        self.ahead = None;
+        let Screen::Quick { focus, opened, mut back, .. } = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 }) else { unreachable!() };
+        // Plain text keeps its place by the byte its page starts with;
+        // EPUBs by the position saved when the menu opened.
+        let reopened = match underneath(&mut back) {
+            Screen::Epub { book, .. } => {
+                let book = *book;
+                drop(back);
+                self.picture = None;
+                self.open_epub(book).map(|_| ())
+            }
+            Screen::Reader { book, lines, page, .. } => {
+                let (book, at) = (*book, lines.get(*page * text_rows(&page_box(&old))).map_or(0, |l| l.range.start));
+                drop(back);
+                self.picture = None;
+                self.open_text_at(book, Some(at)).map(|_| ())
+            }
+            _ => {
+                self.screen = *back;
+                Some(())
+            }
+        };
+        if reopened.is_none() {
+            self.screen = Screen::Library { selected: 0 };
+        }
+        let back = core::mem::replace(&mut self.screen, Screen::Library { selected: 0 });
+        self.screen = Screen::Quick { focus, opened, laid: self.settings, back: alloc::boxed::Box::new(back) };
     }
 
     /// Open the menu of the book being read (saving where it is first).
@@ -1531,6 +1735,9 @@ impl<S: Storage> App<S> {
         if matches!(self.screen, Screen::Sleep { .. }) {
             return None;
         }
+        if matches!(self.screen, Screen::Quick { .. }) {
+            self.close_quick();
+        }
         self.note_progress();
         self.save_progress();
         let book = match &self.screen {
@@ -1635,12 +1842,18 @@ impl<S: Storage> App<S> {
 
     pub fn render(&self, fb: &mut Framebuffer) {
         let _ = fb.clear(PAPER);
-        match &self.screen {
+        self.draw(fb, &self.screen);
+        self.fonts.trim(GLYPH_BUDGET);
+    }
+
+    /// Draw `screen` (the one showing, or one under the quick menu).
+    fn draw(&self, fb: &mut Framebuffer, screen: &Screen<S::File>) {
+        match screen {
             Screen::Library { selected } => self.draw_screen(fb, "library", self.library_state(*selected)),
             Screen::Detail { book, favorite } => self.draw_screen(fb, "detail", self.detail_state(*book, *favorite)),
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
-            Screen::Settings { selected, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected)),
+            Screen::Settings { selected, reading, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected, reading.is_some())),
             Screen::Sleep { book, .. } => self.draw_screen(fb, "sleep", self.sleep_state(*book)),
             Screen::Menu { selected, reading } => self.draw_screen(fb, "menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.draw_screen(fb, "contents", self.contents_state(*selected, reading)),
@@ -1653,8 +1866,11 @@ impl<S: Storage> App<S> {
                 }
                 self.draw_screen(fb, "note", self.note_state(text));
             }
+            Screen::Quick { focus, back, .. } => {
+                self.draw(fb, back);
+                self.draw_screen(fb, "quick", self.quick_state(*focus));
+            }
         }
-        self.fonts.trim(GLYPH_BUDGET);
     }
 
     /// Replace the screens with `source` (the simulator's hot reload). If it
@@ -1712,13 +1928,14 @@ impl<S: Storage> App<S> {
         let tree = match &self.screen {
             Screen::Library { selected } => self.screen_tree("library", self.library_state(*selected)),
             Screen::Detail { book, favorite } => self.screen_tree("detail", self.detail_state(*book, *favorite)),
-            Screen::Settings { selected, .. } => self.screen_tree("settings", self.settings_state(*selected)),
+            Screen::Settings { selected, reading, .. } => self.screen_tree("settings", self.settings_state(*selected, reading.is_some())),
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
             Screen::Image { images, index, sideways, .. } => self.screen_tree("image", self.image_state(images.len(), *index, *sideways)),
             Screen::GoTo { value, typing, reading } => self.screen_tree("go_to", self.goto_state(*value, *typing, reading)),
             Screen::Bookmarks { selected, reading } => self.screen_tree("bookmarks", self.bookmarks_state(*selected, reading)),
             Screen::Note { text, .. } => self.screen_tree("note", self.note_state(text)),
+            Screen::Quick { focus, .. } => self.screen_tree("quick", self.quick_state(*focus)),
             _ => return None,
         };
         tree.ok()
@@ -1778,9 +1995,9 @@ impl<S: Storage> App<S> {
     /// Each setting: its key, the value showing, whether it's at either end
     /// of its options; the one with the focus; and the reading font's size,
     /// margins and spacing for the sample.
-    fn settings_state(&self, selected: usize) -> Table {
+    fn settings_state(&self, selected: usize, from_book: bool) -> Table {
         let mut list = Table::new();
-        for (i, &s) in Setting::ALL.iter().enumerate() {
+        for (i, &s) in Setting::TEXT.iter().enumerate() {
             let at = self.settings.index(s);
             let mut t = Table::new();
             t.set("key", s.key())
@@ -1790,7 +2007,6 @@ impl<S: Storage> App<S> {
                 .set("selected", i == selected);
             list.push(t);
         }
-        let from_book = matches!(self.screen, Screen::Settings { reading: Some(_), .. });
         let mut t = Table::new();
         t.set("settings", list)
             .set("back", if from_book { "book" } else { "library" })
@@ -1858,6 +2074,31 @@ impl<S: Storage> App<S> {
             .set("list_page", (first / CONTENTS_ROWS + 1) as Integer)
             .set("list_pages", all.len().div_ceil(CONTENTS_ROWS) as Integer)
             .set("title", reader.title());
+        t
+    }
+
+    /// The quick menu: the light's brightness and warmth (as a step of
+    /// their options, from 1), whether it's on, the font size, and the
+    /// item with the focus.
+    fn quick_state(&self, focus: usize) -> Table {
+        let level = |s: Setting| {
+            let mut t = Table::new();
+            let at = self.settings.index(s);
+            t.set("value", self.settings.label(s))
+                .set("step", at as Integer + 1)
+                .set("steps", s.options().len() as Integer)
+                .set("first", at == 0)
+                .set("last", at + 1 == s.options().len());
+            t
+        };
+        let mut t = Table::new();
+        t.set("battery", self.battery.map(|b| b as Integer))
+            .set("focus", QUICK_ITEMS[focus])
+            .set("light", self.settings.light)
+            .set("brightness", level(Setting::Brightness))
+            .set("warmth", level(Setting::Warmth))
+            .set("font_size", level(Setting::FontSize))
+            .set("reading", reading_book(&self.screen).is_some());
         t
     }
 
@@ -2343,6 +2584,131 @@ mod tests {
         n.children.iter().find_map(|c| find_tap(c, tap))
     }
 
+    const PULL: Event = Event::Swipe { x0: 240, y0: 5, x1: 250, y1: 400 };
+
+    /// Tap what the quick menu's script sends `tap` for.
+    fn quick_tap(a: &mut App<Mem>, tap: &str) -> Option<RefreshMode> {
+        let at = find_tap(&a.current_tree().expect("a script screen"), tap).unwrap_or_else(|| panic!("no {tap:?}"));
+        a.handle(Event::Tap { x: at.0, y: at.1 })
+    }
+
+    #[test]
+    fn quick_menu_pulls_down_from_the_top_and_goes_away() {
+        let mut a = app();
+        // Only from the top edge, and down.
+        assert_eq!(a.handle(Event::Swipe { x0: 240, y0: 300, x1: 240, y1: 700 }), None);
+        assert_eq!(a.handle(Event::Swipe { x0: 20, y0: 10, x1: 400, y1: 120 }), None, "mostly sideways");
+        assert_eq!(a.handle(PULL), Some(RefreshMode::Fast));
+        assert!(matches!(a.screen, Screen::Quick { .. }));
+        a.render(&mut Framebuffer::new());
+        assert_eq!(a.handle(PULL), None, "already down");
+        // Away: Home, a tap under it, a swipe up.
+        assert_eq!(a.handle(Event::Home), Some(RefreshMode::Fast));
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        a.handle(PULL);
+        assert_eq!(a.handle(Event::Tap { x: 240, y: 760 }), Some(RefreshMode::Fast), "below the sheet");
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        a.handle(PULL);
+        assert_eq!(a.handle(Event::Swipe { x0: 240, y0: 600, x1: 230, y1: 200 }), Some(RefreshMode::Fast));
+        assert!(matches!(a.screen, Screen::Library { .. }));
+    }
+
+    #[test]
+    fn quick_menu_sets_the_light_and_keeps_it() {
+        let mut a = app();
+        assert_eq!(a.frontlight(), Frontlight::default(), "off at first");
+        a.handle(PULL);
+        quick_tap(&mut a, "light");
+        assert!(a.settings.light);
+        let on = a.frontlight();
+        assert!(on.cool > 0 && on.warm > 0);
+        // A step of the bar, then one more.
+        quick_tap(&mut a, "brightness:10");
+        assert_eq!(a.settings.brightness, 100);
+        assert!(find_tap(&a.current_tree().unwrap(), "brightness:+1").is_none(), "already brightest: no +");
+        quick_tap(&mut a, "warmth:-1");
+        assert_eq!(a.settings.warmth, 20);
+        // The buttons: Next moves the focus, Power steps the level (round).
+        a.handle(Event::Prev);
+        assert!(matches!(a.screen, Screen::Quick { focus: 0, .. }), "the tap focused warmth; back to brightness");
+        a.handle(Event::Power);
+        assert_eq!(a.settings.brightness, 10, "past the last, the first");
+        // Off again keeps the level for next time.
+        quick_tap(&mut a, "light");
+        assert_eq!(a.frontlight(), Frontlight::default());
+        quick_tap(&mut a, "light");
+        a.handle(Event::Home);
+        let a2 = restart(a);
+        assert_eq!((a2.settings.light, a2.settings.brightness, a2.settings.warmth), (true, 10, 20), "saved on closing");
+        // Asleep, the light is off.
+        let mut a = a2;
+        a.handle(Event::Sleep);
+        assert_eq!(a.frontlight(), Frontlight::default());
+        a.handle(Event::Next);
+        assert!(a.frontlight().cool > 0, "back on waking");
+    }
+
+    #[test]
+    fn quick_font_size_lays_the_page_out_again_in_place() {
+        let mut a = app();
+        a.handle(Event::Next);
+        a.handle(Event::Power); // b.txt
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        let start = |a: &App<Mem>, s: &Settings| {
+            let Screen::Quick { back, .. } = &a.screen else { panic!("not open") };
+            let Screen::Reader { lines, page, .. } = &**back else { panic!("not reading") };
+            (lines[page * text_rows(&page_box(s))].range.start, lines.len())
+        };
+        a.handle(PULL);
+        let old = a.settings;
+        let (at, n) = start(&a, &old);
+        quick_tap(&mut a, "font_size:+1");
+        assert!(a.settings.font_px > old.font_px);
+        let (at2, n2) = start(&a, &a.settings.clone());
+        assert!(n2 > n, "bigger text, more lines");
+        assert!(at2 <= at && at - at2 < 400, "the page still holds where it was ({at2} vs {at})");
+        a.render(&mut Framebuffer::new());
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Reader { .. }));
+        assert_eq!(restart(a).settings.font_px, old.font_px + 2, "saved");
+    }
+
+    #[test]
+    fn quick_menu_buttons() {
+        let mut a = app();
+        a.handle(Event::Next);
+        a.handle(Event::Power); // reading b.txt
+        a.handle(PULL);
+        assert_eq!(quick_tap(&mut a, "refresh"), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Reader { .. }), "away, with a full refresh");
+        // Settings from a book returns to the book.
+        a.handle(PULL);
+        quick_tap(&mut a, "settings");
+        assert!(matches!(a.screen, Screen::Settings { reading: Some(_), .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Reader { .. }));
+        // Over the book's menu too.
+        a.handle(Event::Power);
+        a.handle(PULL);
+        a.render(&mut Framebuffer::new());
+        quick_tap(&mut a, "settings");
+        assert!(matches!(a.screen, Screen::Settings { reading: Some(_), .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Reader { .. }));
+        // Sleep puts it away first: waking shows the book.
+        a.handle(PULL);
+        quick_tap(&mut a, "sleep");
+        assert!(matches!(a.screen, Screen::Sleep { .. }));
+        a.handle(Event::Next);
+        assert!(matches!(a.screen, Screen::Reader { .. }));
+        // From the library: the library's settings.
+        a.handle(Event::Home);
+        a.handle(PULL);
+        quick_tap(&mut a, "settings");
+        assert!(matches!(a.screen, Screen::Settings { reading: None, library: 1, .. }));
+    }
+
     #[test]
     fn settings_change_the_page_and_are_kept() {
         let mut a = app();
@@ -2370,7 +2736,7 @@ mod tests {
         a.handle(Event::Power);
         assert_eq!((a.settings.full_every, a.policy.full_every), (20, 20), "refresh applies at once");
         // A tap on +: line spacing.
-        let tree = a.screen_tree("settings", a.settings_state(3)).unwrap();
+        let tree = a.screen_tree("settings", a.settings_state(3, false)).unwrap();
         let at = find_tap(&tree, "set:line_spacing:+1").unwrap();
         a.handle(Event::Tap { x: at.0, y: at.1 });
         assert_eq!(a.settings.label(Setting::LineSpacing), "Relaxed");
