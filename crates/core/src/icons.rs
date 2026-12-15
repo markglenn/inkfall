@@ -38,11 +38,24 @@ pub enum Icon {
     Info,
     /// Books on a shelf (the library).
     Library,
+    /// A framed picture (an image in a book).
+    Image,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 10] =
-        [Icon::Back, Icon::Bookmark, Icon::Book, Icon::Compass, Icon::Folder, Icon::Settings, Icon::Contents, Icon::Text, Icon::Info, Icon::Library];
+    pub const ALL: [Icon; 11] = [
+        Icon::Back,
+        Icon::Bookmark,
+        Icon::Book,
+        Icon::Compass,
+        Icon::Folder,
+        Icon::Settings,
+        Icon::Contents,
+        Icon::Text,
+        Icon::Info,
+        Icon::Library,
+        Icon::Image,
+    ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
     /// list given to `inkfall-fontgen --chars` in `scripts/make-fonts.sh`
@@ -59,6 +72,7 @@ impl Icon {
             Icon::Text => '\u{e587}',     // a-large-small
             Icon::Info => '\u{e0f9}',     // info
             Icon::Library => '\u{e100}',  // library
+            Icon::Image => '\u{e0f6}',    // image
         }
     }
 

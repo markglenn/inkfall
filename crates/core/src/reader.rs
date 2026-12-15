@@ -270,6 +270,33 @@ impl<F: Source> EpubReader<F> {
         true
     }
 
+    /// The images on the page showing, worth a closer look, top to bottom:
+    /// (path in the book, where it's drawn on screen). Images under 48 px
+    /// both ways (icons, ornaments) aren't listed.
+    pub fn page_images(&self) -> Vec<(String, embedded_graphics::primitives::Rectangle)> {
+        let mut out = Vec::new();
+        let Some(range) = self.doc.pages.get(self.page) else { return out };
+        let mut y = self.pbox.top;
+        for (i, l) in self.doc.lines[range.clone()].iter().enumerate() {
+            if i > 0 {
+                y += l.gap_before;
+            }
+            if let (Some((x, w)), Kind::Image(path)) = (l.image, &self.doc.chapter.blocks[l.block].kind)
+                && (w >= 48 || l.height >= 48)
+            {
+                let at = embedded_graphics::prelude::Point::new(self.pbox.left + x as i32, y);
+                out.push((path.clone(), embedded_graphics::primitives::Rectangle::new(at, embedded_graphics::prelude::Size::new(w as u32, l.height.max(1) as u32))));
+            }
+            y += l.height;
+        }
+        out
+    }
+
+    /// A file from the book (an image's bytes, by its path).
+    pub fn read_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.book.read(path).ok()
+    }
+
     /// Lay out document `spine`. Unreadable documents become empty pages.
     fn layout(&mut self, spine: usize, faces: &impl Faces) -> Doc {
         let chapter = self.book.chapter(spine).unwrap_or_default();

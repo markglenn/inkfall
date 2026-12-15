@@ -171,7 +171,7 @@ Do this before hardware bring-up; the device is much slower.
   before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
-### 5b. In-book menu (menu, contents and text settings done)
+### 5b. In-book menu (menu, contents, text settings and image viewer done)
 While reading there was no way to see the contents, jump to a chapter or
 change the text without leaving the book.
 
@@ -193,9 +193,23 @@ change the text without leaving the book.
   back to the book. If the page changed shape the book opens again at the
   same place (EPUB: the saved block; plain text: the page holding the first
   character that showed), else as it was.
-- Icons added: table-of-contents, a-large-small, info, library (Lucide).
+- Image viewer: done. Images on a page are shrunk to the text area (about
+  424x700 at the usual margins), which leaves wide figures and diagrams
+  small. A tap on an image (in the middle third across, anywhere down; the
+  sides still turn pages) or "View image" in the menu (shown when the page
+  has one) opens it on a screen of its own: decoded again from the book at
+  the size it's shown (not the page's copy enlarged), as big as fits under
+  the bar, at most 3x its own size. A wide image is turned a quarter
+  clockwise when that shows it over 15% bigger (a 1200x400 figure: 736
+  high instead of 480 wide, about 1.9x the page's); "Turn" or Power swaps
+  upright and sideways. With several images on the page, Prev/Next (and
+  "‹ n of m ›") step through them. "‹ Book" or Home returns to the page.
+  Images under 48 px both ways (ornaments, icons) aren't offered. The
+  picture (at most 480x736 gray, ~350 KB) is let go on leaving.
+- Icons added: table-of-contents, a-large-small, info, library, image (Lucide).
 - Next: go to a page or percent; bookmarks (a list in the menu); nested
-  contents entries (depth > 0); the footer's layout as a setting.
+  contents entries (depth > 0); the footer's layout as a setting; panning
+  a zoomed image (for figures still too small at full screen).
 - **Done when:** from any page, the contents can be opened, a chapter
   chosen, and the text size changed without losing the place.
 
