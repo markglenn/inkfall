@@ -3,6 +3,15 @@
 E-reader firmware in Rust for the **Xteink X4 Pro** (ESP32-S3, 800x480 e-paper,
 GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). Roadmap and status: [docs/plan.md](docs/plan.md).
 
+<p align="center">
+  <img src="docs/screenshots/library.png" width="24%" alt="Library">
+  <img src="docs/screenshots/detail.png" width="24%" alt="Book details">
+  <img src="docs/screenshots/cover.png" width="24%" alt="Cover page">
+  <img src="docs/screenshots/reader.png" width="24%" alt="Reading Pride and Prejudice">
+</p>
+
+<p align="center"><sub>From the desktop simulator, which runs the same core as the firmware.</sub></p>
+
 ## Layout
 
 | Path | What | Toolchain |
