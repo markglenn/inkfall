@@ -44,8 +44,15 @@ impl Layout {
             return;
         }
 
-        let items: Vec<Item> =
+        let mut items: Vec<Item> =
             tokens.iter().map(|t| Item { width: t.width, break_before: t.break_before, hard_after: t.hard_after, join: Join::Space }).collect();
+        // Keep lone punctuation with its word.
+        for k in 0..items.len().saturating_sub(1) {
+            let (t, next) = (&tokens[k], &tokens[k + 1]);
+            if !t.hard_after && !next.break_before && (opens(&para[t.start..t.end]) || closes(&para[next.start..next.end])) {
+                items[k].join = Join::NoBreak;
+            }
+        }
         for b in break_items(&items, self.space, self.width - self.indent, self.width) {
             out.push(Line {
                 range: base + tokens[b.items.start].start..base + tokens[b.items.end - 1].end,
@@ -119,6 +126,34 @@ pub enum Join {
     Dash,
     /// Preformatted text: the spaces are in the items; may break, at no cost.
     Glue,
+    /// A space that shouldn't break: before a lone closing mark ("word —",
+    /// "word !") or after a lone opening one ("« word"), so no line starts
+    /// with punctuation. Breaks only when nothing else fits.
+    NoBreak,
+}
+
+impl Join {
+    /// Followed by a space when the line doesn't break here.
+    pub fn spaced(self) -> bool {
+        matches!(self, Join::Space | Join::NoBreak)
+    }
+}
+
+/// Breaking at a [`Join::NoBreak`]: far worse than any spacing, so it only
+/// happens when the alternative is a word sticking out of the column.
+const NO_BREAK_COST: i64 = 1 << 40;
+
+/// A word that is only punctuation that belongs to what comes before it:
+/// it shouldn't start a line.
+pub fn closes(word: &str) -> bool {
+    word.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}', '»', '›', '”', '’', '…', '—', '–', '%'])
+        && !word.chars().any(char::is_alphanumeric)
+}
+
+/// A word that is only punctuation that belongs to what comes after it:
+/// it shouldn't end a line.
+pub fn opens(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(|c| matches!(c, '(' | '[' | '{' | '«' | '‹' | '“' | '‘' | '„' | '¿' | '¡'))
 }
 
 /// One line chosen by [`break_items`].
@@ -162,13 +197,14 @@ pub fn break_items_into(items: &[Item], space: i32, first_avail: i32, avail: i32
             if j > i + 1 && t.break_before {
                 break;
             }
-            if j > i + 1 && items[j - 2].join == Join::Space {
+            if j > i + 1 && items[j - 2].join.spaced() {
                 width += space;
             }
             width += t.width;
             let (end_extra, penalty) = match t.join {
                 Join::Hyphen(w) if j < n => (w, hyphen_cost),
                 Join::Dash if j < n => (0, hyphen_cost / 2),
+                Join::NoBreak if j < n => (0, NO_BREAK_COST),
                 _ => (0, 0),
             };
             if width + end_extra > room && j > i + 1 {
@@ -212,6 +248,32 @@ pub fn words(s: &str) -> impl Iterator<Item = (usize, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punctuation_classes() {
+        for w in [",", "—", "!", "?»", "…", "”", "),"] {
+            assert!(closes(w), "{w}");
+        }
+        for w in ["word", "—the", "1.", "(", "«"] {
+            assert!(!closes(w), "{w}");
+        }
+        assert!(opens("«") && opens("“") && opens("(") && !opens("(a") && !opens(""));
+    }
+
+    #[test]
+    fn plain_text_keeps_punctuation_on_the_line() {
+        // "aaaa bbbb —": the dash would fit only on the next line; it
+        // takes "bbbb" with it.
+        let l = layout(10, 0);
+        let text = "aaaa bbbb — cccc";
+        let lines = l.wrap(text, |s| s.chars().count() as i32 * 10);
+        for ln in &lines {
+            assert!(!text[ln.range.clone()].starts_with('—'), "{lines:?}");
+        }
+        // Nothing else fits: a dash too wide to join may still break.
+        let lines = layout(4, 0).wrap("aaaa —", |s| s.chars().count() as i32 * 10);
+        assert_eq!(lines.len(), 2);
+    }
 
     /// 10 px per character, 10 px spaces: widths behave like the old column count.
     fn layout(cols: i32, indent_cols: i32) -> Layout {

@@ -15,7 +15,7 @@ use inkfall_epub::{
 use crate::{
     font::Font,
     hyphen::Hyphenator,
-    text::{Item, Join, break_items_into, words},
+    text::{Item, Join, break_items_into, closes, opens, words},
 };
 
 /// What typesetting needs from the outside: the font for a text style
@@ -449,7 +449,19 @@ fn set_block<'t>(
                 Some(h) if !w.contains('\u{ad}') => sc.hyph.entry(w).or_insert_with(|| h.breaks(w)),
                 _ => &[],
             };
+            // Lone punctuation stays with its word: no line starts "— word"
+            // or ends "« ".
+            if closes(w)
+                && let Some(f) = sc.frags.last_mut().filter(|f| f.join == Join::Space)
+            {
+                f.join = Join::NoBreak;
+            }
             fragments(b, base + start, w, faces, px, breaks, &mut sc.frags, &mut sc.runs, &mut sc.cuts);
+            if opens(w)
+                && let Some(f) = sc.frags.last_mut()
+            {
+                f.join = Join::NoBreak;
+            }
         }
         if sc.frags.is_empty() {
             // An empty segment (two <br>s in a row) is a blank line.
@@ -469,7 +481,7 @@ fn set_block<'t>(
             let last_style = runs[last.runs.start as usize..last.runs.end as usize].last().map_or(Style::default(), |p| p.1);
             let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", span_px(px, last_style)) } else { 0 };
             // Spaces inside the line: after every fragment that ends a word, but the last.
-            let gaps = line[..line.len() - 1].iter().filter(|f| f.join == Join::Space).count() as i32;
+            let gaps = line[..line.len() - 1].iter().filter(|f| f.join.spaced()).count() as i32;
             let natural: i32 = line.iter().map(|f| f.width).sum::<i32>() + space * gaps + hyphen_w;
             let extra = avail - natural;
             let (start_x, stretch) = match align {
@@ -489,7 +501,7 @@ fn set_block<'t>(
                     pieces.push(Piece { x: x as i16, source: Source::Text { start: range.start as u32, end: range.end as u32 }, style: *style });
                     x += pw;
                 }
-                if k + 1 < line.len() && f.join == Join::Space {
+                if k + 1 < line.len() && f.join.spaced() {
                     // Spread the stretch over the gaps without rounding drift.
                     let share = stretch * (gap_i + 1) / gaps.max(1) - stretch * gap_i / gaps.max(1);
                     x += space + share;
@@ -613,11 +625,19 @@ fn range_width(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> i32 {
 
 /// Split lines into pages of at most `height` pixels: each page is a range of
 /// line indices.
+///
+/// A paragraph's last line never starts a page alone (a widow) and its
+/// first never ends one alone (an orphan): the break moves up a line or two,
+/// leaving the page a little short, as printed books do.
 pub fn paginate(lines: &[TLine], height: i32) -> Vec<Range<usize>> {
+    let first_of_block = |i: usize| i == 0 || lines[i - 1].block != lines[i].block;
+    let last_of_block = |i: usize| i + 1 == lines.len() || lines[i + 1].block != lines[i].block;
     let mut pages = Vec::new();
     let mut start = 0;
     let mut y = 0;
-    for (i, l) in lines.iter().enumerate() {
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
         let gap = if i == start { 0 } else { l.gap_before };
         let mut need = gap + l.height;
         // Keep headings with at least two lines of what follows.
@@ -625,13 +645,31 @@ pub fn paginate(lines: &[TLine], height: i32) -> Vec<Range<usize>> {
             need += lines[i + 1..].iter().take_while(|n| n.keep_with_next).map(|n| n.height).sum::<i32>();
             need += lines[i + 1..].iter().skip_while(|n| n.keep_with_next).take(2).map(|n| n.height).sum::<i32>();
         }
-        let breaks = i > start && (l.page_break_before || (y + need > height && !(i > 0 && lines[i - 1].keep_with_next)));
-        if breaks {
-            pages.push(start..i);
-            start = i;
+        let full = y + need > height && !(i > 0 && lines[i - 1].keep_with_next);
+        if i > start && (l.page_break_before || full) {
+            let mut at = i;
+            if !l.page_break_before {
+                if !first_of_block(at) && last_of_block(at) {
+                    at -= 1; // widow
+                }
+                if at > start && first_of_block(at - 1) && !first_of_block(at) {
+                    at -= 1; // orphan
+                }
+                // Not if that empties the page, leaves a heading last on
+                // it, or moves an image.
+                let ok = at > start && !lines[at - 1].keep_with_next && lines[at..=i].iter().all(|l| l.image.is_none());
+                if !ok {
+                    at = i;
+                }
+            }
+            pages.push(start..at);
+            start = at;
             y = 0;
+            i = at;
+            continue;
         }
-        y += if i == start { 0 } else { l.gap_before } + l.height;
+        y += gap + l.height;
+        i += 1;
     }
     if start < lines.len() || pages.is_empty() {
         pages.push(start..lines.len());
@@ -801,6 +839,51 @@ mod tests {
         assert_eq!(lines[pages[1].start].block, 20, "heading moved to the next page");
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert_eq!(paginate(&[], 100), alloc::vec![0..0], "empty chapter still has a page");
+    }
+
+    /// Lines of blocks with these line counts, each 10 px high.
+    fn blocks(counts: &[usize]) -> Vec<TLine> {
+        let line = |block| TLine { block, px: 10, ascent: 8, height: 10, gap_before: 0, page_break_before: false, keep_with_next: false, pieces: Vec::new(), frame: None, rule_above: None, rule_below: None, image: None };
+        counts.iter().enumerate().flat_map(|(b, &n)| core::iter::repeat_n(b, n).map(line)).collect()
+    }
+
+    #[test]
+    fn no_widows_or_orphans() {
+        // Five lines a page.
+        let pages = |counts: &[usize]| paginate(&blocks(counts), 50);
+        // 4 + 2: the 2-line paragraph would split 1/1; it moves whole.
+        assert_eq!(pages(&[4, 2]), [0..4, 4..6]);
+        // 4 + 3: its first line alone at the bottom: moves too.
+        assert_eq!(pages(&[4, 3]), [0..4, 4..7]);
+        // 2 + 4: 3|1 would widow the second; it splits 2|2.
+        assert_eq!(pages(&[2, 4]), [0..4, 4..6]);
+        // A long paragraph breaks normally, leaving two lines each side.
+        assert_eq!(pages(&[10]), [0..5, 5..10]);
+        // 6 lines: 5|1 would widow; 4|2 instead.
+        assert_eq!(pages(&[6]), [0..4, 4..6]);
+        // One-line paragraphs: nothing to keep together.
+        assert_eq!(pages(&[1; 7]), [0..5, 5..7]);
+        // Never an empty page, even if one paragraph fills it.
+        assert_eq!(pages(&[2, 2, 2]).len(), 2);
+        let tall = blocks(&[1, 1]);
+        assert_eq!(paginate(&tall, 5), [0..1, 1..2], "a line taller than the page");
+    }
+
+    #[test]
+    fn lone_punctuation_stays_with_its_word() {
+        let f = faces();
+        let w = f.0.measure("x", 20);
+        let space = f.0.measure(" ", 20);
+        // At every width, no line starts with "—" or "!" and none ends "«".
+        for width in (20..60).map(|k| k * (w + space) / 2) {
+            let ch = chapter("<p>He said — slowly — that the whale was gone ! And then « again » he said it, … twice.</p>");
+            let lines = typeset(&ch, &f, &Geometry { width, px: 20, hyphenate: false, leading: NORMAL_LEADING });
+            for t in texts(&lines, &ch) {
+                let first = t.split('|').next().unwrap().trim_start();
+                assert!(!first.starts_with(['—', '!', '»', '…']), "width {width}: line starts {t:?}");
+                assert!(!t.trim_end().ends_with('«'), "width {width}: line ends {t:?}");
+            }
+        }
     }
 
     #[test]
