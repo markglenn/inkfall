@@ -38,11 +38,25 @@ use inkfall_core::{
     display::{Framebuffer, HEIGHT, WIDTH},
     image::{DECODE_BUDGET, Gray, decode_cost},
     input::Event,
-    reader::{EpubReader, LinkTarget, PageBox, Position},
+    reader::{EpubReader, HEAVY_AHEAD, LinkTarget, PageBox, PageCounts, Position},
     storage::Storage,
-    typeset::NORMAL_LEADING,
+    hyphen::Hyphenator,
+    typeset::{Faces, NORMAL_LEADING},
 };
 use inkfall_epub::{Book, content::Kind};
+
+/// The app's faces: fonts and English hyphenation (whose per-word cache
+/// is part of a layout's memory).
+struct AppFaces(inkfall_core::app::Fonts, Hyphenator);
+
+impl Faces for AppFaces {
+    fn face(&self, style: inkfall_epub::content::Style) -> &inkfall_core::font::Font {
+        self.0.face(style)
+    }
+    fn hyphenator(&self) -> Option<&Hyphenator> {
+        Some(&self.1)
+    }
+}
 
 #[path = "../host.rs"]
 mod host;
@@ -182,14 +196,24 @@ struct Report {
     /// parsed and laid out, and what stays held while it's read.
     doc_peak: usize,
     doc_held: usize,
+    /// The document that peaks highest when counted: (spine, peak).
+    worst_count: (usize, usize),
+    /// The worst that can line up: the app with the book open, the biggest
+    /// chapter held twice (showing, and the next laid out ahead), and the
+    /// costliest document being counted in the background meanwhile (unless
+    /// two such chapters are over [`HEAVY_AHEAD`]: then counting waits).
+    worst_case: usize,
 }
 
 /// A host turn over this is worth reporting (the device is much slower).
 const SLOW_TURN: Duration = Duration::from_millis(40);
 /// A background slice over this would make the device feel stuck.
 const SLOW_SLICE: Duration = Duration::from_millis(150);
-/// Heap over this while reading needs a look against the device's 8 MB.
-const BIG_HEAP: usize = 3 << 20;
+/// Heap over this while reading is worth a look (the device has 8 MB).
+const BIG_HEAP: usize = 4 << 20;
+/// The worst case over this leaves too little of the 8 MB for safety
+/// (a fragmented heap can't always find room for a big list).
+const WORST_HEAP: usize = 5 << 20;
 /// Pages turned at most (a runaway stops here).
 const MAX_PAGES: usize = 60_000;
 
@@ -284,7 +308,8 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
     let base = reset_peak();
 
     // Documents, links and images, through the reader directly.
-    let fonts = load_fonts(fonts_dir).expect("fonts");
+    // The fonts and hyphenation, as the app lays text out.
+    let fonts = AppFaces(load_fonts(fonts_dir).expect("fonts"), Hyphenator::english());
     let Ok(file) = fs::File::open(dir.join(name)) else { return };
     let mut book = match Book::open(HostFile(file)) {
         Ok(b) => b,
@@ -313,6 +338,20 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
                 }
             }
             Err(e) => report.problems.push(format!("document {s} won't parse: {e:?}")),
+        }
+    }
+    // Counting, a document at a time, as the app does in the background.
+    {
+        let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING };
+        let mut counts = PageCounts::default();
+        while !counts.done(&book) {
+            let spine = counts.docs.len();
+            let start = reset_peak();
+            counts.add_document(&mut book, &fonts, pbox);
+            let peak = peak_over(start);
+            if peak > report.worst_count.1 {
+                report.worst_count = (spine, peak);
+            }
         }
     }
     // Images at the size the page gives them (the text column).
@@ -383,14 +422,29 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
     if report.dead_links > 0 {
         report.problems.push(format!("{} of {} links lead nowhere", report.dead_links, report.links));
     }
+    let open = report.stages.iter().find(|s| s.0 == "opened").map_or(0, |s| s.1);
+    let (two, count) = (2 * report.doc_held, report.worst_count.1);
+    report.worst_case = open + if two > HEAVY_AHEAD { two.max(report.doc_held + count) } else { two + count };
+    if report.worst_case > WORST_HEAP {
+        report.problems.push(format!(
+            "worst case {}: the app with the book open {}, the biggest chapter held twice ({} each), counting document {} ({})",
+            mb(report.worst_case),
+            mb(open),
+            mb(report.doc_held),
+            report.worst_count.0,
+            mb(count)
+        ));
+    }
     if report.peak_heap > BIG_HEAP {
         let stages: Vec<String> = report.stages.iter().map(|(n, now, peak)| format!("{n} {} (peak {})", mb(*now), mb(*peak))).collect();
         report.problems.push(format!(
-            "heap peaked at {} while reading; biggest document {}, which peaks at {} to open and holds {}; by stage: {}",
+            "heap peaked at {} while reading; biggest document {}, which peaks at {} to open and holds {}; counting peaks at {} (document {}); by stage: {}",
             mb(report.peak_heap),
             mb(report.biggest_doc),
             mb(report.doc_peak),
             mb(report.doc_held),
+            mb(report.worst_count.1),
+            report.worst_count.0,
             stages.join(", ")
         ));
     }
@@ -520,12 +574,12 @@ fn render(reports: &[Report], fonts_heap: usize) -> String {
     let mut out = String::from("# Book check\n\n");
     out += &format!("The fonts take {} of every heap figure. The device has 8 MB of PSRAM for the heap (and 64 KB of internal RAM).\n\n", mb(fonts_heap));
     out += "Times are this machine's (ms); the device is many times slower. Heap reading is the peak while the app read the book (what the device needs); heap checking is the harness's own checks of every link and image.\n\n";
-    out += "| Book | MB | Docs | Pages | Open (ms) | Counting (ms) | Slowest slice | Turn avg | Turn max | Drawn ahead | Links (notes/jumps/dead) | Follow max | Images (failed) | Biggest doc | Its parse peak | It held | Heap reading | Heap checking |\n";
-    out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|\n";
+    out += "| Book | MB | Docs | Pages | Open (ms) | Counting (ms) | Slowest slice | Turn avg | Turn max | Drawn ahead | Links (notes/jumps/dead) | Follow max | Images (failed) | Biggest doc | Its parse peak | It held | Heap reading | Worst case | Heap checking |\n";
+    out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|\n";
     for r in reports {
         let avg = if r.pages > 0 { r.turn_total / r.pages as u32 } else { Duration::ZERO };
         out += &format!(
-            "| {}{} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {}% | {} ({}/{}/{}) | {} | {} ({}) | {} | {} | {} | {} | {} |\n",
+            "| {}{} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {}% | {} ({}/{}/{}) | {} | {} ({}) | {} | {} | {} | {} | {} | {} |\n",
             if r.panic.is_some() { "💥 " } else { "" },
             r.name.trim_end_matches(".epub"),
             r.size as f64 / (1 << 20) as f64,
@@ -548,6 +602,7 @@ fn render(reports: &[Report], fonts_heap: usize) -> String {
             mb(r.doc_peak),
             mb(r.doc_held),
             mb(r.peak_heap),
+            mb(r.worst_case),
             mb(r.peak_checking),
         );
     }

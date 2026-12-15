@@ -228,6 +228,20 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     }
 }
 
+/// Does the reader on `screen`, or under it, hold big chapters: this one
+/// and the next, laid out ahead? Then counting pages waits: a third
+/// chapter's layout at once could run the heap short.
+fn holding_ahead<F: inkfall_epub::Source>(screen: &Screen<F>) -> bool {
+    match screen {
+        Screen::Epub { reader, .. } => reader.heavy_ahead(),
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } => {
+            holding_ahead(reading)
+        }
+        Screen::Settings { reading: Some(reading), .. } => holding_ahead(reading),
+        _ => false,
+    }
+}
+
 /// A book menu's items, as `screens.menu` names them: Contents when the
 /// book has a table of contents, the page's images when it shows any, Text
 /// settings, then leaving the book for its detail page (EPUB) or the
@@ -592,8 +606,7 @@ impl<S: Storage> App<S> {
 
     /// Is background work (page counting) still pending?
     pub fn busy(&self) -> bool {
-        self.job.is_some()
-            || !self.queue.is_empty()
+        ((self.job.is_some() || !self.queue.is_empty()) && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
     }
@@ -646,6 +659,9 @@ impl<S: Storage> App<S> {
         {
             reader.look_ahead(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
             return None;
+        }
+        if holding_ahead(&self.screen) {
+            return None; // counting resumes in the next chapter
         }
         if self.job.is_none() {
             let i = self.queue.pop_front()?;
@@ -2925,6 +2941,35 @@ mod tests {
         let mut a = app();
         assert_eq!(a.handle(Event::Tap { x: 100, y: (LIST_TOP + 5) as u16 }), Some(RefreshMode::Full));
         assert_eq!(a.handle(Event::Next), None, "short book has one page");
+    }
+
+    #[test]
+    fn counting_waits_while_two_big_chapters_are_held() {
+        // Chapters of ~160 KB of text: two laid out are over HEAVY_AHEAD.
+        let mut a = App::new(mem(vec![("c.epub".to_owned(), epub_with_chapters_of(400))]), fonts());
+        a.handle(Event::Power); // detail
+        a.handle(Event::Power); // reading, counts not started
+        while !reader_of(&a).wants_look_ahead() {
+            a.handle(Event::Next);
+        }
+        // Save the place, then lay out chapter two ahead.
+        while !reader_of(&a).heavy_ahead() {
+            assert!(a.busy());
+            a.tick();
+        }
+        assert!(a.job.is_some() || !a.queue.is_empty(), "counting not done yet");
+        assert!(!a.busy(), "counting waits: nothing to do now");
+        assert_eq!(a.tick(), None);
+        assert!(!a.pages.contains_key("c.epub"));
+        // Into chapter two: the one ahead is now the one shown, and counting goes on.
+        while reader_of(&a).position().spine == 0 {
+            a.handle(Event::Next);
+        }
+        assert!(!reader_of(&a).heavy_ahead());
+        while a.busy() {
+            a.tick();
+        }
+        assert!(a.pages.contains_key("c.epub"), "counted after all");
     }
 
     #[test]

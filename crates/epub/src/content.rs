@@ -9,7 +9,7 @@
 //! table-of-contents links (`chapter.xhtml#id`) can find their block.
 
 use alloc::borrow::Cow;
-use alloc::{string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, vec::Vec};
 
 use crate::{
     css::{Decls, Display, Element, Family, Len, Stylesheet, TextAlign},
@@ -112,7 +112,9 @@ pub struct Block {
     pub text: String,
     /// Style changes, in order; the first starts at 0.
     pub spans: Vec<Span>,
-    pub css: BlockStyle,
+    /// Shared between blocks with the same style (most of a chapter's
+    /// paragraphs): 8 bytes a block instead of 112.
+    pub css: Rc<BlockStyle>,
 }
 
 impl Block {
@@ -231,7 +233,13 @@ impl Chapter {
             a.1 = a.1.min(last);
             info.end = info.end.clamp(a.1 + 1, last + 1);
         }
-        p.out
+        // No spare capacity: the chapter is kept while it's read.
+        let mut out = p.out;
+        out.blocks.shrink_to_fit();
+        out.anchors.shrink_to_fit();
+        out.anchor_info.shrink_to_fit();
+        out.links.shrink_to_fit();
+        out
     }
 }
 
@@ -298,6 +306,8 @@ struct Parser<'s, 'x> {
     block_pre: bool,
     /// Marker for the next block (the first in a list item).
     pending_marker: Option<String>,
+    /// Styles of recent blocks, for the next to share if it's the same.
+    recent: Vec<Rc<BlockStyle>>,
     /// The open bordered box: edges, stack depth of its element, and whether
     /// no block has been emitted in it yet.
     frame: Option<(Margin, Margin, usize, bool)>,
@@ -547,7 +557,7 @@ impl<'x> Parser<'_, 'x> {
                 let (.., start) = self.frame.take().unwrap();
                 if !start
                     && let Some(b) = self.out.blocks.last_mut()
-                    && let Some(fr) = &mut b.css.frame
+                    && let Some(fr) = &mut Rc::make_mut(&mut b.css).frame
                 {
                     fr.last = true;
                 }
@@ -677,6 +687,17 @@ impl<'x> Parser<'_, 'x> {
             rule_above: self.stack.last().is_some_and(|f| f.block && f.decls.rule_above == Some(true)),
             rule_below: self.stack.last().is_some_and(|f| f.block && f.decls.rule_below == Some(true)),
         };
+        let css = match self.recent.iter().find(|r| ***r == css) {
+            Some(r) => Rc::clone(r),
+            None => {
+                let r = Rc::new(css);
+                if self.recent.len() == 8 {
+                    self.recent.remove(0);
+                }
+                self.recent.push(Rc::clone(&r));
+                r
+            }
+        };
         self.out.blocks.push(Block { kind, text, spans, css });
     }
 
@@ -703,8 +724,12 @@ impl<'x> Parser<'_, 'x> {
                 }
             }
             let kind = self.kind();
-            let text = core::mem::take(&mut self.text);
-            let spans = core::mem::take(&mut self.spans);
+            // Exact-size copies: a chapter is kept while it's read, and the
+            // buffers grow by doubling (they're reused for the next block).
+            let text = String::from(self.text.as_str());
+            let spans = self.spans.clone();
+            self.text.clear();
+            self.spans.clear();
             self.push_block(kind, text, spans);
         }
         self.text.clear();
