@@ -258,30 +258,54 @@ pub fn typeset(ch: &Chapter, faces: &impl Faces, g: &Geometry) -> Layout {
 /// Lay out a whole chapter. `image_size` gives the size to show an image at
 /// (by its path in the book); images it has no size for get a placeholder.
 pub fn typeset_with_images(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Layout {
-    typeset_into(ch, faces, g, image_size, false)
+    typeset_into(ch, faces, g, image_size, 0..ch.blocks.len(), true, false)
+}
+
+/// Lay out only `blocks` of a chapter: their lines are exactly those a
+/// whole-chapter layout gives them (blocks are set independently; only the
+/// previous block's kind and whether any line came before matter).
+/// `at_start`: nothing before `blocks` has a line (it starts the first page).
+pub fn typeset_blocks(
+    ch: &Chapter,
+    faces: &impl Faces,
+    g: &Geometry,
+    image_size: impl Fn(&str) -> Option<(u32, u32)>,
+    blocks: Range<usize>,
+    at_start: bool,
+) -> Layout {
+    typeset_into(ch, faces, g, image_size, blocks, at_start, false)
 }
 
 /// The lines alone, without what's drawn on them: all page counting needs,
 /// at about half the memory.
 pub fn typeset_lines(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>) -> Vec<TLine> {
-    typeset_into(ch, faces, g, image_size, true).lines
+    typeset_into(ch, faces, g, image_size, 0..ch.blocks.len(), true, true).lines
 }
 
-fn typeset_into(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>, lines_only: bool) -> Layout {
+fn typeset_into(
+    ch: &Chapter,
+    faces: &impl Faces,
+    g: &Geometry,
+    image_size: impl Fn(&str) -> Option<(u32, u32)>,
+    blocks: Range<usize>,
+    at_start: bool,
+    lines_only: bool,
+) -> Layout {
+    let blocks = blocks.start.min(ch.blocks.len())..blocks.end.min(ch.blocks.len());
     // Room for a little more than books need (a line per ~30 bytes of text
     // at the default size, a piece per ~5): growing by doubling would peak
     // at twice that, and then some, while it copies.
-    let text: usize = ch.blocks.iter().map(|b| b.text.len()).sum();
-    let lines = text / 24 + ch.blocks.len();
-    let pieces = if lines_only { 0 } else { text / 4 + ch.blocks.len() };
+    let text: usize = ch.blocks[blocks.clone()].iter().map(|b| b.text.len()).sum();
+    let lines = text / 24 + blocks.len();
+    let pieces = if lines_only { 0 } else { text / 4 + blocks.len() };
     let mut lay = Layout { lines: Vec::with_capacity(lines), pieces: Vec::with_capacity(pieces), lines_only };
     let mut scratch = Scratch::default();
     let cache = &mut scratch;
-    let mut prev: Option<&Kind> = None;
-    for (bi, b) in ch.blocks.iter().enumerate() {
+    let mut prev: Option<&Kind> = blocks.start.checked_sub(1).map(|i| &ch.blocks[i].kind);
+    for (bi, b) in ch.blocks.iter().enumerate().take(blocks.end).skip(blocks.start) {
         let body = g.px;
         let em = body as i32;
-        let first = lay.lines.is_empty();
+        let first = at_start && lay.lines.is_empty();
         let r = resolve(b, body, g.width);
         // Side margins: CSS's if given, else the kind's; never squeeze the
         // column below half its width.
@@ -488,6 +512,9 @@ struct Scratch<'t> {
     best: Vec<(i64, usize)>,
     breaks: Vec<crate::text::Break>,
     starts: Vec<usize>,
+    /// A line's runs, a word's pieces joined where the line doesn't break
+    /// it: (text, style, width, a space follows).
+    line_runs: Vec<(Range<usize>, Style, i32, bool)>,
     cuts: Vec<(usize, usize, Join)>,
 }
 
@@ -589,6 +616,7 @@ fn set_block<'t>(
         let first_indent = if si == 0 { indent } else { 0 };
         break_items_into(&sc.items, space, width - first_indent, width - hang, &mut sc.best, &mut sc.breaks);
         let (frags, runs) = (&sc.frags, &sc.runs);
+        let mut line_runs = core::mem::take(&mut sc.line_runs);
         for (li, br) in sc.breaks.iter().enumerate() {
             let x0 = margin + if li == 0 { first_indent } else { hang };
             let avail = width - if li == 0 { first_indent } else { hang };
@@ -598,7 +626,35 @@ fn set_block<'t>(
             let hyphen_w = if br.hyphen { faces.face(last_style).measure("-", span_px(px, last_style)) } else { 0 };
             // Spaces inside the line: after every fragment that ends a word, but the last.
             let gaps = line[..line.len() - 1].iter().filter(|f| f.join.spaced()).count() as i32;
-            let natural: i32 = line.iter().map(|f| f.width).sum::<i32>() + space * gaps + hyphen_w;
+            // A word cut only at hyphenation points or after dashes the line
+            // doesn't break at is one run again, measured whole: its
+            // ligatures and kerning hold across the cuts ("dif|fi|cult" has
+            // "ﬃ"). Breaking was decided on the pieces' widths; joined, a
+            // word is at most a pixel or two narrower.
+            line_runs.clear();
+            for (k, f) in line.iter().enumerate() {
+                let joined = k > 0 && matches!(line[k - 1].join, Join::Hyphen(_) | Join::Dash);
+                for (j, (range, style, pw)) in runs[f.runs.start as usize..f.runs.end as usize].iter().enumerate() {
+                    if joined
+                        && j == 0
+                        && let Some(last) = line_runs.last_mut()
+                        && last.1 == *style
+                        && last.0.end == range.start
+                    {
+                        last.0.end = range.end;
+                        last.2 = faces.face(*style).measure(&b.text[last.0.clone()], span_px(px, *style));
+                        continue;
+                    }
+                    line_runs.push((range.clone(), *style, *pw, false));
+                }
+                if k + 1 < line.len()
+                    && f.join.spaced()
+                    && let Some(last) = line_runs.last_mut()
+                {
+                    last.3 = true;
+                }
+            }
+            let natural: i32 = line_runs.iter().map(|r| r.2).sum::<i32>() + space * gaps + hyphen_w;
             let extra = avail - natural;
             let (start_x, stretch) = match align {
                 // Gaps over 1 em look broken (a long word or URL couldn't fit);
@@ -611,12 +667,10 @@ fn set_block<'t>(
             let first_piece = out.pieces.len() as u32;
             let mut x = start_x;
             let mut gap_i = 0;
-            for (k, f) in line.iter().enumerate() {
-                for (range, style, pw) in &runs[f.runs.start as usize..f.runs.end as usize] {
-                    out.push_piece(Piece { x: x as i16, source: Source::text(range.start, range.end), style: *style });
-                    x += pw;
-                }
-                if k + 1 < line.len() && f.join.spaced() {
+            for (range, style, pw, spaced) in &line_runs {
+                out.push_piece(Piece { x: x as i16, source: Source::text(range.start, range.end), style: *style });
+                x += pw;
+                if *spaced {
                     // Spread the stretch over the gaps without rounding drift.
                     let share = stretch * (gap_i + 1) / gaps.max(1) - stretch * gap_i / gaps.max(1);
                     x += space + share;
@@ -629,6 +683,7 @@ fn set_block<'t>(
             let pieces = first_piece..out.pieces.len() as u32;
             out.lines.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
         }
+        sc.line_runs = line_runs;
     }
 }
 
@@ -1070,6 +1125,28 @@ mod tests {
         assert!(!t.contains('\u{ad}'), "soft hyphens are never drawn: {t}");
         assert!(t.contains("whale|-"), "a soft hyphen breaks with a visible hyphen: {t}");
         assert!(t.contains("sperm-") && !t.contains("sperm-|-"), "an existing hyphen breaks without another: {t}");
+    }
+
+    #[test]
+    fn words_unbroken_at_hyphenation_points_keep_their_ligatures() {
+        // "dif-fi-cult" may break inside "ffi": unbroken, the word is one
+        // piece, drawn and measured whole (ﬃ, 9 px, not f + ﬁ, 4 + 6).
+        let font = Font::from_bytes(&crate::bitfont::tests::with_ligatures().encode()).unwrap();
+        let f = Hyph(font, crate::hyphen::Hyphenator::english());
+        assert!(f.1.breaks("difficult").contains(&3), "dif-ficult: a break inside ffi");
+        let ch = chapter("<p>difficult difficult</p>");
+        let wide = typeset(&ch, &f, &Geometry { width: 400, px: 24, hyphenate: true, leading: NORMAL_LEADING });
+        assert_eq!(texts(&wide, &ch), ["difficult|difficult"]);
+        let ps = wide.pieces(&wide.lines[0]);
+        let space = f.0.measure(" ", 24);
+        assert_eq!(ps[1].x - ps[0].x, (f.0.measure("difficult", 24) + space) as i16, "measured whole");
+        assert!(f.0.measure("difficult", 24) < f.0.measure("dif", 24) + f.0.measure("ficult", 24), "the ligature is narrower");
+        // Broken there, each part is its own piece on its own line.
+        let w = f.0.measure("difficult", 24) - 1;
+        let narrow = typeset(&ch, &f, &Geometry { width: w, px: 24, hyphenate: true, leading: NORMAL_LEADING });
+        let t = texts(&narrow, &ch);
+        assert!(t.iter().any(|l| l.ends_with("|-")), "{t:?}");
+        assert!(t.iter().all(|l| !l.contains("|f")), "pieces on a line are joined: {t:?}");
     }
 
     #[test]

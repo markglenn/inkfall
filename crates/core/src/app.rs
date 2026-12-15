@@ -21,7 +21,7 @@ use crate::{
     input::Event,
     library::{self, BookInfo, Kind},
     image::Gray,
-    reader::{self, EpubReader, PageBox, PageCounts, Position},
+    reader::{self, EpubReader, PageBox, PageCounts, PageHint, Position},
     settings::{Frontlight, Setting, Settings},
     storage::Storage,
     text::{self, Layout, Line},
@@ -518,6 +518,9 @@ pub struct App<S: Storage> {
     progress: BTreeMap<String, Progress>,
     /// Books whose progress changed since it was last written to the card.
     unsaved: BTreeSet<String>,
+    /// Where the page each book was left at lies in its document, for books
+    /// in `unsaved` (written to the cache with the position).
+    hints: BTreeMap<String, PageHint>,
     speed: Speed,
     /// The speed the footer's estimate uses: caught up with `speed` when a
     /// book opens and at each new document, so between those the estimate
@@ -595,6 +598,7 @@ impl<S: Storage> App<S> {
             shown_speed: speed,
             progress,
             unsaved: BTreeSet::new(),
+            hints: BTreeMap::new(),
             now: None,
             turned_at: None,
             pages,
@@ -618,6 +622,7 @@ impl<S: Storage> App<S> {
     pub fn busy(&self) -> bool {
         ((self.job.is_some() || !self.queue.is_empty()) && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
+            || matches!(&self.screen, Screen::Epub { reader, .. } if reader.partial())
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
     }
 
@@ -661,6 +666,14 @@ impl<S: Storage> App<S> {
         // Save where the reader is first: one small write.
         if !self.unsaved.is_empty() {
             self.save_progress();
+            return None;
+        }
+        // A book reopened at a page laid out alone: lay out the rest of
+        // its document before anything else needs it.
+        if let Screen::Epub { reader, .. } = underneath(&mut self.screen)
+            && reader.partial()
+        {
+            reader.complete(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
             return None;
         }
         // Then reading: lay out the next document before it's needed.
@@ -833,6 +846,10 @@ impl<S: Storage> App<S> {
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
         if ev == Event::Sleep {
             return self.sleep();
+        }
+        // Whatever the event does, it acts on the whole document.
+        if let Screen::Epub { reader, .. } = underneath(&mut self.screen) {
+            reader.complete(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
         }
         let requested = match &mut self.screen {
             Screen::Sleep { .. } => {
@@ -1182,6 +1199,13 @@ impl<S: Storage> App<S> {
             self.progress.insert(file.clone(), p);
             self.unsaved.insert(file.clone());
         }
+        if let Screen::Epub { reader, .. } = &self.screen
+            && let Some(h) = reader.hint()
+            && self.hints.get(file) != Some(&h)
+        {
+            self.hints.insert(file.clone(), h);
+            self.unsaved.insert(file.clone());
+        }
     }
 
     /// Write every changed position to the card.
@@ -1189,6 +1213,11 @@ impl<S: Storage> App<S> {
         while let Some(file) = self.unsaved.pop_first() {
             if let Some(p) = self.progress.get(&file) {
                 self.storage.write_cache(&cache::key(&file, "read"), &p.encode());
+            }
+            if let Some(h) = self.hints.remove(&file)
+                && let Some(st) = self.storage.stamp(&file)
+            {
+                self.storage.write_cache(&cache::key(&file, "page"), &cache::write_hint(st, self.layout, &h));
             }
         }
     }
@@ -1787,7 +1816,20 @@ impl<S: Storage> App<S> {
             Some(Progress { spot: Spot::Epub(p), .. }) => *p,
             _ => Position::default(),
         };
-        let mut reader = EpubReader::open(book, at, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, page_box(&self.settings));
+        // Where that page lies in its document, if it was saved with this
+        // book file and layout: then only that page is laid out now (the
+        // rest when idle). Only with page counts, which the footer then
+        // takes its numbers from.
+        let file = &self.books[i].file;
+        let hint = match self.pages.contains_key(file) {
+            true => self
+                .storage
+                .stamp(file)
+                .and_then(|st| Some((st, self.storage.read_cache(&cache::key(file, "page"))?)))
+                .and_then(|(st, data)| cache::read_hint(&data, st, self.layout)),
+            false => None,
+        };
+        let mut reader = EpubReader::open_with(book, at, hint, &Typeset { fonts: &self.fonts, hyph: &self.hyph }, page_box(&self.settings));
         self.marks = self.storage.read_cache(&cache::key(&self.books[i].file, "marks")).and_then(|d| Bookmark::decode_all(&d)).unwrap_or_default();
         self.set_recent(i);
         self.turned_at = self.now;
