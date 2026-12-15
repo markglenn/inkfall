@@ -16,6 +16,7 @@ pub mod image;
 pub mod input;
 pub mod library;
 pub mod reader;
+pub mod settings;
 pub mod storage;
 pub mod text;
 pub mod typeset;

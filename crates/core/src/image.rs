@@ -403,6 +403,18 @@ impl Gray {
         self.resize(w, h)
     }
 
+    /// The `w` x `h` part with its top-left corner at (`x`, `y`), clipped
+    /// to the image.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Self {
+        let (x, y) = (x.min(self.width), y.min(self.height));
+        let (w, h) = (w.min(self.width - x), h.min(self.height - y));
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for row in self.pixels.chunks_exact(self.width.max(1) as usize).skip(y as usize).take(h as usize) {
+            pixels.extend_from_slice(&row[x as usize..(x + w) as usize]);
+        }
+        Self { width: w, height: h, pixels }
+    }
+
     /// Area-averaging resize (for shrinking; enlarging just repeats pixels).
     pub fn resize(&self, w: u32, h: u32) -> Self {
         if self.width == 0 || self.height == 0 || w == 0 || h == 0 {

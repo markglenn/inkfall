@@ -11,6 +11,9 @@ pub enum Event {
     Power,
     /// Capacitive home pad (GT911 key bit).
     Home,
+    /// Go to sleep (the runner decides when: a long press of Power, or
+    /// idle time). Shows the sleep screen; the next event wakes.
+    Sleep,
     /// Touch, in logical coordinates (0..480, 0..800).
     Tap { x: u16, y: u16 },
 }

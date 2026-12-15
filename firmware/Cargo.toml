@@ -53,6 +53,10 @@ console-auto = ["esp-println/auto"]
 # In QEMU: log straight to UART0, which QEMU shows on stdout.
 qemu = ["esp-println/uart", "dep:inkfall-core", "dep:lua-nostd"]
 
+# See the workspace's Cargo.toml: zune-jpeg with boxed Huffman tables.
+[patch.crates-io]
+zune-jpeg = { path = "../vendor/zune-jpeg" }
+
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev]
 # The default debug profile is too slow and too big for resource-constrained devices.

@@ -39,6 +39,7 @@ impl Keys {
             (_, b'd' | b' ') => return Some(Event::Next),
             (_, b'\r' | b'\n' | b'p') => return Some(Event::Power),
             (_, b'h' | 0x7F) => return Some(Event::Home),
+            (_, b's') => return Some(Event::Sleep),
             _ => {}
         }
         None

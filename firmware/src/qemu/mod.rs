@@ -28,6 +28,7 @@ use panel::RgbPanel;
 const FLASH: Duration = Duration::from_millis(150);
 
 pub async fn run() -> ! {
+    paint_stack();
     let mut panel = RgbPanel::new();
     info!("qemu: screen {}x{} ({})", panel.width(), panel.height(), panel.orientation());
     // Lua's print, as is (it arrives in pieces: text, tabs, the newline).
@@ -38,6 +39,7 @@ pub async fn run() -> ! {
         Err(e) => halt(&alloc::format!("Lua self-test failed: {e}")),
     }
 
+    crate::glyph_ram::init();
     let t = Instant::now();
     let fonts = match load_fonts() {
         Ok(f) => f,
@@ -57,7 +59,7 @@ pub async fn run() -> ! {
     app.render(&mut fb);
     info!("qemu: library rendered in {} ms", t.elapsed().as_millis());
     show(&mut panel, &fb, RefreshMode::Full).await;
-    info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home");
+    info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new();
     loop {
@@ -84,6 +86,9 @@ pub async fn run() -> ! {
                 if ahead { "drawn" } else { "not drawn" },
                 t.elapsed().as_millis()
             );
+            if ev == inkfall_core::input::Event::Home {
+                heap_stats(); // memory after reading, back in the library
+            }
         } else if app.busy() {
             // Background work (page counts, saving) in slices, so keys stay responsive.
             let t = Instant::now();
@@ -123,7 +128,8 @@ fn new_framebuffer() -> Box<Framebuffer> {
 }
 
 /// The same fonts, from the same paths, as the simulator. Only the size
-/// headers are read here; each size is copied to RAM on first use.
+/// headers are read here; a size's metrics are copied to RAM when it is
+/// first measured, its glyph images when it is first drawn.
 fn load_fonts() -> Result<Fonts, String> {
     let load = |name: &str| -> Result<Option<Font>, String> {
         let path = alloc::format!("fonts/{name}.ifnt");
@@ -175,8 +181,59 @@ fn lua_self_test() -> Result<(), String> {
     }
 }
 
+/// Fill the unused part of the stack with a pattern, so [`stack_peak`] can
+/// tell how deep it has been. Call once, early.
+fn paint_stack() {
+    let (low, sp) = (stack_end(), stack_pointer());
+    // Clear of esp-hal's guard word near the bottom (watched for writes),
+    // and of this frame.
+    let (from, to) = (low + GUARD_ZONE, sp.saturating_sub(512));
+    let mut a = from;
+    while a < to {
+        // SAFETY: unused stack below the current frame, word aligned.
+        unsafe { (a as *mut u32).write_volatile(STACK_PAINT) };
+        a += 4;
+    }
+}
+
+const STACK_PAINT: u32 = 0x5AC5_5AC5;
+/// Bottom bytes of the stack left alone: the guard word is 60 bytes in.
+const GUARD_ZONE: usize = 256;
+
+/// (deepest stack use so far, stack size), in bytes.
+fn stack_peak() -> (usize, usize) {
+    unsafe extern "C" {
+        static _stack_start_cpu0: u8;
+    }
+    let low = stack_end();
+    let high = (&raw const _stack_start_cpu0) as usize;
+    let mut a = low + GUARD_ZONE;
+    // SAFETY: inside the stack; reads only.
+    while a < high && unsafe { (a as *const u32).read_volatile() } == STACK_PAINT {
+        a += 4;
+    }
+    (high - a, high - low)
+}
+
+fn stack_end() -> usize {
+    unsafe extern "C" {
+        static _stack_end_cpu0: u8;
+    }
+    (&raw const _stack_end_cpu0) as usize
+}
+
+/// About where the stack pointer is: the address of a local.
+#[inline(never)]
+fn stack_pointer() -> usize {
+    let here = 0u32;
+    core::hint::black_box(&here) as *const u32 as usize
+}
+
 fn heap_stats() {
+    let (peak, size) = stack_peak();
+    info!("qemu: stack peak {} KB of {} KB", peak / 1024, size / 1024);
     info!("qemu: heap {}", esp_alloc::HEAP.stats());
+    info!("qemu: glyph RAM {}", crate::glyph_ram::stats());
 }
 
 fn halt(why: &str) -> ! {
