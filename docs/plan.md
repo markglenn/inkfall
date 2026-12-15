@@ -77,7 +77,7 @@ position-related.
 - **Done when:** reopening a book shows the right page with no relayout; the
   detail page and footer show exact page counts; the library starts without decoding covers.
 
-### 2b. Technical-book support (done; still missing: link marking, `all`-style resets beyond margins)
+### 2b. Technical-book support (done, links and footnotes too; still missing: `all`-style resets beyond margins)
 Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 
 - Font families: `monospace` (code, kbd, samp, tt, pre) gets a hinted mono
@@ -88,6 +88,20 @@ Programming books (code, lists, sidebars) look wrong next to a desktop viewer.
 - Simple boxed sidebars: `border` and `padding` drawn as a frame.
 - Browser-like paragraph defaults (no indent, a gap) when a book doesn't style `p`.
 - Investigate tight/ragged lines at non-native sizes (sidebar at 90%).
+- Links and footnotes: done. The parser keeps links within the book
+  (`Chapter::links`: block, byte range, target document and fragment;
+  links to web pages and addresses are left out, as they can't be
+  followed) and how far each element with an id extends, and whether it's
+  marked as a note (`Chapter::anchor_extent`). Links are underlined, a
+  link's words on a line joined. A tap near one (20 px across, 10 down:
+  note markers are small) follows it, before images, the menu or a page
+  turn. A note (marked `noteref`, pointing at a footnote/endnote, or text
+  like "12", "[3]", "*") opens over the bottom of the page: its text (with
+  the next blocks when the element is only its number, as in the Rails
+  book's footnote tables), up to 1200 characters; "Go to note" goes there,
+  "Close", a tap above it or any button closes it. Any other link jumps,
+  and "‹ Back" in the page's top left corner goes back (until it's used or
+  the book closes).
 - **Done when:** the Rails book's install section matches a desktop viewer in
   structure (code in mono, bullets, boxed sidebar).
 

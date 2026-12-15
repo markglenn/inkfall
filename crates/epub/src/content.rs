@@ -130,6 +130,34 @@ pub struct Chapter {
     pub blocks: Vec<Block>,
     /// Element id -> index of the block it starts in.
     pub anchors: Vec<(String, usize)>,
+    /// For each anchor, in the same order: the element's extent and kind.
+    pub anchor_info: Vec<AnchorInfo>,
+    /// Links within the book, in order (links out of it are left out: they
+    /// can't be followed here).
+    pub links: Vec<Link>,
+}
+
+/// What's known of an element with an id, besides where it starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnchorInfo {
+    /// The block after its last one.
+    pub end: usize,
+    /// Marked as a note (`epub:type` footnote, endnote, rearnote or note;
+    /// `role` doc-footnote or doc-endnote).
+    pub note: bool,
+}
+
+/// A link: bytes `start..end` of block `block`'s text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub block: usize,
+    pub start: usize,
+    pub end: usize,
+    /// The document it points to (archive path); `None` for this one.
+    pub path: Option<String>,
+    pub fragment: Option<String>,
+    /// Marked as a note reference (`epub:type="noteref"`, `role="doc-noteref"`).
+    pub noteref: bool,
 }
 
 /// Archive paths of the stylesheets a document links to, in order.
@@ -157,6 +185,15 @@ impl Chapter {
         self.anchors.iter().find(|(a, _)| a == id).map(|a| a.1)
     }
 
+    /// The blocks the element with id `id` spans, and whether it's marked as
+    /// a note.
+    pub fn anchor_extent(&self, id: &str) -> Option<(core::ops::Range<usize>, bool)> {
+        let i = self.anchors.iter().position(|(a, _)| a == id)?;
+        let start = self.anchors[i].1;
+        let info = self.anchor_info.get(i).copied().unwrap_or_default();
+        Some((start..info.end.max(start + 1).min(self.blocks.len().max(start + 1)), info.note))
+    }
+
     /// Parse an XHTML document with no external stylesheets. `dir` is its
     /// directory in the archive, for resolving image paths.
     pub fn parse(xhtml: &str, dir: &str) -> Self {
@@ -173,7 +210,11 @@ impl Chapter {
                     if p.skip == 0
                         && let Some(id) = xml::attr(&attrs, "id")
                     {
+                        let note = xml::attr(&attrs, "type").is_some_and(|t| t.split_whitespace().any(|t| matches!(t, "footnote" | "endnote" | "rearnote" | "note")))
+                            || xml::attr(&attrs, "role").is_some_and(|r| matches!(r, "doc-footnote" | "doc-endnote"));
+                        p.pending_anchor = Some(p.out.anchors.len());
                         p.out.anchors.push((String::from(id), p.out.blocks.len()));
+                        p.out.anchor_info.push(AnchorInfo { end: p.out.blocks.len() + 1, note });
                     }
                     p.start(lower(name), &attrs, dir);
                 }
@@ -186,8 +227,9 @@ impl Chapter {
         p.flush();
         // Anchors past the last block (e.g. on an empty trailing div) point at it.
         let last = p.out.blocks.len().saturating_sub(1);
-        for a in &mut p.out.anchors {
+        for (a, info) in p.out.anchors.iter_mut().zip(&mut p.out.anchor_info) {
             a.1 = a.1.min(last);
+            info.end = info.end.clamp(a.1 + 1, last + 1);
         }
         p.out
     }
@@ -218,6 +260,18 @@ struct Frame<'x> {
     block: bool,
     /// List items seen so far (for `<ol>` numbers).
     items: u32,
+    /// The anchor this element's id made, if any.
+    anchor: Option<usize>,
+}
+
+/// A link being read: where it starts in the text, and its target.
+struct OpenLink {
+    start: usize,
+    path: Option<String>,
+    fragment: Option<String>,
+    noteref: bool,
+    /// Stack depth of its `<a>`.
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -247,6 +301,12 @@ struct Parser<'s, 'x> {
     /// The open bordered box: edges, stack depth of its element, and whether
     /// no block has been emitted in it yet.
     frame: Option<(Margin, Margin, usize, bool)>,
+    /// The anchor the element starting now made.
+    pending_anchor: Option<usize>,
+    /// The `<a>` open, if it links within the book.
+    link: Option<OpenLink>,
+    /// Links in the block being built, each with where it ends.
+    block_links: Vec<(OpenLink, usize)>,
 }
 
 fn is_block(name: &str) -> bool {
@@ -312,6 +372,7 @@ impl<'x> Parser<'_, 'x> {
     }
 
     fn start(&mut self, tag: Cow<'x, str>, attrs: &[xml::Attr<'x>], dir: &str) {
+        let anchor = self.pending_anchor.take();
         let name: &str = &tag;
         if name == "style" && !self.in_style {
             // Collected even inside <head> (which is otherwise skipped).
@@ -417,7 +478,28 @@ impl<'x> Parser<'_, 'x> {
         }
         // (The name moves with the element: keep what's needed below.)
         let special = ["br", "td", "th", "hr", "img", "image"].into_iter().find(|t| *t == name).unwrap_or("");
-        self.stack.push(Frame { elem, inh, decls, block, items: 0 });
+        // A link within the book (not to a web page or an address).
+        if special.is_empty()
+            && &*elem.tag == "a"
+            && self.link.is_none()
+            && let Some(href) = xml::attr(attrs, "href")
+        {
+            let href = href.trim();
+            let external = href.split(['/', '#', '?']).next().is_some_and(|s| s.contains(':'));
+            if !external && !href.is_empty() {
+                let (path, fragment) = match href.strip_prefix('#') {
+                    Some(f) => (None, Some(String::from(f))),
+                    None => {
+                        let (p, f) = crate::path::resolve(dir, href);
+                        (Some(p), f)
+                    }
+                };
+                let noteref = xml::attr(attrs, "type").is_some_and(|t| t.split_whitespace().any(|t| t == "noteref"))
+                    || xml::attr(attrs, "role") == Some("doc-noteref");
+                self.link = Some(OpenLink { start: self.text.len(), path, fragment, noteref, depth: self.stack.len() });
+            }
+        }
+        self.stack.push(Frame { elem, inh, decls, block, items: 0, anchor });
 
         match special {
             "br" => {
@@ -470,6 +552,17 @@ impl<'x> Parser<'_, 'x> {
                     fr.last = true;
                 }
                 self.last_bottom = Some(Len::Em(0.5));
+            }
+            // Elements with ids end here; a link closes.
+            let blocks = self.out.blocks.len();
+            for f in &self.stack[i..] {
+                if let Some(a) = f.anchor {
+                    let start = self.out.anchors[a].1;
+                    self.out.anchor_info[a].end = blocks.max(start + 1);
+                }
+            }
+            if let Some(l) = self.link.take_if(|l| l.depth >= i) {
+                self.block_links.push((l, self.text.len()));
             }
             let f = &self.stack[i];
             if f.block && !matches!(name, "body" | "html") {
@@ -592,7 +685,23 @@ impl<'x> Parser<'_, 'x> {
         let trimmed = if self.block_pre { self.text.trim_end_matches('\n').len() } else { self.text.trim_end().len() };
         self.text.truncate(trimmed);
         self.spans.retain(|s| s.start < trimmed);
+        // A link still open runs on into the next block.
+        if let Some(l) = &mut self.link {
+            let part = OpenLink { start: l.start, path: l.path.clone(), fragment: l.fragment.clone(), noteref: l.noteref, depth: l.depth };
+            self.block_links.push((part, trimmed));
+            l.start = 0;
+        }
+        let links = core::mem::take(&mut self.block_links);
         if !self.text.trim().is_empty() {
+            let block = self.out.blocks.len();
+            for (OpenLink { start, path, fragment, noteref, .. }, end) in links {
+                let end = end.min(trimmed);
+                // Not the space before it.
+                let start = start + self.text.get(start..end).map_or(0, |t| t.len() - t.trim_start().len());
+                if start < end {
+                    self.out.links.push(Link { block, start, end, path, fragment, noteref });
+                }
+            }
             let kind = self.kind();
             let text = core::mem::take(&mut self.text);
             let spans = core::mem::take(&mut self.spans);
@@ -750,6 +859,34 @@ mod tests {
         let r: Vec<_> = ruled.blocks.iter().map(|b| b.css.rule_below).collect();
         assert_eq!(r, [false, true, false], "rule under the title part only");
         assert_eq!(markers[11], None);
+    }
+
+    #[test]
+    fn links_and_notes() {
+        let c = Chapter::parse(
+            r##"<body><p>See <a href="#n1" epub:type="noteref">1</a> and <a href="other.xhtml#sec">the next
+            chapter</a>, or <a href="https://example.com">the web</a>.</p>
+            <p><a href="#n2">Over <b>two</b></a></p>
+            <aside epub:type="footnote" id="n1"><p>The note.</p><p>Its second paragraph.</p></aside>
+            <p id="n2">After.</p></body>"##,
+            "OEBPS/text/",
+        );
+        let text = |l: &Link| &c.blocks[l.block].text[l.start..l.end];
+        assert_eq!(c.links.iter().map(text).collect::<Vec<_>>(), ["1", "the next chapter", "Over two"]);
+        assert_eq!((c.links[0].path.as_deref(), c.links[0].fragment.as_deref(), c.links[0].noteref), (None, Some("n1"), true));
+        assert_eq!((c.links[1].path.as_deref(), c.links[1].fragment.as_deref(), c.links[1].noteref), (Some("OEBPS/text/other.xhtml"), Some("sec"), false));
+        assert_eq!(c.links[2].block, 1);
+        // The note spans its two paragraphs and is marked; a plain id is one block.
+        assert_eq!(c.anchor_extent("n1"), Some((2..4, true)));
+        assert_eq!(c.anchor_extent("n2"), Some((4..5, false)));
+        assert_eq!(c.anchor_extent("none"), None);
+    }
+
+    #[test]
+    fn a_link_across_a_break_marks_both_blocks() {
+        let c = Chapter::parse(r##"<body><a href="#x"><p>b c</p><p>d</p></a><p id="x">x</p></body>"##, "");
+        let spans: Vec<_> = c.links.iter().map(|l| (l.block, &c.blocks[l.block].text[l.start..l.end])).collect();
+        assert_eq!(spans, [(0, "b c"), (1, "d")]);
     }
 
     #[test]

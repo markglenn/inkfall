@@ -220,6 +220,90 @@ fn fit((w, h): (u32, u32), pbox: PageBox) -> (u32, u32) {
     }
 }
 
+/// Where a link is on a line: (index into the chapter's links, x of its
+/// left edge relative to the text column, width). A link over several
+/// pieces (words) has a span for each.
+fn line_links(doc: &Doc, l: &TLine, faces: &impl Faces) -> Vec<(usize, i32, i32)> {
+    let links = &doc.chapter.links;
+    let first = links.partition_point(|k| k.block < l.block);
+    let here = links[first..].iter().take_while(|k| k.block == l.block);
+    let mut out = Vec::new();
+    if here.clone().next().is_none() {
+        return out;
+    }
+    let text = &doc.chapter.blocks[l.block].text;
+    for p in &l.pieces {
+        let crate::typeset::Source::Text { start, end } = p.source else { continue };
+        let (start, end) = (start as usize, end as usize);
+        for (i, k) in here.clone().enumerate() {
+            let (a, b) = (start.max(k.start), end.min(k.end));
+            if a >= b {
+                continue;
+            }
+            let (Some(before), Some(part)) = (text.get(start..a), text.get(a..b)) else { continue };
+            let style = faces.face(p.style).style(span_px(l.px, p.style));
+            let (x, w) = (p.x as i32 + style.measure(before), style.measure(part));
+            // The same link's words on one line make one span (gaps too).
+            match out.last_mut() {
+                Some((j, x0, w0)) if *j == first + i => *w0 = x + w - *x0,
+                _ => out.push((first + i, x, w)),
+            }
+        }
+    }
+    out
+}
+
+/// Text that names a note rather than says something: "1", "[48]", "*",
+/// "†", "iv".
+fn looks_like_marker(text: &str) -> bool {
+    let t = text.trim().trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '{' | '}'));
+    !t.is_empty() && t.chars().count() <= 4 && t.chars().all(|c| c.is_alphanumeric() || matches!(c, '*' | '†' | '‡' | '§' | '¶' | '#'))
+        && (t.chars().any(|c| c.is_ascii_digit()) || t.chars().count() <= 2 || t.chars().all(|c| matches!(c, 'i' | 'v' | 'x')))
+}
+
+/// Where a link leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// A note, shown over the page: its text, and where it is in the book.
+    Note { text: String, at: Position },
+    /// Anywhere else in the book.
+    Jump(Position),
+}
+
+/// The longest note shown over the page; past this it ends with "…" (the
+/// whole note is a jump away).
+const NOTE_CHARS: usize = 1200;
+
+/// A note's text: the blocks of its element (with the next few too when
+/// that's only its marker, as when the number is in a table cell of its
+/// own), paragraphs separated by blank lines.
+fn note_text(ch: &Chapter, blocks: Range<usize>) -> String {
+    let mut out = String::new();
+    let mut i = blocks.start;
+    while i < ch.blocks.len() && (i < blocks.end || (out.trim().chars().count() <= 12 && i < blocks.end + 4)) {
+        let b = &ch.blocks[i];
+        if matches!(b.kind, Kind::Heading(_)) && i > blocks.start {
+            break;
+        }
+        let t = b.text.trim();
+        if !t.is_empty() {
+            if !out.is_empty() {
+                out.push_str(if out.trim().chars().count() <= 12 { " " } else { "\n\n" });
+            }
+            out.push_str(t);
+        }
+        if out.chars().count() > NOTE_CHARS {
+            let cut = out.char_indices().nth(NOTE_CHARS).map_or(out.len(), |(i, _)| i);
+            let cut = out[..cut].rfind(' ').unwrap_or(cut);
+            out.truncate(cut);
+            out.push('…');
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Decode the images on page `page` of `doc` that aren't decoded yet.
 fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
     let Some(range) = doc.pages.get(page).cloned() else { return };
@@ -412,6 +496,67 @@ impl<F: Source> EpubReader<F> {
             y += l.height;
         }
         out
+    }
+
+    /// The link nearest a tap at (`x`, `y`) on the page showing, if one is
+    /// close enough: note markers are small, so a tap within a few pixels
+    /// counts. An index into the document's links, for [`follow`](Self::follow).
+    pub fn link_at(&self, x: i32, y: i32, faces: &impl Faces) -> Option<usize> {
+        const SLACK_X: i32 = 20;
+        const SLACK_Y: i32 = 10;
+        let range = self.doc.pages.get(self.page)?.clone();
+        let mut top = self.pbox.top;
+        let mut best: Option<(i32, usize)> = None;
+        for (i, l) in self.doc.lines[range].iter().enumerate() {
+            if i > 0 {
+                top += l.gap_before;
+            }
+            let dy = if y < top { top - y } else { (y - (top + l.height)).max(0) };
+            if dy <= SLACK_Y {
+                for (k, lx, w) in line_links(&self.doc, l, faces) {
+                    let (x0, x1) = (self.pbox.left + lx, self.pbox.left + lx + w);
+                    let dx = if x < x0 { x0 - x } else { (x - x1).max(0) };
+                    if dx <= SLACK_X && best.is_none_or(|b| dx + dy < b.0) {
+                        best = Some((dx + dy, k));
+                    }
+                }
+            }
+            top += l.height;
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Where link `i` of the page's document leads (see
+    /// [`link_at`](Self::link_at)): a note to show over the page, or a
+    /// place to go. A link counts as a note when the book says so (a note
+    /// reference, or a note it points to) or when it reads like a marker
+    /// ("12", "[3]", "*"). `None` if it points nowhere in the book.
+    pub fn follow(&mut self, i: usize) -> Option<LinkTarget> {
+        let link = self.doc.chapter.links.get(i)?.clone();
+        let spine = match &link.path {
+            None => self.doc.spine,
+            Some(p) => self.book.spine_index(p)?,
+        };
+        let other;
+        let ch = if spine == self.doc.spine {
+            &self.doc.chapter
+        } else {
+            other = self.book.chapter(spine).ok()?;
+            &other
+        };
+        let (blocks, marked) = match link.fragment.as_deref().and_then(|f| ch.anchor_extent(f)) {
+            Some(e) => e,
+            None => (0..1, false),
+        };
+        let at = Position { spine, block: blocks.start };
+        let text = self.doc.chapter.blocks.get(link.block).and_then(|b| b.text.get(link.start..link.end)).unwrap_or("");
+        if link.noteref || marked || looks_like_marker(text) {
+            let note = note_text(ch, blocks);
+            if !note.is_empty() {
+                return Some(LinkTarget::Note { text: note, at });
+            }
+        }
+        Some(LinkTarget::Jump(at))
     }
 
     /// A file from the book (an image's bytes, by its path).
@@ -762,6 +907,10 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
         if let Some((x0, x1)) = l.rule_below {
             fill(fb, pbox.left + x0 as i32, baseline + l.px as i32 / 3, (x1 - x0).max(0) as u32, 2);
         }
+        // Links are underlined, just below the baseline.
+        for (_, x, w) in line_links(doc, l, faces) {
+            fill(fb, pbox.left + x, baseline + (l.px as i32 / 8).max(2), w.max(1) as u32, 2);
+        }
         for p in &l.pieces {
             let style = faces.face(p.style).style(span_px(l.px, p.style));
             let at = Point::new(pbox.left + p.x as i32, baseline);
@@ -1075,3 +1224,4 @@ pub(crate) mod speed {
 
     const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING };
 }
+
