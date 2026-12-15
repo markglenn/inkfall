@@ -47,7 +47,7 @@ Current numbers (Moby Dick, on the PC): 1,951 pages; whole-book layout takes
 
 ## Next steps
 
-### 1. CSS subset (done; small caps still draw as normal text)
+### 1. CSS subset (done)
 Publishers rely on CSS for front matter, poetry, letters and centred text.
 Gutenberg's header page currently gets paragraph indents it shouldn't.
 
@@ -171,10 +171,26 @@ Do this before hardware bring-up; the device is much slower.
   before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
-### 6. Typography details
+### 6. Typography details (widows, orphans, line-start punctuation and small caps done)
 - Inline images: JPEG and PNG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG too. Still open: GIF (a placeholder for now).
-- Ligatures (fi, fl) when the font has them; small caps.
-- No widowed last lines; keep punctuation off the start of a line.
+- Ligatures (fi, fl) when the font has them: open (fontgen doesn't extract
+  them yet).
+- Small caps: done. While parsing (`content.rs`), lowercase letters in a
+  `font-variant: small-caps` span become capitals in a run at 80% of its
+  size, still marked `small_caps` (and left out of the block's main size);
+  capitals stay. Typesetting and drawing need nothing new. Sizes snap to the
+  built ones, so at 24 px they are 20 px; at the smallest size (16) they are
+  the same size as the capitals.
+- Widows and orphans: done. `paginate` moves a break up a line or two so a
+  paragraph's last line never starts a page alone and its first never ends
+  one alone (a 2-3 line paragraph moves whole). Not past a heading, an image
+  or the page's start. Pages run ~1% more (Moby Dick 1962 -> 1975).
+  `LAYOUT_VERSION` 6 recounts cached pages.
+- Punctuation at line starts: done. `Join::NoBreak` (`text.rs`) is a space
+  the breaker only breaks at when nothing else fits: before a lone closing
+  mark ("word —", "word !", "word »", "…") and after a lone opening one
+  ("« word"), in EPUBs and plain text. Dashes inside words already break
+  after the dash.
 - Hyphenation for the plain-text reader; more languages (pattern files only).
 
 ### 7. Firmware in QEMU (memory work done; device work moved to step 8)

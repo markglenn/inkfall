@@ -2,7 +2,8 @@
 //!
 //! Supported: paragraphs and other block elements, headings, block quotes,
 //! list items, preformatted text, line breaks, scene breaks (`<hr>`), images
-//! (as placeholders for now), inline bold/italic/small caps, and the CSS
+//! (as placeholders for now), inline bold/italic/small caps (lowercase as
+//! smaller capitals), and the CSS
 //! subset in [`crate::css`] (alignment, indents, margins, font style and size,
 //! `display: none`, page breaks). Element ids are recorded so
 //! table-of-contents links (`chapter.xhtml#id`) can find their block.
@@ -483,8 +484,24 @@ impl<'x> Parser<'_, 'x> {
 
     fn push_char(&mut self, c: char) {
         let inh = self.top();
-        let style = inh.style;
-        self.block_pre |= inh.pre && c != '\n';
+        let mut style = inh.style;
+        // Small caps: lowercase letters become capitals at 80% size (in a
+        // span still marked `small_caps`); capitals stay as they are.
+        if style.small_caps {
+            style.small_caps = c.is_lowercase() && !inh.pre;
+            if style.small_caps {
+                style.size = ((style.size as u32 * 4 + 2) / 5).max(1) as u8;
+                for u in c.to_uppercase() {
+                    self.push_styled(u, style);
+                }
+                return;
+            }
+        }
+        self.push_styled(c, style);
+    }
+
+    fn push_styled(&mut self, c: char, style: Style) {
+        self.block_pre |= self.top().pre && c != '\n';
         if self.spans.last().is_none_or(|s| s.style != style) {
             // A style change right where the previous span began replaces it.
             if self.spans.last().is_some_and(|s| s.start == self.text.len()) {
@@ -529,7 +546,8 @@ impl<'x> Parser<'_, 'x> {
         // The block takes the size of most of its text (a code row's text is
         // smaller than the row element); spans are relative to that.
         let mut by_size: Vec<(u8, usize)> = Vec::new();
-        for (i, s) in spans.iter().enumerate() {
+        // Small capitals are smaller on purpose: they don't count.
+        for (i, s) in spans.iter().enumerate().filter(|(_, s)| !s.style.small_caps) {
             let len = spans.get(i + 1).map_or(text.len(), |n| n.start) - s.start;
             match by_size.iter_mut().find(|e| e.0 == s.style.size) {
                 Some(e) => e.1 += len,
@@ -670,7 +688,11 @@ mod tests {
         assert_eq!((b[0].css.margin_left.em, b[0].css.margin_left.pct), (4.0, 0.0), "body margin ignored");
         assert!(!b[0].spans[0].style.bold, "CSS overrides <strong>");
         assert_eq!(b[1].css.align, Some(TextAlign::Center));
-        assert!(b[1].runs().any(|(t, s)| t.trim() == "Small" && s.small_caps));
+        // Small caps: "S" as it is (joining the text before), "mall" as
+        // capitals at 80%.
+        assert!(b[1].text.contains("SMALL"));
+        assert!(b[1].runs().any(|(t, s)| t == "Centered S" && !s.small_caps && s.size == 0));
+        assert!(b[1].runs().any(|(t, s)| t.trim() == "MALL" && s.small_caps && s.size == 80), "{:?}", b[1].runs().collect::<Vec<_>>());
         assert!(b[1].runs().any(|(t, s)| t.trim() == "it" && s.italic), "<style> in head applies");
         assert_eq!(b[2].css.align, Some(TextAlign::Right), "inline style");
         assert_eq!(b[3].css.font_size, Some(1.5));
