@@ -1222,6 +1222,7 @@ dependencies = [
  "fontdue",
  "inkfall-epub",
  "lua-nostd",
+ "miniz_oxide",
  "zune-jpeg",
  "zune-png",
 ]

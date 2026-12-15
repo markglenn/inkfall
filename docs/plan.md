@@ -295,8 +295,8 @@ change the text without leaving the book.
   `.inkfall/` in RAM); serial keys are the buttons. QEMU timings so far: fonts
   opened 1 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
   magnitude only: QEMU is not cycle-accurate.
-- Still open here: progressive/RGB/CMYK JPEGs and PNGs still decode whole,
-  under the budget.
+- Still open here: progressive/RGB/CMYK JPEGs and interlaced PNGs still
+  decode whole, under the budget.
 - PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Small
   allocations fill the internal 64 KB first, whatever they are, so book glyphs
   get their own internal heap (below).
@@ -318,8 +318,8 @@ change the text without leaving the book.
     peak (0.35 MB of it the result) instead of 4.3 MB, pixel-identical to
     decoding whole and resizing; 0.4 and 0.5 decode identically. Library
     thumbnails are now shrunk from the cover-sized image (a few pixels of
-    dither differ). Progressive and RGB/CMYK JPEGs and PNGs still decode
-    whole, under the budget.
+    dither differ). Progressive and RGB/CMYK JPEGs still decode whole,
+    under the budget; PNGs stream too (step 7b).
   - Fonts on first use: done. A bitmap font (`bitfont::LazyFont`) reads
     only its size headers when opened and each size's glyphs the first time
     that size is drawn or measured; vertical metrics need no glyphs. The
@@ -362,7 +362,7 @@ change the text without leaving the book.
   the same once it uses `inkfall-core` (core and Lua are `qemu`-only
   dependencies until then).
 
-### 7b. Book check (harness and memory fix done; PNG streaming next)
+### 7b. Book check (harness, memory fix and PNG streaming done)
 
 `bookcheck` (`cargo run --release -p inkfall-sim --bin bookcheck -- testbooks
 --report testbooks/report.md`) reads every EPUB in a folder the way the
@@ -401,10 +401,28 @@ First run (December 2026):
   chapter held twice, the costliest document counted): 4.4 MB. Further
   savings, if needed: the pieces (about half of what a chapter holds)
   could be recomputed per page instead of kept.
-- PNGs are decoded whole, within the 2 MB budget, so ordinary
-  illustrations (604x346 palette PNGs need 2.2 MB) and Standard Ebooks
-  title pages are refused. Fix: decode PNGs a row at a time into the
-  shrinking, as JPEGs already are.
+- PNG streaming: done. PNGs were decoded whole (zune-png), within the
+  2 MB `DECODE_BUDGET`, so ordinary images were refused: 604x346 palette
+  illustrations (2.2 MB), every Standard Ebooks title page (1400x440 gray
+  with alpha, 3.7 MB), Gutenberg's PNG covers (1600x2400 RGB, 32 MB). Now
+  `Gray::png_rows` (behind `decode_resized` and `decode_fit`) walks the
+  chunks itself, inflates the IDAT data a scanline at a time
+  (`miniz_oxide`'s stream inflate, 32 KB window), unfilters against the
+  row above, converts to gray as `from_png` does (every color type and
+  depth, palettes, `tRNS`, alpha onto white) and feeds `Shrink`.
+  - Memory: about 58 KB plus the output, whatever the size. A Gutenberg
+    cover to page size: 321 KB allocated in all, 263 KB of it the result
+    (25 ms here).
+  - Pixel-identical to `decode().resize()` across color types, depths,
+    palettes, `tRNS`, all five filters, split and single IDATs, and
+    images past the 32 KB window. One deliberate difference: zune-png
+    reads a 16-bit `tRNS` byte-swapped; the streamed decode reads it
+    right.
+  - Truncated files keep the rows that arrived, as JPEGs do.
+  - Interlaced (Adam7) PNGs, rare in books, still decode whole within the
+    budget.
+  - Bookcheck: no PNG refused. The sim shows Standard Ebooks title pages
+    and Gutenberg's PNG covers.
 - SVG images aren't drawn (Calculus Made Easy: 2,273 SVG equations).
 - Times on this machine are fine (slowest page turn 28 ms, slowest slice
   28 ms); measure again on the device (step 8).
