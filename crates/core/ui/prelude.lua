@@ -19,7 +19,8 @@ end
 column   = kind("column")    -- children top to bottom
 row      = kind("row")       -- children left to right
 text     = kind("text")      -- text{"words", font=, size=, color=, wrap=, max_lines=, align=, leading=percent}
-icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}
+icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}: back, bookmark, book,
+                             -- compass, folder, settings, contents, text, info, library
 battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
 progress = kind("progress")  -- progress{done=, total=, height=}

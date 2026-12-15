@@ -171,6 +171,34 @@ Do this before hardware bring-up; the device is much slower.
   before, so existing caches stay valid and pages are pixel-identical.
 - **Done when:** each screen matches the mockup side by side.
 
+### 5b. In-book menu (menu, contents and text settings done)
+While reading there was no way to see the contents, jump to a chapter or
+change the text without leaving the book.
+
+- Menu: done. Power while reading, or a tap in the middle of the page
+  (centre third across, middle half down), opens it; Home still leaves the
+  book. It shows the book, the chapter ("Chapter 11 of 140" and its title),
+  how far in ("11%  •  page 229 of 1974  •  time left") with a bar, and
+  items: Contents (EPUBs with a table of contents), Text settings, and
+  About this book (EPUB: its detail page) or Library (plain text). Prev/Next
+  move the focus, Power chooses, taps work; "‹ Book" or Home goes back to
+  the page as it was (the reader stays open under the menu, and still gets
+  page counts finished meanwhile). The position is saved on opening it.
+- Contents: done. Top-level entries, 10 a page, with the page each starts
+  on once counts are known; the current chapter has a filled bookmark and
+  the focus when it opens. Prev/Next move by one (a new page of entries is
+  a full refresh), "‹"/"›" by a page, Power or a tap jumps to the chapter's
+  first page (`EpubReader::go_to_chapter`). "‹ Menu" goes back to the menu.
+- Text settings: done. The Settings screen, with "‹ Book"; leaving it goes
+  back to the book. If the page changed shape the book opens again at the
+  same place (EPUB: the saved block; plain text: the page holding the first
+  character that showed), else as it was.
+- Icons added: table-of-contents, a-large-small, info, library (Lucide).
+- Next: go to a page or percent; bookmarks (a list in the menu); nested
+  contents entries (depth > 0); the footer's layout as a setting.
+- **Done when:** from any page, the contents can be opened, a chapter
+  chosen, and the text size changed without losing the place.
+
 ### 6. Typography details (widows, orphans, line-start punctuation, small caps and ligatures done)
 - Inline images: JPEG and PNG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG too. Still open: GIF (a placeholder for now).
 - Ligatures: done, as CrossPoint does them. `.ifnt` v4 adds a file-level
