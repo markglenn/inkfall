@@ -2,7 +2,8 @@
 //!
 //! Supported: paragraphs and other block elements, headings, block quotes,
 //! list items, preformatted text, line breaks, scene breaks (`<hr>`), images
-//! (as placeholders for now), inline bold/italic/small caps (lowercase as
+//! (as blocks of their own, or inline in the text: see [`InlineImage`]),
+//! inline bold/italic/small caps (lowercase as
 //! smaller capitals), and the CSS
 //! subset in [`crate::css`] (alignment, indents, margins, font style and size,
 //! `display: none`, page breaks). Element ids are recorded so
@@ -39,6 +40,27 @@ pub enum Kind {
     Break,
     /// `<img>`: archive-relative source path (drawn as a placeholder for now).
     Image(String),
+}
+
+/// Stands in a block's text for an inline image (U+FFFC, the object
+/// replacement character); [`Chapter::inline_images`] says which.
+pub const OBJECT: char = '\u{fffc}';
+
+/// An image set in the text like a word: bytes `at..at + 3` of block
+/// `block`'s text are an [`OBJECT`]. An `<img>` is inline when CSS sizes it
+/// in `em` or `ex` (as MathJax does, so equations sit in the line) or when
+/// text comes before it in its block; otherwise it is a block of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineImage {
+    pub block: usize,
+    pub at: usize,
+    /// Archive path.
+    pub path: String,
+    /// CSS `width` and `height`; with neither, the image's own size.
+    pub width: Option<Len>,
+    pub height: Option<Len>,
+    /// CSS `vertical-align`: raised above the baseline (negative lowers).
+    pub valign: Option<Len>,
 }
 
 /// A run of text in one style: `text[start..]` up to the next span.
@@ -137,6 +159,8 @@ pub struct Chapter {
     /// Links within the book, in order (links out of it are left out: they
     /// can't be followed here).
     pub links: Vec<Link>,
+    /// Images set in the text, by block then position.
+    pub inline_images: Vec<InlineImage>,
 }
 
 /// What's known of an element with an id, besides where it starts.
@@ -239,6 +263,7 @@ impl Chapter {
         out.anchors.shrink_to_fit();
         out.anchor_info.shrink_to_fit();
         out.links.shrink_to_fit();
+        out.inline_images.shrink_to_fit();
         out
     }
 }
@@ -271,6 +296,10 @@ struct Frame<'x> {
     /// The anchor this element's id made, if any.
     anchor: Option<usize>,
 }
+
+/// An inline image of the block being read: (byte offset, path, width,
+/// height, vertical-align).
+type PendingImage = (usize, String, Option<Len>, Option<Len>, Option<Len>);
 
 /// A link being read: where it starts in the text, and its target.
 struct OpenLink {
@@ -317,6 +346,8 @@ struct Parser<'s, 'x> {
     link: Option<OpenLink>,
     /// Links in the block being built, each with where it ends.
     block_links: Vec<(OpenLink, usize)>,
+    /// Inline images in the block being read (their block not yet known).
+    block_images: Vec<PendingImage>,
 }
 
 fn is_block(name: &str) -> bool {
@@ -488,6 +519,20 @@ impl<'x> Parser<'_, 'x> {
         }
         // (The name moves with the element: keep what's needed below.)
         let special = ["br", "td", "th", "hr", "img", "image"].into_iter().find(|t| *t == name).unwrap_or("");
+        // An image sized in font units, or after text, sits in the line.
+        let font_sized = || {
+            xml::attr(attrs, "style").is_some_and(|st| {
+                st.split(';').any(|d| {
+                    d.split_once(':').is_some_and(|(k, v)| {
+                        matches!(k.trim(), "width" | "height") && (v.trim().ends_with("ex") || v.trim().ends_with("em"))
+                    })
+                })
+            })
+        };
+        let inline_image = special.starts_with("im")
+            && decls.display != Some(Display::Block)
+            && (!self.text.trim().is_empty() || font_sized());
+        let image_css = (decls.width, decls.height, decls.vertical_align);
         // A link within the book (not to a web page or an address).
         if special.is_empty()
             && &*elem.tag == "a"
@@ -523,6 +568,18 @@ impl<'x> Parser<'_, 'x> {
             "hr" => {
                 self.flush();
                 self.push_block(Kind::Break, String::new(), Vec::new());
+            }
+            "img" | "image" if inline_image => {
+                if let Some(src) = xml::attr(attrs, "src").or_else(|| xml::attr(attrs, "href")) {
+                    let (path, _) = crate::path::resolve(dir, src);
+                    if self.space {
+                        self.space = false;
+                        self.text.push(' ');
+                    }
+                    let at = self.text.len();
+                    self.push_char(OBJECT);
+                    self.block_images.push((at, path, image_css.0, image_css.1, image_css.2));
+                }
             }
             "img" | "image" => {
                 let src = xml::attr(attrs, "src").or_else(|| xml::attr(attrs, "href"));
@@ -713,8 +770,14 @@ impl<'x> Parser<'_, 'x> {
             l.start = 0;
         }
         let links = core::mem::take(&mut self.block_links);
+        let images = core::mem::take(&mut self.block_images);
         if !self.text.trim().is_empty() {
             let block = self.out.blocks.len();
+            for (at, path, width, height, valign) in images {
+                if at < trimmed {
+                    self.out.inline_images.push(InlineImage { block, at, path, width, height, valign });
+                }
+            }
             for (OpenLink { start, path, fragment, noteref, .. }, end) in links {
                 let end = end.min(trimmed);
                 // Not the space before it.
@@ -781,6 +844,26 @@ mod tests {
         assert_eq!(c.blocks[3].text, "A quote,\ntwo lines.");
         assert_eq!(c.blocks[4].text, "  keep\n  this");
         assert_eq!(c.anchor("ch1"), Some(0));
+    }
+
+    #[test]
+    fn inline_images_sit_in_the_text() {
+        let c = Chapter::parse(
+            r#"<body><p>Let <img src="x.svg" style="vertical-align: -0.2ex; width: 1ex; height: 2ex"/> grow.</p>
+               <p><img src="fig.png"/></p>
+               <p>See <img src="dot.png"/>here.</p>
+               <p><img src="eq.svg" style="width: 30ex; height: 4ex; display: block"/></p></body>"#,
+            "OEBPS/",
+        );
+        let kinds: Vec<_> = c.blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(kinds, [Kind::Para, Kind::Image("OEBPS/fig.png".into()), Kind::Para, Kind::Image("OEBPS/eq.svg".into())]);
+        assert_eq!(c.blocks[0].text, "Let \u{fffc} grow.");
+        assert_eq!(c.blocks[2].text, "See \u{fffc}here.");
+        let i = &c.inline_images;
+        assert_eq!(i.len(), 2);
+        assert_eq!((i[0].block, i[0].at, i[0].path.as_str()), (0, 4, "OEBPS/x.svg"));
+        assert_eq!((i[0].width, i[0].height, i[0].valign), (Some(Len::Em(0.5)), Some(Len::Em(1.0)), Some(Len::Em(-0.1))));
+        assert_eq!((i[1].block, i[1].at, i[1].width), (2, 4, None));
     }
 
     #[test]

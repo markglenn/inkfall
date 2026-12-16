@@ -339,7 +339,7 @@ fn centre_column(x: u16) -> bool {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 7;
+const LAYOUT_VERSION: u64 = 8;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {

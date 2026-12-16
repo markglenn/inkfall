@@ -1,5 +1,6 @@
-//! Grayscale images for a 1-bit panel: JPEG and PNG decoding, area-averaged
-//! downscaling, and Atkinson dithering (the halftone look in the mockup).
+//! Grayscale images for a 1-bit panel: JPEG, PNG and SVG (see [`crate::svg`])
+//! decoding, area-averaged downscaling, and Atkinson dithering (the halftone
+//! look in the mockup).
 
 use alloc::{vec, vec::Vec};
 
@@ -41,6 +42,11 @@ pub const DECODE_BUDGET: usize = 2 << 20;
 /// zune-jpeg and zune-png allocate, measured on real files, rounded up.
 /// `None` if the headers can't be read.
 pub fn decode_cost(bytes: &[u8]) -> Option<usize> {
+    if crate::svg::is_svg(bytes) {
+        // The canvas at its intrinsic size; one shape's edges are small.
+        let (w, h) = crate::svg::size(bytes)?;
+        return (w as usize).checked_mul(h as usize)?.checked_add(64 << 10);
+    }
     if bytes.starts_with(PNG_MAGIC) { png_cost(bytes) } else { jpeg_cost(bytes) }
 }
 
@@ -466,6 +472,10 @@ impl Gray {
         if w == 0 || h == 0 || (w as usize).saturating_mul(h as usize) > DECODE_BUDGET {
             return None;
         }
+        if crate::svg::is_svg(bytes) {
+            // Drawn at the size wanted: no full-size image to shrink.
+            return crate::svg::render(bytes, w, h);
+        }
         let streamed = if bytes.starts_with(PNG_MAGIC) { Self::png_rows(bytes, w, h) } else { Self::jpeg_strips(bytes, w, h) };
         if let Some(streamed) = streamed {
             return streamed;
@@ -589,13 +599,22 @@ impl Gray {
         Some((y > 0).then(|| shrink.finish()))
     }
 
-    /// Decode a JPEG or PNG (told apart by their signatures).
+    /// Decode a JPEG, PNG or SVG (told apart by their signatures; an SVG is
+    /// drawn at its intrinsic size).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if crate::svg::is_svg(bytes) {
+            let (w, h) = crate::svg::size(bytes)?;
+            return within_budget(bytes).then(|| crate::svg::render(bytes, w, h)).flatten();
+        }
         if bytes.starts_with(PNG_MAGIC) { Self::from_png(bytes) } else { Self::from_jpeg(bytes) }
     }
 
-    /// Width and height of a JPEG or PNG from its headers, without decoding it.
+    /// Width and height of a JPEG or PNG from its headers, or an SVG's
+    /// intrinsic size, without decoding it.
     pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+        if crate::svg::is_svg(bytes) {
+            return crate::svg::size(bytes);
+        }
         let (w, h) = if bytes.starts_with(PNG_MAGIC) {
             // From the IHDR: zune-png's header pass allocates its buffers.
             let (w, h, _, _) = png_header(bytes)?;

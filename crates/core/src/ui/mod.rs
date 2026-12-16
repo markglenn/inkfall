@@ -38,11 +38,12 @@ use lua_nostd::{Table, Value};
 
 use crate::{
     app::Fonts,
-    display::{Framebuffer, INK, PAPER, WIDTH},
+    display::{DARK, Framebuffer, INK, LIGHT, PAPER, WIDTH},
     font::{Font, FontStyle},
     icons::{self, Icon},
     image::Gray,
     library::{BookInfo, COVER_BOX, THUMB_BOX},
+    svg,
     text::Layout,
 };
 
@@ -153,6 +154,8 @@ pub enum Kind {
     Cover { book: usize, size: CoverSize, label: String },
     /// A progress bar: dithered track, solid `done` of `total`.
     Progress { done: usize, total: usize },
+    /// The Inkfall logo, `height` pixels tall.
+    Logo { height: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +247,7 @@ fn kind_name(k: &Kind) -> &'static str {
         Kind::Battery { .. } => "battery",
         Kind::Cover { .. } => "cover",
         Kind::Progress { .. } => "progress",
+        Kind::Logo { .. } => "logo",
     }
 }
 
@@ -330,6 +334,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
             done: opt_int(t, "done")?.unwrap_or(0).max(0) as usize,
             total: opt_int(t, "total")?.unwrap_or(100).max(0) as usize,
         },
+        "logo" => Kind::Logo { height: opt_int(t, "size")?.unwrap_or(200).clamp(16, 800) as u32 },
         other => return Err(format!("unknown node type \"{other}\"")),
     };
     path.push(kind_name(&kind));
@@ -340,6 +345,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
         Kind::Battery { .. } => &["size", "invert"],
         Kind::Cover { .. } => &["book", "size", "label"],
         Kind::Progress { .. } => &["done", "total"],
+        Kind::Logo { .. } => &["size"],
         _ => &[],
     };
     let container = matches!(kind, Kind::Column | Kind::Row);
@@ -601,6 +607,7 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
             (bx.0 as i32, h as i32)
         }
         Kind::Progress { .. } => (0, 8),
+        Kind::Logo { height } => (logo_width(*height) as i32, *height as i32),
     };
     (
         n.width.unwrap_or(w + n.pad.left + n.pad.right),
@@ -743,6 +750,7 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
             draw_cover(fb, cover_image(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label);
         }
         Kind::Progress { done, total } => progress_bar(fb, inner, (*done, *total)),
+        Kind::Logo { height } => draw_logo(fb, at, *height),
     }
     for c in &n.children {
         draw(c, fb, ctx);
@@ -777,6 +785,29 @@ fn draw_text_node(t: &Text, fb: &mut Framebuffer, ctx: &Ctx<'_>, r: Rectangle) {
 
 pub(crate) fn draw_text(fb: &mut Framebuffer, s: &str, at: Point, style: FontStyle<'_>, baseline: Baseline) {
     style.draw_fast(fb, s, at, baseline);
+}
+
+/// The logo's width at `height`, from its aspect ratio.
+fn logo_width(height: u32) -> u32 {
+    let (w, h) = svg::size(svg::LOGO).unwrap_or((1, 1));
+    (height * w).div_ceil(h)
+}
+
+/// The logo at `at`, `height` tall, in the four ink levels: black with gray
+/// edges, like the text, and clear where it has no ink.
+fn draw_logo(fb: &mut Framebuffer, at: Point, height: u32) {
+    let Some(g) = svg::render(svg::LOGO, logo_width(height), height) else { return };
+    let pixels = g.pixels.iter().enumerate().filter_map(|(i, &v)| {
+        let level = match v {
+            0..96 => INK,
+            96..160 => DARK,
+            160..224 => LIGHT,
+            _ => return None,
+        };
+        let (x, y) = ((i as u32 % g.width) as i32, (i as u32 / g.width) as i32);
+        Some(Pixel(at + Point::new(x, y), level))
+    });
+    let _ = fb.draw_iter(pixels);
 }
 
 /// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
