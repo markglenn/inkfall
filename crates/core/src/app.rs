@@ -376,8 +376,7 @@ impl Progress {
             }
             Spot::Epub(p) => {
                 w.u8(1);
-                w.u32(p.spine as u32);
-                w.u32(p.block as u32);
+                write_position(&mut w, p);
             }
         }
         w.u8(self.percent);
@@ -391,13 +390,28 @@ impl Progress {
         let mut r = cache::Reader::state(data, Self::MAGIC)?;
         let spot = match r.u8()? {
             0 => Spot::Page(r.u32()? as usize),
-            1 => Spot::Epub(Position { spine: r.u32()? as usize, block: r.u32()? as usize }),
+            1 => Spot::Epub(read_position(&mut r)?),
             _ => return None,
         };
         let percent = r.u8()?.min(100);
         let (n, t) = (r.u32()? as usize, r.u32()? as usize);
         r.done().then_some(Self { spot, percent, page: (t > 0).then_some((n, t)) })
     }
+}
+
+/// A place in a book, in a saved-state record.
+fn write_position(w: &mut cache::Writer, p: Position) {
+    w.u32(p.spine as u32);
+    w.u32(p.block as u32);
+    w.u32(p.offset as u32);
+}
+
+/// [`write_position`]'s. Version 1 records have no offset: they meant the
+/// last page starting in the block, which the largest offset still gives.
+fn read_position(r: &mut cache::Reader) -> Option<Position> {
+    let (spine, block) = (r.u32()? as usize, r.u32()? as usize);
+    let offset = if r.version() >= 2 { r.u32()? as usize } else { usize::MAX };
+    Some(Position { spine, block, offset })
 }
 
 /// A page the reader marked in a book.
@@ -418,8 +432,7 @@ impl Bookmark {
         let mut w = cache::Writer::state(Self::MAGIC);
         w.u32(marks.len() as u32);
         for m in marks {
-            w.u32(m.at.spine as u32);
-            w.u32(m.at.block as u32);
+            write_position(&mut w, m.at);
             w.u8(m.percent);
             let (n, t) = m.page.unwrap_or((0, 0));
             w.u32(n as u32);
@@ -434,7 +447,7 @@ impl Bookmark {
         let n = r.u32()? as usize;
         let mut out = Vec::with_capacity(n.min(1000));
         for _ in 0..n.min(10_000) {
-            let at = Position { spine: r.u32()? as usize, block: r.u32()? as usize };
+            let at = read_position(&mut r)?;
             let percent = r.u8()?.min(100);
             let (n, t) = (r.u32()? as usize, r.u32()? as usize);
             out.push(Bookmark { at, percent, page: (t > 0).then_some((n, t)), label: r.str()? });
@@ -2528,7 +2541,7 @@ mod tests {
     fn progress_records_round_trip_and_reject_garbage() {
         let ps = [
             Progress { spot: Spot::Page(7), percent: 12, page: Some((8, 60)) },
-            Progress { spot: Spot::Epub(Position { spine: 3, block: 41 }), percent: 55, page: None },
+            Progress { spot: Spot::Epub(Position { spine: 3, block: 41, offset: 620 }), percent: 55, page: None },
         ];
         for p in ps {
             let d = p.encode();
@@ -2536,6 +2549,18 @@ mod tests {
             assert_eq!(Progress::decode(&d[..d.len() - 1]), None, "truncated");
             assert_eq!(Progress::decode(&[d.as_slice(), &[0]].concat()), None, "trailing bytes");
         }
+        // Version 1 had no offset: the block's last page, as it was.
+        let mut w = cache::Writer(Vec::new());
+        w.0.extend_from_slice(b"IKRD");
+        w.u16(1);
+        w.u64(0);
+        w.u8(1);
+        w.u32(3);
+        w.u32(41);
+        w.u8(55);
+        w.u32(0);
+        w.u32(0);
+        assert_eq!(Progress::decode(&w.0).map(|p| p.spot), Some(Spot::Epub(Position { spine: 3, block: 41, offset: usize::MAX })));
         assert_eq!(Progress::decode(b"IKPGjunk"), None, "another record");
         assert_eq!(Progress::decode(b""), None);
     }

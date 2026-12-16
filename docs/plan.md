@@ -97,12 +97,20 @@ position-related.
     in total for the 27 before, 85 ms after; about 3× for big chapters (KJV
     12.4 -> 4.3 ms, Les Misérables 8.0 -> 2.5 ms). What remains is opening
     the zip, parsing the chapter and decoding the page's images.
-  - Found doing this, not yet fixed: a position is only (document, block),
-    and reopening goes to the *last* page starting in that block, so a page
-    that isn't (long paragraphs, poems set as one block) reopens a page or
-    more later. Origin of Species and Leaves of Grass have dozens of such
-    pages mid-book. Fix: save the line within the block too (the hint
-    already has it) and resume to the page holding it.
+  - Resuming inside long blocks: done. A position was only (document,
+    block), and reopening went to the *last* page starting in the block,
+    so a page that wasn't (long paragraphs, poems set as one block)
+    reopened a page or more later; Origin of Species and Leaves of Grass
+    have dozens of such pages mid-book. A `Position` now also has the byte
+    in the block's text where its page starts (0 for a block's first line;
+    a line without text takes the next one's), and reopening, Go to and
+    bookmarks find the last page starting at or before it. A byte, unlike a
+    line number, survives a change of text size: the new page is the one
+    holding that text. Saved-state records are version 2 (`STATE_VERSION`;
+    `cache::Reader::state` reads older versions and says which); version 1
+    positions read as the largest offset, which is the old rule. Links and
+    contents still go to a block's start (offset 0), now the page holding
+    the block's first line rather than its last.
 
 ### 2b. Technical-book support (done, links and footnotes too; still missing: `all`-style resets beyond margins)
 Programming books (code, lists, sidebars) look wrong next to a desktop viewer.

@@ -19,11 +19,22 @@ use crate::{
 #[cfg(test)]
 use crate::typeset::typeset;
 
-/// A place in the book that survives re-layout: document and block.
+/// A place in the book that survives re-layout: document, block, and the
+/// byte in the block's text where the page starts. The byte keeps a page
+/// that starts inside a long block (a long paragraph, a poem set as one)
+/// apart from the others starting in it, whatever the text size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Position {
     pub spine: usize,
     pub block: usize,
+    pub offset: usize,
+}
+
+impl Position {
+    /// The start of a block.
+    pub fn block(spine: usize, block: usize) -> Self {
+        Position { spine, block, offset: 0 }
+    }
 }
 
 /// Where a page lies in its document: enough to lay that page out alone, so
@@ -68,6 +79,10 @@ struct Doc {
     /// Only the page showing is laid out (from a [`PageHint`]): `lines`
     /// are its lines, and every other page is empty.
     partial: bool,
+    /// Partial: lines of the first block cut off before the first line.
+    skipped: usize,
+    /// Partial: where the next page starts (see [`Doc::page_start`]).
+    next_start: Option<(usize, usize)>,
 }
 
 /// What two laid-out documents may hold before background layout (page
@@ -87,11 +102,25 @@ impl Doc {
 
     /// Nothing laid out: one blank page.
     fn empty() -> Self {
-        Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pieces: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new(), partial: false }
+        Doc { spine: 0, chapter: Chapter::default(), lines: Vec::new(), pieces: Vec::new(), pages: alloc::vec![0..0], images: BTreeMap::new(), partial: false, skipped: 0, next_start: None }
     }
 
     fn pieces(&self, l: &TLine) -> &[Piece] {
         &self.pieces[l.pieces.start as usize..l.pieces.end as usize]
+    }
+
+    /// Is line `i` its block's first?
+    fn first_of_block(&self, i: usize) -> bool {
+        match i {
+            0 => self.skipped == 0,
+            _ => self.lines[i - 1].block != self.lines[i].block,
+        }
+    }
+
+    /// Where a page starts, as (block, byte in the block's text).
+    fn page_start(&self, page: usize) -> Option<(usize, usize)> {
+        let i = self.pages.get(page)?.start;
+        text_start(&self.lines, &self.pieces, &self.chapter, i, self.first_of_block(i))
     }
 
     /// The block a page starts in.
@@ -259,6 +288,24 @@ fn line_index(lines: &[TLine], (block, n): (usize, usize)) -> Option<usize> {
     (lines.get(i)?.block == block).then_some(i)
 }
 
+/// Where line `i` starts, as (block, byte in the block's text): a block's
+/// first line (`first`) at 0, others at their first text (or the next
+/// line's, for one without any; the block's end if none has).
+fn text_start(lines: &[TLine], pieces: &[Piece], ch: &Chapter, i: usize, first: bool) -> Option<(usize, usize)> {
+    let block = lines.get(i)?.block;
+    if first {
+        return Some((block, 0));
+    }
+    let text = |l: &TLine| pieces[l.pieces.start as usize..l.pieces.end as usize].iter().find_map(|p| p.range().map(|r| r.start));
+    let offset = lines[i..].iter().take_while(|l| l.block == block).find_map(text);
+    Some((block, offset.unwrap_or_else(|| ch.blocks.get(block).map_or(0, |b| b.text.len()))))
+}
+
+/// The page reopening at `at` shows: the last starting at or before it.
+fn page_holding(doc: &Doc, at: Position) -> usize {
+    (0..doc.pages.len()).rposition(|p| doc.page_start(p).is_none_or(|s| s <= (at.block, at.offset))).unwrap_or(0)
+}
+
 /// [`lay_out`]'s lines alone (for counting pages).
 fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
     let sizes = image_sizes(book, ch, pbox);
@@ -415,11 +462,10 @@ impl<F: Source> EpubReader<F> {
         let empty = Doc::empty();
         let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None, hint: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
-        // The hint's page must be the one reopening at `at` shows: the last
-        // starting at or before its block.
-        if let Some(h) = hint.filter(|h| h.spine == spine && h.start.0 == at.block && h.end.is_none_or(|e| e.0 > at.block)) {
+        // The hint must be for the page starting at `at`.
+        if let Some(h) = hint.filter(|h| h.spine == spine && h.start.0 == at.block) {
             let chapter = r.book.chapter(spine).unwrap_or_default();
-            if let Some(doc) = r.layout_page(chapter, h, faces) {
+            if let Some(doc) = r.layout_page(chapter, h, faces).filter(|d| d.page_start(h.page) == Some((at.block, at.offset))) {
                 r.doc = doc;
                 r.page = h.page;
                 r.hint = Some(h);
@@ -428,8 +474,7 @@ impl<F: Source> EpubReader<F> {
             }
         }
         r.load(spine, faces);
-        // The last page starting at or before the saved block.
-        r.page = r.doc.pages.iter().rposition(|p| r.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        r.page = page_holding(&r.doc, at);
         r.prepare_images();
         r
     }
@@ -552,7 +597,7 @@ impl<F: Source> EpubReader<F> {
         if spine != self.doc.spine {
             self.load(spine, faces);
         }
-        let page = self.doc.pages.iter().rposition(|p| self.doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0);
+        let page = page_holding(&self.doc, at);
         self.show(spine, page, faces);
     }
 
@@ -655,7 +700,7 @@ impl<F: Source> EpubReader<F> {
             Some(e) => e,
             None => (0..1, false),
         };
-        let at = Position { spine, block: blocks.start };
+        let at = Position::block(spine, blocks.start);
         let text = self.doc.chapter.blocks.get(link.block).and_then(|b| b.text.get(link.start..link.end)).unwrap_or("");
         if link.noteref || marked || looks_like_marker(text) {
             let note = note_text(ch, blocks);
@@ -682,7 +727,7 @@ impl<F: Source> EpubReader<F> {
         let Layout { lines, pieces, .. } = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
         let mut pages = paginate(&lines, self.pbox.height);
         pages.shrink_to_fit();
-        Doc { spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: false }
+        Doc { spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: false, skipped: 0, next_start: None }
     }
 
     /// Lay out only the page `h` describes: the blocks it spans, cut to its
@@ -707,13 +752,18 @@ impl<F: Source> EpubReader<F> {
         if start >= end {
             return None;
         }
+        let next_start = match h.end {
+            Some((b, 0)) => Some((b, 0)),
+            Some(_) => text_start(&lines, &pieces, &chapter, end, lines[end - 1].block != lines[end].block),
+            None => None,
+        };
         lines.truncate(end);
         lines.drain(..start);
         lines.shrink_to_fit();
         pieces.shrink_to_fit();
         let mut pages = alloc::vec![0..0; h.pages];
         pages[h.page] = 0..lines.len();
-        Some(Doc { spine: h.spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: true })
+        Some(Doc { spine: h.spine, chapter, lines, pieces, pages, images: BTreeMap::new(), partial: true, skipped: h.start.1, next_start })
     }
 
     /// Is only the page showing laid out (opened from a [`PageHint`])?
@@ -877,7 +927,8 @@ impl<F: Source> EpubReader<F> {
     }
 
     pub fn position(&self) -> Position {
-        Position { spine: self.doc.spine, block: self.doc.block_at(self.page) }
+        let (block, offset) = self.doc.page_start(self.page).unwrap_or((0, 0));
+        Position { spine: self.doc.spine, block, offset }
     }
 
     /// Is `at` on the page showing (or, with `next`, the one after it): the
@@ -886,12 +937,12 @@ impl<F: Source> EpubReader<F> {
         let view = if next { self.next_view() } else { Some((&self.doc, self.page)) };
         let Some((doc, page)) = view else { return false };
         if doc.partial {
-            // Only this page is known: it holds the blocks from its first
-            // to before the next page's first (the first page, any before).
-            let Some(h) = self.hint else { return false };
-            return at.spine == doc.spine && (at.block >= h.start.0 || page == 0) && h.end.is_none_or(|e| at.block < e.0);
+            // Only this page is known: it holds from its first line to
+            // before the next page's (the first page, anything before).
+            let here = (at.block, at.offset);
+            return at.spine == doc.spine && (doc.page_start(page).is_none_or(|s| here >= s) || page == 0) && doc.next_start.is_none_or(|e| here < e);
         }
-        at.spine == doc.spine && doc.pages.iter().rposition(|p| doc.lines.get(p.start).is_none_or(|l| l.block <= at.block)).unwrap_or(0) == page
+        at.spine == doc.spine && page_holding(doc, at) == page
     }
 
     /// The text the page showing starts with, about `chars` characters,
@@ -1260,6 +1311,30 @@ mod tests {
         assert!(pngs > 0, "the PNG was shown");
     }
 
+    /// A page starting inside a block reopens there, not at the block's
+    /// last page; at another text size, at the page holding the same text.
+    #[test]
+    fn resumes_inside_long_blocks_at_any_size() {
+        let Some(book) = moby() else { return };
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
+        // A page that starts inside a block, with more pages starting in it.
+        while r.position().offset == 0 || !r.hint().unwrap().end.is_some_and(|e| e.0 == r.position().block) {
+            assert!(r.next(&f), "no page inside a long block");
+        }
+        let at = r.position();
+        let again = EpubReader::open(moby().unwrap(), at, &f, PBOX);
+        assert_eq!((again.key(), again.position()), (r.key(), at), "same page");
+        // Smaller text: the page holding that byte.
+        let small = PageBox { px: 18, ..PBOX };
+        let mut s = EpubReader::open(moby().unwrap(), at, &f, small);
+        let p = s.position();
+        assert!((p.spine, p.block, p.offset) <= (at.spine, at.block, at.offset), "{p:?} starts after {at:?}");
+        s.next(&f);
+        let n = s.position();
+        assert!((n.spine, n.block, n.offset) > (at.spine, at.block, at.offset), "{n:?}: the next page should start after {at:?}");
+    }
+
     #[test]
     fn resumes_at_a_saved_position_and_counts_chapters() {
         let Some(book) = moby() else { return };
@@ -1435,7 +1510,8 @@ pub(crate) mod speed {
 
     /// Every page reopened from its hint, laid out alone, looks as it does
     /// laid out with its whole document (text, footer, what it holds), and
-    /// completing it lands on the same page.
+    /// completing it lands on the same page. Reopened without one (laid out
+    /// whole), it's the same page too, even when it starts mid-block.
     #[test]
     fn pages_opened_from_hints_match_whole_layouts() {
         let Some(fonts) = sd_fonts() else { return };
@@ -1450,9 +1526,10 @@ pub(crate) mod speed {
             let mut n = 0;
             loop {
                 let (at, h) = (r.position(), r.hint().unwrap());
-                // Only the last page starting in a block is where reopening
-                // goes (and gets a hint).
-                if h.end.is_none_or(|e| e.0 > h.start.0) {
+                assert_eq!(at.block, h.start.0);
+                let whole = EpubReader::open(open(), at, &f, PBOX_SPEED);
+                assert_eq!(whole.key(), r.key(), "{} {at:?}: reopened elsewhere", path.display());
+                {
                     let mut p = EpubReader::open_with(open(), at, Some(h), &f, PBOX_SPEED);
                     p.set_page_counts(counts.clone());
                     let what = format!("{} {h:?}", path.display());
@@ -1467,8 +1544,10 @@ pub(crate) mod speed {
                     assert_eq!((p.position(), p.key(), p.current_entry()), (r.position(), r.key(), r.current_entry()), "{what}");
                     assert_eq!(p.page_snippet(70), r.page_snippet(70), "{what}");
                     for block in at.block.saturating_sub(2)..at.block + 40 {
-                        let q = Position { spine: at.spine, block };
-                        assert_eq!(p.holds(q, false), r.holds(q, false), "{what}: holds block {block}");
+                        for offset in [0, 1, 30, 200, 1000, 5000] {
+                            let q = Position { spine: at.spine, block, offset };
+                            assert_eq!(p.holds(q, false), r.holds(q, false), "{what}: holds {q:?}");
+                        }
                     }
                     p.complete(&f);
                     assert!(!p.partial());
