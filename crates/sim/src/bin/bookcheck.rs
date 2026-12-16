@@ -383,15 +383,15 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
     let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING };
     let mut reader = EpubReader::open(book, Position::default(), &fonts, pbox);
     // A small document first, then the biggest from it.
-    reader.go_to(Position { spine: (biggest + 1) % report.documents.max(1), block: 0 }, &fonts);
+    reader.go_to(Position::block((biggest + 1) % report.documents.max(1), 0), &fonts);
     let before = CURRENT.load(Ordering::Relaxed);
     let start = reset_peak();
-    reader.go_to(Position { spine: biggest, block: 0 }, &fonts);
+    reader.go_to(Position::block(biggest, 0), &fonts);
     report.doc_peak = peak_over(start);
     report.doc_held = CURRENT.load(Ordering::Relaxed).saturating_sub(before);
     let spines = report.documents;
     for s in 0..spines {
-        reader.go_to(Position { spine: s, block: 0 }, &fonts);
+        reader.go_to(Position::block(s, 0), &fonts);
         for i in 0..reader.link_count() {
             report.links += 1;
             let t = Instant::now();

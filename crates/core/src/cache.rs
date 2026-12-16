@@ -17,8 +17,10 @@ use crate::{
 
 /// Bump when any cache record's layout changes.
 const VERSION: u16 = 1;
-/// Bump when a saved-state record's layout changes (and read the old one).
-pub const STATE_VERSION: u16 = 1;
+/// Bump when a saved-state record's layout changes (and read the old one:
+/// [`Reader::state`] takes every version up to this, and says which).
+/// 2: positions in a book have the byte in their block where the page starts.
+pub const STATE_VERSION: u16 = 2;
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);
@@ -79,19 +81,25 @@ impl Writer {
     }
 }
 
-pub struct Reader<'a>(&'a [u8]);
+pub struct Reader<'a>(&'a [u8], u16);
 
 impl<'a> Reader<'a> {
     /// Check the header; `None` if it's another kind of record, an old
     /// version, or from a different file.
     pub fn new(data: &'a [u8], magic: &[u8; 4], stamp: u64) -> Option<Self> {
-        let mut r = Reader(data.strip_prefix(magic.as_slice())?);
+        let mut r = Reader(data.strip_prefix(magic.as_slice())?, VERSION);
         (r.u16()? == VERSION && r.u64()? == stamp).then_some(r)
     }
-    /// A saved-state record written by [`Writer::state`].
+    /// A saved-state record written by [`Writer::state`], this version or
+    /// an older one ([`version`](Self::version)).
     pub fn state(data: &'a [u8], magic: &[u8; 4]) -> Option<Self> {
-        let mut r = Reader(data.strip_prefix(magic.as_slice())?);
-        (r.u16()? == STATE_VERSION && r.u64()? == 0).then_some(r)
+        let mut r = Reader(data.strip_prefix(magic.as_slice())?, 0);
+        r.1 = r.u16()?;
+        ((1..=STATE_VERSION).contains(&r.1) && r.u64()? == 0).then_some(r)
+    }
+    /// The record's format version.
+    pub fn version(&self) -> u16 {
+        self.1
     }
     pub fn u8(&mut self) -> Option<u8> {
         self.byte()
