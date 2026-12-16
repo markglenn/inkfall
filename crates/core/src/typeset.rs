@@ -8,8 +8,8 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use core::ops::Range;
 
 use inkfall_epub::{
-    content::{Block, Chapter, Kind, Style},
-    css::TextAlign,
+    content::{Block, Chapter, InlineImage, Kind, OBJECT, Style},
+    css::{Len, TextAlign},
 };
 
 use crate::{
@@ -77,6 +77,46 @@ pub struct LineFrame {
     pub bottom: bool,
     /// Space between the edge and the text above/below, at top and bottom.
     pub pad: i16,
+}
+
+/// An inline image's box in a line: width, height, and how far its bottom
+/// sits below the baseline (negative: above).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineBox {
+    pub width: i32,
+    pub height: i32,
+    pub drop: i32,
+}
+
+/// Where an inline image goes and how big it is, at font size `px` in a
+/// column `column` wide. Its CSS size wins (`em`/`ex` against `px`, so math
+/// scales with the text); a missing side follows the image's own aspect
+/// ratio (`natural`, the size it would be shown at alone), and with no CSS
+/// size it is `natural`. Never wider than the column. `None` without
+/// enough to size it.
+pub fn inline_box(img: &InlineImage, px: u16, column: i32, natural: Option<(u32, u32)>) -> Option<InlineBox> {
+    let (em, col) = (px as f32, column as f32);
+    let len = |l: Option<Len>| l.map(|l| l.to_px(em, col)).filter(|v| *v > 0.0);
+    let (w, h) = match (len(img.width), len(img.height), natural) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((nw, nh))) => (w, w * nh as f32 / nw.max(1) as f32),
+        (None, Some(h), Some((nw, nh))) => (h * nw as f32 / nh.max(1) as f32, h),
+        (None, None, Some((nw, nh))) => (nw as f32, nh as f32),
+        _ => return None,
+    };
+    let (w, h) = if w > col { (col, h * col / w) } else { (w, h) };
+    let (w, h) = (px_round(w).max(1), px_round(h).max(1));
+    // Raised by vertical-align: the bottom goes up (a drop below the baseline
+    // is negative), never more than the image's own height either way.
+    let drop = img.valign.map_or(0, |l| px_round(-l.to_px(em, col))).clamp(-h, h);
+    Some(InlineBox { width: w, height: h, drop })
+}
+
+/// An inline image of the block being set: its byte offset and box.
+#[derive(Clone, Copy, Debug)]
+struct Obj {
+    at: usize,
+    b: InlineBox,
 }
 
 /// Pixel size of a span: its relative size applied to the line's.
@@ -282,6 +322,12 @@ pub fn typeset_lines(ch: &Chapter, faces: &impl Faces, g: &Geometry, image_size:
     typeset_into(ch, faces, g, image_size, 0..ch.blocks.len(), true, true).lines
 }
 
+/// The inline images of block `bi` (the chapter keeps them in block order).
+fn block_images(ch: &Chapter, bi: usize) -> &[InlineImage] {
+    let imgs = &ch.inline_images;
+    &imgs[imgs.partition_point(|i| i.block < bi)..imgs.partition_point(|i| i.block <= bi)]
+}
+
 fn typeset_into(
     ch: &Chapter,
     faces: &impl Faces,
@@ -332,7 +378,7 @@ fn typeset_into(
                 });
                 let indent = indent_of(0);
                 let left = left.max(-indent);
-                set_block(&mut lay, cache, bi, b, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
+                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
                 if let Some(l) = lay.lines.get_mut(start) {
                     // A heading in parts ("Chapter 1" / its title) stays together.
                     let after_heading = matches!(prev, Some(Kind::Heading(_)));
@@ -365,7 +411,7 @@ fn typeset_into(
                     i => i,
                 };
                 let left = left.max(-indent);
-                set_block(&mut lay, cache, bi, b, faces, g, px, g.width - left - right, indent, left, align);
+                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, align);
                 let default_gap = match () {
                     _ if b.css.marker.is_some() => em / 4,
                     _ if unstyled => em / 2,
@@ -377,7 +423,7 @@ fn typeset_into(
                 }
             }
             Kind::Pre => {
-                set_block(&mut lay, cache, bi, b, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
+                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
                 if let Some(l) = lay.lines.get_mut(start) {
                     l.gap_before = if first { 0 } else { r.gap.unwrap_or(0) };
                 }
@@ -516,6 +562,8 @@ struct Scratch<'t> {
     /// it: (text, style, width, a space follows).
     line_runs: Vec<(Range<usize>, Style, i32, bool)>,
     cuts: Vec<(usize, usize, Join)>,
+    /// The block's inline images, sized.
+    objs: Vec<Obj>,
 }
 
 /// Set one block's text into lines and append them. `\n` forces a break.
@@ -525,6 +573,8 @@ fn set_block<'t>(
     sc: &mut Scratch<'t>,
     bi: usize,
     b: &'t Block,
+    images: &[InlineImage],
+    image_size: &dyn Fn(&str) -> Option<(u32, u32)>,
     faces: &impl Faces,
     g: &Geometry,
     px: u16,
@@ -533,6 +583,16 @@ fn set_block<'t>(
     margin: i32,
     align: Align,
 ) {
+    let mut objs = core::mem::take(&mut sc.objs);
+    objs.clear();
+    for img in images {
+        let style = style_runs(b, img.at..img.at + OBJECT.len_utf8()).next().map_or(Style::default(), |r| r.2);
+        if let Some(bx) = inline_box(img, span_px(px, style), width, image_size(&img.path)) {
+            objs.push(Obj { at: img.at, b: bx });
+        }
+    }
+    let objs_v = objs;
+    let objs: &[Obj] = &objs_v;
     // Spaces and the baseline come from the block's main face (a code
     // listing is all monospace; prose, the regular face).
     let main = b.spans.first().map_or(Style::default(), |s| Style { bold: false, italic: false, ..s.style });
@@ -549,7 +609,7 @@ fn set_block<'t>(
         // Wrapped code hangs under its own indentation, two characters in.
         let hang = if b.kind == Kind::Pre {
             let lead = seg.len() - seg.trim_start_matches([' ', '\u{a0}']).len();
-            let lead_w = if lead > 0 { range_width(b, base..base + lead, faces, px) } else { 0 };
+            let lead_w = if lead > 0 { range_width(b, base..base + lead, faces, px, objs) } else { 0 };
             (lead_w + 2 * space).min(width / 2)
         } else {
             0
@@ -570,7 +630,7 @@ fn set_block<'t>(
                 let cuts = seg[st..to].match_indices('/').map(|(i, _)| st + i + 1).filter(|&c| c < to).chain(core::iter::once(to));
                 let mut a = from;
                 for c in cuts {
-                    pre_pieces(b, base, seg, a..c, faces, px, width - hang, &mut sc.frags, &mut sc.runs);
+                    pre_pieces(b, base, seg, a..c, faces, px, objs, width - hang, &mut sc.frags, &mut sc.runs);
                     a = c;
                 }
             }
@@ -579,7 +639,7 @@ fn set_block<'t>(
         for (start, w) in words(seg).filter(|_| b.kind != Kind::Pre) {
             let breaks: &[u8] = match hyph {
                 // Never hyphenate code, nor a "word" too long for a line anyway.
-                Some(_) if is_mono_at(b, base + start) || w.len() > u8::MAX as usize => &[],
+                Some(_) if is_mono_at(b, base + start) || w.len() > u8::MAX as usize || (!objs.is_empty() && w.contains(OBJECT)) => &[],
                 Some(h) if !w.contains('\u{ad}') => {
                     let at = &mut sc.breaks_at;
                     let &mut (from, n) = sc.hyph.entry(w).or_insert_with(|| {
@@ -598,7 +658,7 @@ fn set_block<'t>(
             {
                 f.join = Join::NoBreak;
             }
-            fragments(b, base + start, w, faces, px, breaks, &mut sc.frags, &mut sc.runs, &mut sc.cuts);
+            fragments(b, base + start, w, faces, px, objs, breaks, &mut sc.frags, &mut sc.runs, &mut sc.cuts);
             if opens(w)
                 && let Some(f) = sc.frags.last_mut()
             {
@@ -637,6 +697,7 @@ fn set_block<'t>(
                 for (j, (range, style, pw)) in runs[f.runs.start as usize..f.runs.end as usize].iter().enumerate() {
                     if joined
                         && j == 0
+                        && objs.is_empty()
                         && let Some(last) = line_runs.last_mut()
                         && last.1 == *style
                         && last.0.end == range.start
@@ -681,10 +742,21 @@ fn set_block<'t>(
                 out.push_piece(Piece { x: x as i16, source: Source::Fixed(Fixed::Hyphen), style: last_style });
             }
             let pieces = first_piece..out.pieces.len() as u32;
-            out.lines.push(TLine { block: bi, px, ascent, height: line_h, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
+            // Inline images taller than the text make room above or below it.
+            let (mut above, mut below) = (ascent, line_h - ascent);
+            if !objs.is_empty() {
+                for (range, ..) in line_runs.iter() {
+                    if let Some(o) = object_at(objs, b, range) {
+                        above = above.max(o.b.height - o.b.drop);
+                        below = below.max(o.b.drop);
+                    }
+                }
+            }
+            out.lines.push(TLine { block: bi, px, ascent: above, height: above + below, gap_before: 0, page_break_before: false, keep_with_next: false, pieces, frame: None, rule_above: None, rule_below: None, image: None });
         }
         sc.line_runs = line_runs;
     }
+    sc.objs = objs_v;
 }
 
 /// Is the text at byte `at` of the block set in monospace?
@@ -696,22 +768,22 @@ fn is_mono_at(b: &Block, at: usize) -> bool {
 /// Preformatted text `seg[r]` as glue-joined fragments, split at character
 /// boundaries where a piece is wider than the line.
 #[allow(clippy::too_many_arguments)]
-fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl Faces, px: u16, width: i32, out: &mut Vec<Frag>, runs: &mut Vec<Run>) {
+fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl Faces, px: u16, objs: &[Obj], width: i32, out: &mut Vec<Frag>, runs: &mut Vec<Run>) {
     let mut a = r.start;
     while a < r.end {
         let mut end = r.end;
-        if range_width(b, base + a..base + end, faces, px) > width {
+        if range_width(b, base + a..base + end, faces, px, objs) > width {
             // The longest prefix that fits (at least one character).
             let mut fit = a + seg[a..].chars().next().map_or(1, char::len_utf8);
             for (i, c) in seg[a..r.end].char_indices().skip(1) {
-                if range_width(b, base + a..base + a + i + c.len_utf8(), faces, px) > width {
+                if range_width(b, base + a..base + a + i + c.len_utf8(), faces, px, objs) > width {
                     break;
                 }
                 fit = a + i + c.len_utf8();
             }
             end = fit;
         }
-        let mut f = measure_range(b, base + a..base + end, faces, px, runs);
+        let mut f = measure_range(b, base + a..base + end, faces, px, objs, runs);
         f.join = Join::Glue;
         out.push(f);
         a = end;
@@ -723,11 +795,11 @@ fn pre_pieces(b: &Block, base: usize, seg: &str, r: Range<usize>, faces: &impl F
 /// drawn) and after dashes already in the text. The last fragment joins the
 /// next word with a space.
 #[allow(clippy::too_many_arguments)]
-fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, breaks: &[u8], out: &mut Vec<Frag>, runs: &mut Vec<Run>, cuts: &mut Vec<(usize, usize, Join)>) {
+fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, objs: &[Obj], breaks: &[u8], out: &mut Vec<Frag>, runs: &mut Vec<Run>, cuts: &mut Vec<(usize, usize, Join)>) {
     const SHY: char = '\u{ad}';
     // Most words have nowhere to break: measure them whole.
     if breaks.is_empty() && !word.contains(['\u{ad}', '-', '—', '–', '/']) {
-        out.push(measure_range(b, start..start + word.len(), faces, px, runs));
+        out.push(measure_range(b, start..start + word.len(), faces, px, objs, runs));
         return;
     }
     // (cut offset in the word, bytes to skip there, join before the cut)
@@ -752,7 +824,7 @@ fn fragments(b: &Block, start: usize, word: &str, faces: &impl Faces, px: u16, b
     let mut from = 0;
     for &(at, skip, join) in cuts.iter().chain(core::iter::once(&(word.len(), 0, Join::Space))) {
         if at > from {
-            let mut f = measure_range(b, start + from..start + at, faces, px, runs);
+            let mut f = measure_range(b, start + from..start + at, faces, px, objs, runs);
             f.join = match join {
                 Join::Hyphen(_) => Join::Hyphen(faces.face(runs.last().map_or(Style::default(), |p| p.1)).measure("-", px)),
                 j => j,
@@ -777,21 +849,65 @@ fn style_runs(b: &Block, r: Range<usize>) -> impl Iterator<Item = (usize, usize,
     }).filter(|(s, e, _)| s < e)
 }
 
+/// The style runs of a byte range, each inline image a run of its own:
+/// (start, end, style). Only for blocks with inline images.
+fn object_runs(b: &Block, r: Range<usize>) -> impl Iterator<Item = (usize, usize, Style)> + '_ {
+    style_runs(b, r).flat_map(move |(s, e, style)| {
+        let cuts = b.text[s..e].match_indices(OBJECT).flat_map(|(i, o)| [s + i, s + i + o.len()]);
+        let mut edges = Vec::with_capacity(4);
+        edges.push(s);
+        edges.extend(cuts);
+        edges.push(e);
+        edges.dedup();
+        (0..edges.len() - 1).map(move |k| (edges[k], edges[k + 1], style)).collect::<Vec<_>>()
+    })
+}
+
+/// The inline image a run shows, if it is one.
+fn object_at<'a>(objs: &'a [Obj], b: &Block, r: &Range<usize>) -> Option<&'a Obj> {
+    if objs.is_empty() || b.text.get(r.clone()) != Some("\u{fffc}") {
+        return None;
+    }
+    objs.iter().find(|o| o.at == r.start)
+}
+
+/// Width of one run: an inline image's, or its text's.
+fn run_width(b: &Block, r: Range<usize>, style: Style, faces: &impl Faces, px: u16, objs: &[Obj]) -> i32 {
+    match object_at(objs, b, &r) {
+        Some(o) => o.b.width,
+        // An image that couldn't be sized takes no room.
+        None if !objs.is_empty() && b.text[r.clone()].contains(OBJECT) => 0,
+        None => faces.face(style).measure(&b.text[r], span_px(px, style)),
+    }
+}
+
 /// Split a byte range into its style runs (appended to `runs`) and measure them.
-fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16, runs: &mut Vec<Run>) -> Frag {
+fn measure_range(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16, objs: &[Obj], runs: &mut Vec<Run>) -> Frag {
     let from = runs.len();
     let mut width = 0;
-    for (s, e, style) in style_runs(b, r) {
-        let w = faces.face(style).measure(&b.text[s..e], span_px(px, style));
-        runs.push((s..e, style, w));
-        width += w;
+    if objs.is_empty() {
+        // Nearly every block: no inline images, no detour.
+        for (s, e, style) in style_runs(b, r) {
+            let w = faces.face(style).measure(&b.text[s..e], span_px(px, style));
+            runs.push((s..e, style, w));
+            width += w;
+        }
+    } else {
+        for (s, e, style) in object_runs(b, r) {
+            let w = run_width(b, s..e, style, faces, px, objs);
+            runs.push((s..e, style, w));
+            width += w;
+        }
     }
     Frag { runs: from as u32..runs.len() as u32, width, join: Join::Space }
 }
 
 /// Width of a byte range, without keeping its runs.
-fn range_width(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16) -> i32 {
-    style_runs(b, r).map(|(s, e, style)| faces.face(style).measure(&b.text[s..e], span_px(px, style))).sum()
+fn range_width(b: &Block, r: Range<usize>, faces: &impl Faces, px: u16, objs: &[Obj]) -> i32 {
+    if objs.is_empty() {
+        return style_runs(b, r).map(|(s, e, style)| faces.face(style).measure(&b.text[s..e], span_px(px, style))).sum();
+    }
+    object_runs(b, r).map(|(s, e, style)| run_width(b, s..e, style, faces, px, objs)).sum()
 }
 
 /// Split lines into pages of at most `height` pixels: each page is a range of
@@ -902,6 +1018,35 @@ mod tests {
         let ch = &ch;
         let all: Vec<_> = lines.iter().flat_map(|l| lay.pieces(l).iter().map(move |p| (l.text(p, ch), p.style.italic))).collect();
         assert!(all.contains(&("whale", true)) && all.contains(&(",", false)), "{all:?}");
+    }
+
+    #[test]
+    fn inline_images_take_room_in_the_line() {
+        let f = faces();
+        let g = Geometry { width: 300, px: 20, hyphenate: false, leading: NORMAL_LEADING };
+        let plain = typeset(&chapter("<p>Let it grow.</p>"), &f, &g);
+        // 2ex = 20 px wide; 6ex = 60 px tall, 1ex = 10 px of it below the baseline.
+        let ch = chapter(r#"<p>Let <img src="a.svg" style="width: 2ex; height: 6ex; vertical-align: -1ex"/> grow.</p>"#);
+        let lay = typeset(&ch, &f, &g);
+        let (l, p0) = (&lay.lines[0], &plain.lines[0]);
+        let pieces = lay.pieces(l);
+        let img = pieces.iter().find(|p| l.text(p, &ch) == "\u{fffc}").expect("the image is a piece");
+        let after = pieces.iter().find(|p| l.text(p, &ch) == "grow.").unwrap();
+        let space = f.0.measure(" ", 20);
+        assert_eq!(after.x - img.x, (20 + space) as i16);
+        assert_eq!(l.ascent, 50.max(p0.ascent));
+        assert_eq!(l.height, l.ascent + 10.max(p0.height - p0.ascent));
+        // Lines without images are untouched, and an image needing no more
+        // room than the text leaves the line as it was.
+        let small = chapter(r#"<p>Let <img src="a.svg" style="width: 1ex; height: 1ex"/> grow.</p>"#);
+        let s = typeset(&small, &f, &g);
+        assert_eq!((s.lines[0].ascent, s.lines[0].height), (p0.ascent, p0.height));
+        // With no CSS size, the image's own size (as given) is used.
+        let own = chapter(r#"<p>Let it <img src="b.png"/> grow.</p>"#);
+        let o = typeset_with_images(&own, &f, &g, |_| Some((40, 30)));
+        assert_eq!(o.lines[0].ascent, 30.max(p0.ascent));
+        let none = typeset(&own, &f, &g);
+        assert_eq!((none.lines[0].ascent, none.lines[0].height), (p0.ascent, p0.height), "unsized: no room");
     }
 
     #[test]

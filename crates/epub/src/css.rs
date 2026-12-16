@@ -85,6 +85,12 @@ pub struct Decls {
     pub rule_below: Option<bool>,
     pub break_before: Option<bool>,
     pub break_after: Option<bool>,
+    /// An image's size (`width`, `height`; `auto` is left unset).
+    pub width: Option<Len>,
+    pub height: Option<Len>,
+    /// `vertical-align` as a length (raised above the baseline; negative
+    /// lowers). `baseline` is 0; keywords are left unset.
+    pub vertical_align: Option<Len>,
 }
 
 impl Decls {
@@ -93,7 +99,7 @@ impl Decls {
         macro_rules! take {
             ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f.clone(); } )* };
         }
-        take!(text_align, text_indent, italic, bold, small_caps, font_size, display_none, display, family, pre, border, list_style_none, rule_above, rule_below, break_before, break_after);
+        take!(text_align, text_indent, italic, bold, small_caps, font_size, display_none, display, family, pre, border, list_style_none, rule_above, rule_below, break_before, break_after, width, height, vertical_align);
         for i in 0..4 {
             if other.margin[i].is_some() {
                 self.margin[i] = other.margin[i];
@@ -128,6 +134,14 @@ impl Decls {
                 }
             }
             "text-indent" => self.text_indent = len(v).or(self.text_indent),
+            "width" => self.width = len(v).filter(|l| *l != Len::Auto).or(self.width),
+            "height" => self.height = len(v).filter(|l| *l != Len::Auto).or(self.height),
+            "vertical-align" => {
+                self.vertical_align = match v {
+                    "baseline" => Some(Len::Em(0.0)),
+                    _ => len(v).filter(|l| matches!(l, Len::Em(_))).or(self.vertical_align),
+                }
+            }
             "margin" => {
                 if let Some(m) = four(v) {
                     self.margin = m;

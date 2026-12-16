@@ -329,10 +329,9 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
             Ok(ch) => {
                 report.slowest_parse = report.slowest_parse.max(t.elapsed());
                 report.biggest_doc_blocks = report.biggest_doc_blocks.max(ch.blocks.len());
-                for b in &ch.blocks {
-                    if let Kind::Image(p) = &b.kind
-                        && !images.contains(p)
-                    {
+                let block_images = ch.blocks.iter().filter_map(|b| if let Kind::Image(p) = &b.kind { Some(p) } else { None });
+                for p in block_images.chain(ch.inline_images.iter().map(|i| &i.path)) {
+                    if !images.contains(p) {
                         images.push(p.clone());
                     }
                 }
@@ -361,7 +360,7 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
         let why = match book.read(p) {
             Err(_) => Some("missing".to_owned()),
             Ok(bytes) => match Gray::size(&bytes) {
-                None if bytes.starts_with(b"<") || bytes.windows(4).take(256).any(|w| w == b"<svg") => Some("SVG".into()),
+                None if bytes.starts_with(b"<") || bytes.windows(4).take(256).any(|w| w == b"<svg") => Some("unreadable SVG".into()),
                 None => Some("unknown format".into()),
                 Some((w, h)) => {
                     let scale = (424.0 / w as f32).min(700.0 / h as f32).min(1.0);

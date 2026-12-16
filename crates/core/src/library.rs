@@ -134,7 +134,7 @@ fn read_info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
     // Count top-level entries: nested sub-sections would inflate "chapters".
     b.chapters = book.toc.iter().filter(|t| t.depth == 0).count();
     if let Ok(Some((bytes, media))) = book.cover()
-        && matches!(media.as_str(), "image/jpeg" | "image/png")
+        && matches!(media.as_str(), "image/jpeg" | "image/png" | "image/svg+xml")
         && let Some(cover) = Gray::decode_fit(&bytes, COVER_BOX.0, COVER_BOX.1)
     {
         // The cover is shrunk while decoding (never held full size), and the

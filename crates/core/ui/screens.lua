@@ -698,7 +698,7 @@ function screens.sleep(s)
       page[#page + 1] = text{ b.author, size = 28, wrap = true, align = "center", max_lines = 2 }
     end
   else
-    page[#page + 1] = text{ "Inkfall", font = "ui_bold", size = 40 }
+    page[#page + 1] = logo{ size = 340 }
   end
   return column{ page,
     row{ height = 80, justify = "center", align = "center", text{ "Sleeping", size = 22 } },

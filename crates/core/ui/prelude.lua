@@ -27,6 +27,7 @@ battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
                              -- ("full": the sleep cover or the viewed image, at its own size)
 progress = kind("progress")  -- progress{done=, total=, height=}
+logo     = kind("logo")      -- logo{size=height}: the Inkfall falling quill and wordmark
 
 -- Empty room along the parent's axis: space(16), or space{grow = 1} to take what's left.
 function space(n)

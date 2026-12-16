@@ -314,7 +314,41 @@ still shows under it; a tap there, a swipe up, or Home puts it away.
   each event.
 
 ### 6. Typography details (widows, orphans, line-start punctuation, small caps and ligatures done)
-- Inline images: JPEG and PNG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG too. Still open: GIF (a placeholder for now).
+- Inline images: JPEG, PNG and SVG done (sized at layout from the file headers, shrunk to fit the page, decoded and dithered only for the page showing and the next); covers may be PNG or SVG too. Still open: GIF (a placeholder for now).
+- SVG: done (`svg.rs`, no_std, `libm` for the trig). Parsed with the EPUB
+  crate's XML reader and drawn straight at the size wanted (no full-size
+  image): paths (all commands, arcs too), rect/circle/ellipse/line/poly*,
+  nested `g`/`svg`, transforms, viewBox and `preserveAspectRatio`, fill and
+  stroke (round joins), fill rules, opacity, `display`/`visibility`, a
+  `<style>` sheet with simple selectors, and `use` (of an element or a
+  `symbol`, as MathJax writes equations). Gradients are flat (their stops'
+  average); `text`, `image`, clipping, masks, patterns, filters and markers
+  are ignored. Shapes are filled one at a time, 4 sub-scanlines a row with
+  exact horizontal coverage, so memory is the output plus one shape's edges.
+  `Gray::size`/`decode_resized` sniff it, so book images and covers get it
+  for free. MathJax equations match `rsvg-convert`. The logo
+  (`crates/core/assets/logo.svg`, a `logo{size=}` node) replaces the
+  "Inkfall" text on the sleep screen when no book has been opened: 0.5 ms
+  for the whole screen here.
+  - Inline images: done. An `<img>` sized in `em`/`ex` (MathJax's
+    equations) or with text before it in its block is set in the line:
+    the parser leaves U+FFFC (`content::OBJECT`) in the text and records
+    the image (`Chapter::inline_images`: block, byte, path, CSS width,
+    height, `vertical-align`). The typesetter measures the character as the
+    image's width (`typeset::inline_box`: CSS size against the span's font
+    size, a missing side from the image's aspect ratio, never wider than
+    the column) and grows the line's ascent or descent to fit it; the
+    reader decodes it at that box for the page showing and the next and
+    draws it on the baseline. Images 48 px or more open in the image
+    viewer like figures. Other `<img>`s stay blocks, as before (also any
+    with `display: block`). Calculus Made Easy: 613 pages (824 with
+    placeholders, 2,223 with page-sized equations), all 2,341 images shown;
+    every other test book's pages unchanged. Cost: page counting about 2.5%
+    slower on KJV (many short blocks), 1-2% elsewhere, measured against
+    the previous commit. Layout version 8.
+    Still open: text around an image is not wrapped beside it (no floats),
+    and a block with margins may decode an image a little wider than its
+    box when it's capped at the column (the decode caps at the full column).
 - Ligatures: done, as CrossPoint does them. `.ifnt` v4 adds a file-level
   table of (left << 16 | right) -> ligature codepoint pairs; `bitmap_run`
   applies them greedily while walking text, for measuring and drawing
@@ -490,7 +524,7 @@ First run (December 2026):
     budget.
   - Bookcheck: no PNG refused. The sim shows Standard Ebooks title pages
     and Gutenberg's PNG covers.
-- SVG images aren't drawn (Calculus Made Easy: 2,273 SVG equations).
+- SVG images aren't drawn (Calculus Made Easy: 2,273 SVG equations). Now drawn, inline in the text (step 6); bookcheck checks inline images too.
 - Times on this machine are fine (slowest page turn 28 ms, slowest slice
   28 ms); measure again on the device (step 8).
 
@@ -529,6 +563,61 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - Deep sleep with button wake; sleep screen (done in the app: `Event::Sleep`).
 - Measure and tune battery life: current while idle on a page, per turn,
   and asleep.
+
+### 11. Optimization pass (from a December 2026 review)
+What's left after steps 4, 7 and 7b, biggest first. Device times are the
+20-50x estimate, not measurements; there was no profiler, so 11b comes from
+reading the code. 11a and 11b can be checked in the simulator, so they need
+not wait for steps 8-10.
+
+#### 11a. Covers: 1-bit on the card, only thumbnails in RAM (important)
+`library::scan` reads every book's `.meta` at boot and keeps its covers in
+`BookInfo` for good (`library.rs`, `encode`/`decode`): a 240x360 8-bit cover
+(86 KB) and a 68x96 thumbnail (6.5 KB), about 93 KB a book. 100 books need
+about 9 MB, more than the 8 MB of PSRAM, so a real library would run out of
+memory before a book opens, and boot would read ~9 MB from the card.
+- Covers are only ever drawn dithered (`g.dither()` in `ui/mod.rs`), so
+  cache the dithered 1-bit `Bitmap`: ~11 KB a cover, ~0.8 KB a thumbnail.
+- Keep only thumbnails resident; put the large cover in its own file, read
+  when the detail page opens and dropped on leaving it. 100 books then hold
+  ~80 KB.
+- The detail page no longer re-dithers its cover on every redraw (each
+  focus move dithers 86K pixels and allocates 172 KB today).
+- Bump the cache version (old `.meta` files are rebuilt). The sleep
+  screen's full-size cover (`sleep_cover`) is separate and unchanged.
+- **Done when:** heap after the library scales with thumbnails only
+  (measure with 100+ books); screens are pixel-identical.
+
+#### 11b. Lay out any page alone, not just on resume
+Forward turns are laid out ahead, but a turn back into the previous
+document, a contents jump or Go to page lays out the whole document first.
+Book check's slowest turns are 20-28 ms here (Ulysses, KJV, SE Gibbon):
+about 0.5-1.4 s on the device.
+- Page counting already lays out every page: have it store where each page
+  starts (as the `IKPH` hint does for one page) in the `.pages` cache, so
+  any page can be laid out alone, as instant resume does, and the rest of
+  its document completed when idle. About 8 bytes a page (~120 KB on the
+  card for SE Gibbon's 15k pages).
+- **Done when:** jumps to counted pages cost about one page's layout, and
+  every book's pages are unchanged.
+
+#### 11c. Counting on core 1
+Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, now
+competing with page turns on core 0. Moving it to core 1 is the plan in
+"Concurrency on the device" (step 8); 11a and 11b shrink what it must do.
+
+#### 11d. Smaller wins
+- Firmware size (low priority: 740 KB of code in 16 MB of flash). The
+  outline-font fallback (fontdue + ttf-parser, ~60 KB) could become a
+  feature the device build leaves out. zune-png (~35 KB with zune-inflate)
+  now only decodes interlaced PNGs: streaming Adam7 through `miniz_oxide`
+  would drop the second inflate.
+- `.ifnt` kerning pairs are 10 bytes (two `u32` codepoints, `i16`), about
+  24% of `reader.ifnt`; `u16` glyph indices and an `i8` would halve them and
+  speed up reading metrics. Card space isn't short (2.6 MB of fonts), so
+  this only matters if fonts ever move into flash. Needs `.ifnt` v5.
+- Not worth chasing: page draw (~1.8 ms here), progress saving (already
+  batched), image decoding (streamed), layout memory (already 8 -> 4 MB).
 
 ## Decisions
 

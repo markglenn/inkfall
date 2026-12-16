@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/inkfall-logo-dark.svg">
+    <img src="docs/logo/inkfall-logo-light.svg" width="200" alt="Inkfall">
+  </picture>
+</p>
+
 # Inkfall
 
 E-reader firmware in Rust for the **Xteink X4 Pro** (ESP32-S3, 800x480 e-paper,

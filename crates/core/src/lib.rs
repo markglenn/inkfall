@@ -18,6 +18,7 @@ pub mod library;
 pub mod reader;
 pub mod settings;
 pub mod storage;
+pub mod svg;
 pub mod text;
 pub mod typeset;
 pub mod ui;

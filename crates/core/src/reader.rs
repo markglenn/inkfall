@@ -73,9 +73,11 @@ struct Doc {
     /// Every line's pieces (see [`Layout`]).
     pieces: Vec<Piece>,
     pages: Vec<Range<usize>>,
-    /// Images ready to draw, by block: only those on the pages showing now
-    /// or next (decoding is slow and a chapter's images can be large).
-    images: BTreeMap<usize, Bitmap>,
+    /// Images ready to draw, by block and byte offset ([`BLOCK_IMAGE`] for a
+    /// block image), with how far an inline one drops below the baseline:
+    /// only those on the pages showing now or next (decoding is slow and a
+    /// chapter's images can be large).
+    images: BTreeMap<(usize, usize), (Bitmap, i32)>,
     /// Only the page showing is laid out (from a [`PageHint`]): `lines`
     /// are its lines, and every other page is empty.
     partial: bool,
@@ -269,6 +271,10 @@ pub fn hyphenates<F>(book: &Book<F>) -> bool {
 }
 
 
+/// The offset under which a block image is kept in [`Doc::images`]
+/// (inline ones go by their place in the text).
+const BLOCK_IMAGE: usize = usize::MAX;
+
 /// Typeset a chapter, sizing its images to fit the page (never enlarged).
 fn lay_out<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Layout {
     let sizes = image_sizes(book, ch, pbox);
@@ -314,14 +320,22 @@ fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces
 
 /// The size each of a chapter's images is shown at, by path.
 fn image_sizes<'c, F: Source>(book: &mut Book<F>, ch: &'c Chapter, pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
-    image_sizes_in(book, &ch.blocks, pbox)
+    image_sizes_in(book, ch, 0..ch.blocks.len(), pbox)
 }
 
 /// [`image_sizes`] for some of a chapter's blocks.
-fn image_sizes_in<'c, F: Source>(book: &mut Book<F>, blocks: &'c [inkfall_epub::content::Block], pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
-    // Image sizes come from the files' headers (JPEG and PNG).
+fn image_sizes_in<'c, F: Source>(book: &mut Book<F>, ch: &'c Chapter, blocks: Range<usize>, pbox: PageBox) -> BTreeMap<&'c str, (u32, u32)> {
+    // Image sizes come from the files' headers (JPEG and PNG) or root element (SVG).
     let mut sizes: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
-    for b in blocks {
+    // Inline images CSS sizes on both sides don't need theirs (MathJax's).
+    for img in ch.inline_images.iter().filter(|i| blocks.contains(&i.block) && (i.width.is_none() || i.height.is_none())) {
+        if !sizes.contains_key(img.path.as_str())
+            && let Some(size) = book.read(&img.path).ok().and_then(|bytes| Gray::size(&bytes))
+        {
+            sizes.insert(&img.path, fit(size, pbox));
+        }
+    }
+    for b in &ch.blocks[blocks] {
         if let Kind::Image(path) = &b.kind
             && !sizes.contains_key(path.as_str())
             && let Some(size) = book.read(path).ok().and_then(|bytes| Gray::size(&bytes))
@@ -414,7 +428,8 @@ fn note_text(ch: &Chapter, blocks: Range<usize>) -> String {
             if !out.is_empty() {
                 out.push_str(if out.trim().chars().count() <= 12 { " " } else { "\n\n" });
             }
-            out.push_str(t);
+            // Inline images aren't drawn here: their stand-ins go.
+            out.extend(t.chars().filter(|&c| c != inkfall_epub::content::OBJECT));
         }
         if out.chars().count() > NOTE_CHARS {
             let cut = out.char_indices().nth(NOTE_CHARS).map_or(out.len(), |(i, _)| i);
@@ -428,19 +443,46 @@ fn note_text(ch: &Chapter, blocks: Range<usize>) -> String {
     out
 }
 
-/// Decode the images on page `page` of `doc` that aren't decoded yet.
-fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize) {
+/// Decode the images on page `page` of `doc` that aren't decoded yet:
+/// block images at their line's size, inline ones at their box's.
+fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox: PageBox) {
     let Some(range) = doc.pages.get(page).cloned() else { return };
     for l in &doc.lines[range] {
-        let Some((_, w)) = l.image else { continue };
-        if doc.images.contains_key(&l.block) {
+        if let Some((_, w)) = l.image
+            && !doc.images.contains_key(&(l.block, BLOCK_IMAGE))
+            && let Kind::Image(path) = &doc.chapter.blocks[l.block].kind
+        {
+            let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither());
+            // An image that won't decode is left blank (its space stays).
+            doc.images.insert((l.block, BLOCK_IMAGE), (bm.unwrap_or_else(|| Bitmap::new(0, 0)), 0));
+        }
+        if doc.chapter.inline_images.is_empty() {
             continue;
         }
-        let Kind::Image(path) = &doc.chapter.blocks[l.block].kind else { continue };
-        let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither());
-        // An image that won't decode is left blank (its space stays).
-        doc.images.insert(l.block, bm.unwrap_or_else(|| Bitmap::new(0, 0)));
+        for p in &doc.pieces[l.pieces.start as usize..l.pieces.end as usize] {
+            let Some(r) = p.range() else { continue };
+            if doc.images.contains_key(&(l.block, r.start)) {
+                continue;
+            }
+            let Some(img) = inline_image(&doc.chapter, l.block, r) else { continue };
+            let Ok(bytes) = book.read(&img.path) else { continue };
+            let natural = Gray::size(&bytes).map(|s| fit(s, pbox));
+            let Some(bx) = crate::typeset::inline_box(img, span_px(l.px, p.style), pbox.width, natural) else { continue };
+            let bm = Gray::decode_resized(&bytes, bx.width as u32, bx.height as u32).map(|g| g.dither());
+            doc.images.insert((l.block, img.at), (bm.unwrap_or_else(|| Bitmap::new(0, 0)), bx.drop));
+        }
     }
+}
+
+/// The inline image a piece shows (its text is the object character), if
+/// it is one.
+fn inline_image(ch: &Chapter, block: usize, r: Range<usize>) -> Option<&inkfall_epub::content::InlineImage> {
+    if ch.blocks.get(block)?.text.get(r.clone())? != "\u{fffc}" {
+        return None;
+    }
+    let imgs = &ch.inline_images;
+    let i = imgs.partition_point(|i| (i.block, i.at) < (block, r.start));
+    imgs.get(i).filter(|i| i.block == block && i.at == r.start)
 }
 
 impl<F: Source> EpubReader<F> {
@@ -640,6 +682,17 @@ impl<F: Source> EpubReader<F> {
                 let at = embedded_graphics::prelude::Point::new(self.pbox.left + x as i32, y);
                 out.push((path.clone(), embedded_graphics::primitives::Rectangle::new(at, embedded_graphics::prelude::Size::new(w as u32, l.height.max(1) as u32))));
             }
+            // Big inline images too (display equations shrunk to the column).
+            for p in self.doc.pieces(l) {
+                if let Some(r) = p.range()
+                    && let Some(img) = inline_image(&self.doc.chapter, l.block, r.clone())
+                    && let Some((bm, drop)) = self.doc.images.get(&(l.block, r.start))
+                    && (bm.width >= 48 || bm.height >= 48)
+                {
+                    let at = embedded_graphics::prelude::Point::new(self.pbox.left + p.x as i32, y + l.ascent + drop - bm.height as i32);
+                    out.push((img.path.clone(), embedded_graphics::primitives::Rectangle::new(at, embedded_graphics::prelude::Size::new(bm.width, bm.height))));
+                }
+            }
             y += l.height;
         }
         out
@@ -739,7 +792,7 @@ impl<F: Source> EpubReader<F> {
             return None;
         }
         let blocks = b0..b1;
-        let sizes = image_sizes_in(&mut self.book, &chapter.blocks[blocks.clone()], self.pbox);
+        let sizes = image_sizes_in(&mut self.book, &chapter, blocks.clone(), self.pbox);
         let g = Geometry { width: self.pbox.width, px: self.pbox.px, hyphenate: self.hyphenate, leading: self.pbox.leading };
         let Layout { mut lines, mut pieces, .. } = typeset_blocks(&chapter, faces, &g, |p| sizes.get(p).copied(), blocks, h.page == 0);
         drop(sizes);
@@ -807,14 +860,14 @@ impl<F: Source> EpubReader<F> {
         let (page, pages) = (self.page, self.doc.pages.clone());
         let keep = |b: &usize, l: &[TLine]| [page, page + 1].iter().any(|&p| pages.get(p).is_some_and(|r| l[r.clone()].iter().any(|l| l.block == *b)));
         let lines = core::mem::take(&mut self.doc.lines);
-        self.doc.images.retain(|b, _| keep(b, &lines));
+        self.doc.images.retain(|(b, _), _| keep(b, &lines));
         self.doc.lines = lines;
-        decode_images(&mut self.book, &mut self.doc, page);
-        decode_images(&mut self.book, &mut self.doc, page + 1);
+        decode_images(&mut self.book, &mut self.doc, page, self.pbox);
+        decode_images(&mut self.book, &mut self.doc, page + 1, self.pbox);
         if page + 1 >= self.doc.pages.len()
             && let Some(d) = self.ahead.as_mut()
         {
-            decode_images(&mut self.book, d, 0);
+            decode_images(&mut self.book, d, 0, self.pbox);
         }
     }
 
@@ -955,7 +1008,7 @@ impl<F: Source> EpubReader<F> {
         let blocks = &self.doc.chapter.blocks[first.block..];
         for (i, b) in blocks.iter().enumerate().take(8) {
             let text = if i == 0 { b.text.get(start.unwrap_or(0)..).unwrap_or("") } else { b.text.as_str() };
-            for word in text.split_whitespace() {
+            for word in text.split_whitespace().map(|w| w.trim_matches(inkfall_epub::content::OBJECT)).filter(|w| !w.is_empty()) {
                 if out.chars().count() + word.chars().count() > chars && !out.is_empty() {
                     out.push('…');
                     return out;
@@ -1125,7 +1178,7 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
             y += l.gap_before;
         }
         let baseline = y + l.ascent;
-        if let (Some((x, _)), Some(bm)) = (l.image, doc.images.get(&l.block)) {
+        if let (Some((x, _)), Some((bm, _))) = (l.image, doc.images.get(&(l.block, BLOCK_IMAGE))) {
             bm.draw(fb, Point::new(pbox.left + x as i32, y));
         }
         let fill = |fb: &mut Framebuffer, x: i32, y0: i32, w: u32, h: u32| {
@@ -1162,6 +1215,15 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
             fill(fb, pbox.left + x, baseline + (l.px as i32 / 8).max(2), w.max(1) as u32, 2);
         }
         for p in doc.pieces(l) {
+            // An inline image: its bottom `drop` below the baseline.
+            if let Some(r) = p.range().filter(|r| r.len() == 3 && !doc.chapter.inline_images.is_empty())
+                && l.text(p, &doc.chapter) == "\u{fffc}"
+            {
+                if let Some((bm, drop)) = doc.images.get(&(l.block, r.start)) {
+                    bm.draw(fb, Point::new(pbox.left + p.x as i32, baseline + drop - bm.height as i32));
+                }
+                continue;
+            }
             let style = faces.face(p.style).style(span_px(l.px, p.style));
             let at = Point::new(pbox.left + p.x as i32, baseline);
             if fast {
@@ -1290,7 +1352,7 @@ mod tests {
                     pngs += 1;
                 }
                 if let Some((x, w)) = l.image {
-                    let bm = &doc.images[&l.block];
+                    let (bm, _) = &doc.images[&(l.block, BLOCK_IMAGE)];
                     assert_eq!((bm.width, bm.height), (w as u32, l.height as u32));
                     assert!(x >= 0 && x as i32 + w as i32 <= PBOX.width && l.height <= PBOX.height);
                     if shown == 0 {
