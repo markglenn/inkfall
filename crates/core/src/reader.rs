@@ -13,7 +13,7 @@ use inkfall_epub::{Book, Chapter, Source, content::Kind};
 use crate::{
     display::Framebuffer,
     display::DARK,
-    image::{Bitmap, Gray},
+    image::{Bitmap, Depth, Gray},
     typeset::{Faces, Geometry, Layout, Piece, TLine, paginate, span_px, typeset_blocks, typeset_lines, typeset_with_images},
 };
 #[cfg(test)]
@@ -63,6 +63,8 @@ pub struct PageBox {
     pub px: u16,
     /// Line spacing, in percent of `px` (see [`crate::typeset::Geometry::leading`]).
     pub leading: u16,
+    /// How images are drawn. Not part of the layout: pages break the same.
+    pub images: Depth,
 }
 
 /// One spine document, laid out.
@@ -452,9 +454,9 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox
             && !doc.images.contains_key(&(l.block, BLOCK_IMAGE))
             && let Kind::Image(path) = &doc.chapter.blocks[l.block].kind
         {
-            let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither());
+            let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither(pbox.images));
             // An image that won't decode is left blank (its space stays).
-            doc.images.insert((l.block, BLOCK_IMAGE), (bm.unwrap_or_else(|| Bitmap::new(0, 0)), 0));
+            doc.images.insert((l.block, BLOCK_IMAGE), (bm.unwrap_or_else(|| Bitmap::new(0, 0, Depth::Bw)), 0));
         }
         if doc.chapter.inline_images.is_empty() {
             continue;
@@ -468,8 +470,8 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox
             let Ok(bytes) = book.read(&img.path) else { continue };
             let natural = Gray::size(&bytes).map(|s| fit(s, pbox));
             let Some(bx) = crate::typeset::inline_box(img, span_px(l.px, p.style), pbox.width, natural) else { continue };
-            let bm = Gray::decode_resized(&bytes, bx.width as u32, bx.height as u32).map(|g| g.dither());
-            doc.images.insert((l.block, img.at), (bm.unwrap_or_else(|| Bitmap::new(0, 0)), bx.drop));
+            let bm = Gray::decode_resized(&bytes, bx.width as u32, bx.height as u32).map(|g| g.dither(pbox.images));
+            doc.images.insert((l.block, img.at), (bm.unwrap_or_else(|| Bitmap::new(0, 0, Depth::Bw)), bx.drop));
         }
     }
 }
@@ -852,6 +854,21 @@ impl<F: Source> EpubReader<F> {
             start: line_place(&self.doc.lines, r.start)?,
             end: line_place(&self.doc.lines, r.end),
         })
+    }
+
+    /// Draw images in `depth` from now on: those decoded already are
+    /// decoded again. Returns whether it changed.
+    pub fn set_image_depth(&mut self, depth: Depth) -> bool {
+        if self.pbox.images == depth {
+            return false;
+        }
+        self.pbox.images = depth;
+        self.doc.images.clear();
+        if let Some(d) = self.ahead.as_mut() {
+            d.images.clear();
+        }
+        self.prepare_images();
+        true
     }
 
     /// Decode the images of the page showing and the one after it (so it
@@ -1256,7 +1273,7 @@ mod tests {
         Book::open(std::fs::read(path).ok()?).ok()
     }
 
-    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING };
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw };
 
     #[test]
     fn pages_through_documents_and_back() {
@@ -1625,6 +1642,6 @@ pub(crate) mod speed {
         }
     }
 
-    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING };
+    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw };
 }
 

@@ -153,7 +153,7 @@ const FOOTER_H: i32 = 64;
 fn page_box(s: &Settings) -> PageBox {
     let margin = s.margin as i32;
     let bottom = if s.footer() == crate::settings::Footer::Off { READER_TOP } else { FOOTER_H };
-    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - bottom, px: s.font_px, leading: s.leading }
+    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - bottom, px: s.font_px, leading: s.leading, images: s.image_depth() }
 }
 
 /// Plain text's baseline-to-baseline distance (rounded: 35 at 24 px, 145%).
@@ -1487,7 +1487,12 @@ impl<S: Storage> App<S> {
                 let at = lines.get(page * text_rows(&page_box(&old))).map_or(0, |l| l.range.start);
                 return self.open_text_at(book, Some(at)).unwrap_or_else(|| self.go_library(book));
             }
-            (reading, _) => self.screen = reading,
+            (mut reading, _) => {
+                if let Screen::Epub { reader, .. } = &mut reading {
+                    reader.set_image_depth(self.settings.image_depth());
+                }
+                self.screen = reading;
+            }
         }
         self.turned_at = self.now;
         RefreshMode::Full
@@ -1943,7 +1948,7 @@ impl<S: Storage> App<S> {
     }
 
     fn ctx(&self) -> Ctx<'_> {
-        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref().or(self.picture.as_ref()) }
+        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref().or(self.picture.as_ref()), images: self.settings.image_depth() }
     }
 
     /// The script's tree for `name`, laid out on the whole screen. Screens
@@ -2303,7 +2308,7 @@ fn draw_error(fb: &mut Framebuffer, fonts: &Fonts, msg: &str) {
         t.wrap = true;
     }
     root.children.push(body);
-    let ctx = Ctx { fonts, books: &[], full_cover: None };
+    let ctx = Ctx { fonts, books: &[], full_cover: None, images: Default::default() };
     root.layout(&ctx, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
     root.draw(fb, &ctx);
 }
@@ -3297,6 +3302,42 @@ mod tests {
         a.handle(Event::Tap { x: 30, y: 15 });
         assert_eq!(reader_of(&a).position(), start, "back");
         assert!(a.link_back.is_none());
+    }
+
+    /// The Images setting, changed from inside a book, redraws the page's
+    /// images in grays (and back), without laying the page out again.
+    #[test]
+    fn image_setting_switches_between_one_and_two_bits() {
+        let mut a = App::new(mem(vec![("f.epub".to_owned(), epub_with_images())]), fonts());
+        a.handle(Event::Power); // detail
+        a.handle(Event::Power); // reading
+        // Pixels at the in-between levels inside the images (text has none there).
+        let grays = |a: &App<Mem>| {
+            let Screen::Epub { reader, .. } = &a.screen else { panic!("not reading") };
+            let mut fb = Framebuffer::new();
+            a.render(&mut fb);
+            let rects: Vec<_> = reader.page_images().iter().map(|(_, r)| *r).collect();
+            assert_eq!(rects.len(), 2);
+            rects.iter().flat_map(|r| r.points()).filter(|p| matches!(fb.level(p.x as u32, p.y as u32), 1 | 2)).count()
+        };
+        assert_eq!(grays(&a), 0, "black and white by default");
+        let page = reader_of(&a).position();
+        let set_images = |a: &mut App<Mem>, step: &str| {
+            a.handle(PULL);
+            quick_tap(a, "settings");
+            let selected = Setting::TEXT.iter().position(|&s| s == Setting::Images).unwrap();
+            let tree = a.screen_tree("settings", a.settings_state(selected, false)).unwrap();
+            let at = find_tap(&tree, &format!("set:images:{step}")).expect("an Images stepper");
+            a.handle(Event::Tap { x: at.0, y: at.1 });
+            a.handle(Event::Home); // back to the book
+        };
+        set_images(&mut a, "+1");
+        assert_eq!(a.settings.image_depth(), crate::image::Depth::Gray);
+        assert!(grays(&a) > 1000, "the images in four levels");
+        assert_eq!(reader_of(&a).position(), page, "the same page");
+        assert!(a.storage.read_cache(Settings::FILE).is_some_and(|f| Settings::decode(&f).image_bits == 2), "saved");
+        set_images(&mut a, "-1");
+        assert_eq!(grays(&a), 0, "black and white again");
     }
 
     #[test]

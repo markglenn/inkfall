@@ -41,7 +41,7 @@ use crate::{
     display::{DARK, Framebuffer, INK, LIGHT, PAPER, WIDTH},
     font::{Font, FontStyle},
     icons::{self, Icon},
-    image::Gray,
+    image::{Depth, Gray},
     library::{BookInfo, COVER_BOX, THUMB_BOX},
     svg,
     text::Layout,
@@ -54,6 +54,8 @@ pub struct Ctx<'a> {
     /// What `cover{size = "full"}` shows: the sleep screen's cover, or the
     /// image viewer's picture.
     pub full_cover: Option<&'a Gray>,
+    /// How covers and pictures are drawn.
+    pub images: Depth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -743,11 +745,11 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
         Kind::Cover { book, size: CoverSize::Full, .. } => {
             // No frame: the picture is all there is.
             if let Some(g) = cover_image(ctx, *book, CoverSize::Full) {
-                g.dither().draw(fb, at);
+                g.dither(ctx.images).draw(fb, at);
             }
         }
         Kind::Cover { book, size, label } => {
-            draw_cover(fb, cover_image(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label);
+            draw_cover(fb, cover_image(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label, ctx.images);
         }
         Kind::Progress { done, total } => progress_bar(fb, inner, (*done, *total)),
         Kind::Logo { height } => draw_logo(fb, at, *height),
@@ -811,11 +813,11 @@ fn draw_logo(fb: &mut Framebuffer, at: Point, height: u32) {
 }
 
 /// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
-fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u32), font: &Font, label: &str) {
+fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u32), font: &Font, label: &str, depth: Depth) {
     match cover {
         Some(g) => {
             let off = Point::new((bx.0 - g.width) as i32 / 2, 0);
-            g.dither().draw(fb, at + off);
+            g.dither(depth).draw(fb, at + off);
             let _ = Rectangle::new(at + off, Size::new(g.width, g.height))
                 .into_styled(PrimitiveStyle::with_stroke(INK, 1))
                 .draw(fb);
@@ -879,7 +881,7 @@ mod tests {
         let fonts = fonts();
         let mut ui = Ui::load(fonts.clone(), src, "test.lua", Origin::Dev)?;
         let mut n = ui.build("t", Table::new())?;
-        n.layout(&Ctx { fonts: &fonts, books: &[], full_cover: None }, Rectangle::new(Point::zero(), Size::new(480, 800)));
+        n.layout(&Ctx { fonts: &fonts, books: &[], full_cover: None, images: Depth::Bw }, Rectangle::new(Point::zero(), Size::new(480, 800)));
         Ok(n)
     }
 

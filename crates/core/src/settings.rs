@@ -21,10 +21,12 @@ pub enum Setting {
     Warmth,
     /// The frontlight on (1) or off (0).
     Light,
+    /// Images in 1 bit (1) or 2 bits (2): see [`crate::image::Depth`].
+    Images,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 8] = [
+    pub const ALL: [Setting; 9] = [
         Setting::FontSize,
         Setting::Margins,
         Setting::LineSpacing,
@@ -33,9 +35,10 @@ impl Setting {
         Setting::Brightness,
         Setting::Warmth,
         Setting::Light,
+        Setting::Images,
     ];
     /// The ones the Settings screen lists; the light is in the quick menu.
-    pub const TEXT: [Setting; 5] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh];
+    pub const TEXT: [Setting; 6] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
 
     /// The name the UI scripts and the settings file use.
     pub fn key(self) -> &'static str {
@@ -48,6 +51,7 @@ impl Setting {
             Setting::Brightness => "brightness",
             Setting::Warmth => "warmth",
             Setting::Light => "light",
+            Setting::Images => "images",
         }
     }
 
@@ -79,6 +83,8 @@ impl Setting {
                 (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%"), (100, "100%"),
             ],
             Setting::Light => &[(0, "Off"), (1, "On")],
+            // Bits per pixel: dithered black and white, or the four grays.
+            Setting::Images => &[(1, "Black & white"), (2, "Grayscale")],
         }
     }
 
@@ -132,11 +138,13 @@ pub struct Settings {
     pub warmth: u16,
     /// The frontlight is on.
     pub light: bool,
+    /// Bits per pixel images are drawn in: an option of [`Setting::Images`].
+    pub image_bits: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false }
+        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false, image_bits: 1 }
     }
 }
 
@@ -163,6 +171,7 @@ impl Settings {
             Setting::Brightness => self.brightness,
             Setting::Warmth => self.warmth,
             Setting::Light => self.light as u16,
+            Setting::Images => self.image_bits,
         }
     }
 
@@ -178,6 +187,7 @@ impl Settings {
             Setting::Brightness => self.brightness = v,
             Setting::Warmth => self.warmth = v,
             Setting::Light => self.light = v != 0,
+            Setting::Images => self.image_bits = v,
         }
     }
 
@@ -222,6 +232,11 @@ impl Settings {
             2 => Footer::Minimal,
             _ => Footer::Off,
         }
+    }
+
+    /// How images are drawn.
+    pub fn image_depth(&self) -> crate::image::Depth {
+        if self.image_bits >= 2 { crate::image::Depth::Gray } else { crate::image::Depth::Bw }
     }
 
     pub fn label(&self, s: Setting) -> &'static str {
@@ -301,5 +316,15 @@ mod tests {
         // Saved and read back with the rest.
         assert_eq!(Settings::decode(&s.encode()), s);
         assert!(!Setting::Brightness.changes_layout() && !Setting::Light.changes_layout());
+    }
+
+    #[test]
+    fn image_depth_saves_and_defaults_to_black_and_white() {
+        let mut s = Settings::default();
+        assert_eq!(s.image_depth(), crate::image::Depth::Bw);
+        s.cycle(Setting::Images);
+        assert_eq!((s.label(Setting::Images), s.image_depth()), ("Grayscale", crate::image::Depth::Gray));
+        assert_eq!(Settings::decode(&s.encode()), s);
+        assert!(!Setting::Images.changes_layout(), "same size either way");
     }
 }

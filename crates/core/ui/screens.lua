@@ -255,6 +255,7 @@ local SETTING_NAMES = {
   line_spacing = "Line spacing",
   footer = "Footer",
   refresh = "Full refresh",
+  images = "Images",
 }
 
 local SAMPLE = "It was larger than she had expected. Not a settlement, but a capital: "
