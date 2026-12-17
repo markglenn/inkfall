@@ -713,19 +713,23 @@ impl Gray {
         shrink.finish()
     }
 
-    /// Atkinson dithering to 1-bit. It spreads only 3/4 of the error, which keeps
-    /// highlights and shadows clean: well suited to e-paper's crisp black/white.
-    pub fn dither(&self) -> Bitmap {
+    /// Atkinson dithering to `depth`. It spreads only 3/4 of the error, which
+    /// keeps highlights and shadows clean: well suited to e-paper. In
+    /// [`Depth::Gray`] each pixel goes to the nearest of the panel's four
+    /// levels, so the dither only fills in between them.
+    pub fn dither(&self, depth: Depth) -> Bitmap {
         let (w, h) = (self.width as i32, self.height as i32);
         let mut err: Vec<i16> = self.pixels.iter().map(|&p| p as i16).collect();
-        let mut bm = Bitmap::new(self.width, self.height);
+        let mut bm = Bitmap::new(self.width, self.height, depth);
+        let steps = if depth == Depth::Gray { 3 } else { 1 };
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) as usize;
                 let old = err[i];
-                let ink = old < 128;
-                bm.set(x as u32, y as u32, ink);
-                let e = (old - if ink { 0 } else { 255 }) / 8;
+                // Luma step 0 (black) ..= steps (white), nearest to `old`.
+                let q = ((old.clamp(0, 255) * steps + 127) / 255).clamp(0, steps);
+                bm.set(x as u32, y as u32, (3 * (steps - q) / steps) as u8);
+                let e = (old - q * 255 / steps) / 8;
                 for (dx, dy) in [(1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)] {
                     let (nx, ny) = (x + dx, y + dy);
                     if nx >= 0 && nx < w && ny < h {
@@ -739,49 +743,87 @@ impl Gray {
     }
 }
 
-/// 1-bit image, `true` = ink.
+/// How many ink levels images are drawn in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Depth {
+    /// 1-bit: black and white, dithered. Crisp in a fast refresh.
+    #[default]
+    Bw,
+    /// 2-bit: the panel's four levels. Smoother, but only a grayscale
+    /// refresh shows the two grays (a fast one shows 2/3 ink and up as black).
+    Gray,
+}
+
+/// A dithered image in ink levels 0 (paper) ..= 3 (black), as two 1-bit
+/// planes like the framebuffer's: `ink` for levels 2-3 (black in a fast
+/// refresh), `odd` for levels 1 and 3 (empty for a [`Depth::Bw`] image,
+/// whose pixels are only 0 or 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
-    bits: Vec<u8>,
+    ink: Vec<u8>,
+    odd: Vec<u8>,
 }
 
 impl Bitmap {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, bits: vec![0; (width * height).div_ceil(8) as usize] }
+    pub fn new(width: u32, height: u32, depth: Depth) -> Self {
+        let n = (width * height).div_ceil(8) as usize;
+        Self { width, height, ink: vec![0; n], odd: if depth == Depth::Gray { vec![0; n] } else { Vec::new() } }
     }
 
-    fn set(&mut self, x: u32, y: u32, ink: bool) {
+    /// Set ink level `level` (0..=3); without a gray plane it rounds to 0 or 3.
+    fn set(&mut self, x: u32, y: u32, level: u8) {
         let i = (y * self.width + x) as usize;
-        if ink {
-            self.bits[i / 8] |= 0x80 >> (i % 8);
-        } else {
-            self.bits[i / 8] &= !(0x80 >> (i % 8));
+        let (byte, m) = (i / 8, 0x80u8 >> (i % 8));
+        let put = |plane: &mut [u8], on: bool| if on { plane[byte] |= m } else { plane[byte] &= !m };
+        put(&mut self.ink, level >= 2);
+        if self.odd.is_empty() {
+            return;
+        }
+        put(&mut self.odd, level & 1 == 1);
+    }
+
+    fn bit(plane: &[u8], i: usize) -> bool {
+        plane.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0)
+    }
+
+    /// Ink level of a pixel: 0 = paper .. 3 = black.
+    pub fn level(&self, x: u32, y: u32) -> u8 {
+        let i = (y * self.width + x) as usize;
+        match (Self::bit(&self.ink, i), self.odd.is_empty()) {
+            (ink, true) => 3 * ink as u8,
+            (ink, false) => 2 * ink as u8 + Self::bit(&self.odd, i) as u8,
         }
     }
 
+    /// True if the pixel is black in a fast (1-bit) refresh.
     pub fn ink(&self, x: u32, y: u32) -> bool {
-        let i = (y * self.width + x) as usize;
-        self.bits[i / 8] & (0x80 >> (i % 8)) != 0
+        Self::bit(&self.ink, (y * self.width + x) as usize)
     }
 
-    /// Draw at `at` (top-left), painting both ink and paper so it fully covers
-    /// what was underneath.
-    /// Draw at `at`, every pixel black or white, a column at a time.
+    /// Draw at `at` (top-left), every pixel written (paper too), so it
+    /// fully covers what was underneath; a column at a time.
     pub fn draw(&self, fb: &mut Framebuffer, at: Point) {
         let words = (self.height as usize).div_ceil(64);
         let cover: Vec<u64> = (0..words).map(|w| if (w + 1) * 64 <= self.height as usize { !0 } else { (1u64 << (self.height as usize % 64)) - 1 }).collect();
-        let mut ink = alloc::vec![0u64; words];
+        let (mut ink, mut odd) = (alloc::vec![0u64; words], alloc::vec![0u64; words]);
+        let gray = !self.odd.is_empty();
         for x in 0..self.width {
             ink.fill(0);
+            odd.fill(0);
             for y in 0..self.height {
-                if self.ink(x, y) {
-                    ink[y as usize / 64] |= 1 << (y % 64);
+                let i = (y * self.width + x) as usize;
+                let bit = 1 << (y % 64);
+                if Self::bit(&self.ink, i) {
+                    ink[y as usize / 64] |= bit;
+                }
+                if gray && Self::bit(&self.odd, i) {
+                    odd[y as usize / 64] |= bit;
                 }
             }
-            // Ink is level 3: black in both planes.
-            fb.write_column(at.x + x as i32, at.y, self.height as usize, &cover, &ink, &ink);
+            // 1-bit ink is level 3: black in both planes.
+            fb.write_column(at.x + x as i32, at.y, self.height as usize, &cover, &ink, if gray { &odd } else { &ink });
         }
     }
 
@@ -789,7 +831,7 @@ impl Bitmap {
     #[cfg(test)]
     pub fn draw_slow(&self, fb: &mut Framebuffer, at: Point) {
         let pixels = (0..self.height).flat_map(move |y| {
-            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), if self.ink(x, y) { crate::display::INK } else { crate::display::PAPER }))
+            (0..self.width).map(move |x| Pixel(at + Point::new(x as i32, y as i32), embedded_graphics::pixelcolor::Gray2::new(3 - self.level(x, y))))
         });
         let _ = fb.draw_iter(pixels);
     }
@@ -806,9 +848,9 @@ mod tests {
 
     #[test]
     fn fast_bitmap_draw_matches_pixels() {
-        let bm = ramp(77, 133).dither();
         let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
-        for at in [Point::new(5, 9), Point::new(-10, 700), Point::new(440, -20)] {
+        for (at, depth) in [(Point::new(5, 9), Depth::Bw), (Point::new(-10, 700), Depth::Gray), (Point::new(440, -20), Depth::Bw), (Point::new(200, 300), Depth::Gray)] {
+            let bm = ramp(77, 133).dither(depth);
             bm.draw(&mut a, at);
             bm.draw_slow(&mut b, at);
         }
@@ -839,7 +881,7 @@ mod tests {
     #[test]
     fn dither_tracks_gray_level() {
         let ink_fraction = |level: u8| {
-            let bm = Gray::new(64, 64, level).dither();
+            let bm = Gray::new(64, 64, level).dither(Depth::Bw);
             (0..64).flat_map(|y| (0..64).map(move |x| (x, y))).filter(|&(x, y)| bm.ink(x, y)).count() as f32 / 4096.0
         };
         assert_eq!(ink_fraction(0), 1.0);
@@ -847,9 +889,27 @@ mod tests {
         let mid = ink_fraction(128);
         assert!((0.35..0.65).contains(&mid), "50% gray gave {mid}");
         // Left (dark) side of a ramp gets more ink than the right.
-        let bm = ramp(64, 16).dither();
+        let bm = ramp(64, 16).dither(Depth::Bw);
         let count = |xs: core::ops::Range<u32>| xs.flat_map(|x| (0..16).map(move |y| (x, y))).filter(|&(x, y)| bm.ink(x, y)).count();
         assert!(count(0..16) > count(48..64));
+    }
+
+    #[test]
+    fn gray_dither_uses_four_levels() {
+        // Flat tones at the panel's levels come out flat, without dither.
+        for (luma, level) in [(0, 3), (85, 2), (170, 1), (255, 0)] {
+            let bm = Gray::new(16, 16, luma).dither(Depth::Gray);
+            assert!((0..16).all(|y| (0..16).all(|x| bm.level(x, y) == level)), "luma {luma}");
+        }
+        // In between, only the two neighbouring levels, in about the right mix.
+        let bm = Gray::new(64, 64, 128).dither(Depth::Gray);
+        let levels: Vec<u8> = (0..64).flat_map(|y| (0..64).map(move |x| (x, y))).map(|(x, y)| bm.level(x, y)).collect();
+        assert!(levels.iter().all(|&l| l == 1 || l == 2));
+        let mean = levels.iter().map(|&l| l as f32).sum::<f32>() / levels.len() as f32;
+        assert!((1.3..1.7).contains(&mean), "mean ink level {mean}");
+        // 1-bit has no grays.
+        let bw = ramp(64, 16).dither(Depth::Bw);
+        assert!((0..16).all(|y| (0..64).all(|x| matches!(bw.level(x, y), 0 | 3))));
     }
 
     /// Encode a w x h PNG with the reference encoder.

@@ -341,7 +341,7 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
     }
     // Counting, a document at a time, as the app does in the background.
     {
-        let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING };
+        let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING, images: inkfall_core::image::Depth::Bw };
         let mut counts = PageCounts::default();
         while !counts.done(&book) {
             let spine = counts.docs.len();
@@ -379,7 +379,7 @@ fn check(dir: &Path, fonts_dir: &Path, name: &str, report: &mut Report) {
         }
     }
     // Links: every one, from every document.
-    let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING };
+    let pbox = PageBox { left: 28, top: 30, width: WIDTH as i32 - 56, height: HEIGHT as i32 - 94, px: 24, leading: NORMAL_LEADING, images: inkfall_core::image::Depth::Bw };
     let mut reader = EpubReader::open(book, Position::default(), &fonts, pbox);
     // A small document first, then the biggest from it.
     reader.go_to(Position::block((biggest + 1) % report.documents.max(1), 0), &fonts);
