@@ -1,5 +1,6 @@
 //! Reader settings: font size, margins, line spacing, what the footer
-//! shows, how often the panel does a full refresh, and the frontlight. Saved on the card (`.inkfall/settings`) as
+//! shows, how often the panel does a full refresh, the frontlight, and the
+//! controls (what buttons, taps and swipes do: see [`crate::controls`]). Saved on the card (`.inkfall/settings`) as
 //! `key=value` lines, so a newer or older file still reads: unknown keys
 //! are skipped, and values snap to the nearest option.
 
@@ -23,10 +24,24 @@ pub enum Setting {
     Light,
     /// Images in 1 bit (1) or 2 bits (2): see [`crate::image::Depth`].
     Images,
+    /// Prev and Next swapped (1), for the left hand or the device turned round.
+    SwapButtons,
+    /// What Power does in a book: an option of [`PowerKey`].
+    PowerKey,
+    /// What a short press of Home does: an option of [`HomeKey`].
+    HomeKey,
+    /// What holding Home does: an option of [`HomeHold`].
+    HomeHold,
+    /// Where taps on the page turn it: an option of [`TapZones`].
+    TapZones,
+    /// Sideways swipes turn pages (1) or not (0).
+    Swipes,
+    /// What holding a finger on the page does: an option of [`LongPress`].
+    LongPress,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 9] = [
+    pub const ALL: [Setting; 16] = [
         Setting::FontSize,
         Setting::Margins,
         Setting::LineSpacing,
@@ -36,9 +51,36 @@ impl Setting {
         Setting::Warmth,
         Setting::Light,
         Setting::Images,
+        Setting::SwapButtons,
+        Setting::PowerKey,
+        Setting::HomeKey,
+        Setting::HomeHold,
+        Setting::TapZones,
+        Setting::Swipes,
+        Setting::LongPress,
     ];
-    /// The ones the Settings screen lists; the light is in the quick menu.
+    /// The Settings screen's first page; the light is in the quick menu.
     pub const TEXT: [Setting; 6] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
+    /// Its second page.
+    pub const CONTROLS: [Setting; 7] =
+        [Setting::SwapButtons, Setting::PowerKey, Setting::HomeKey, Setting::HomeHold, Setting::TapZones, Setting::Swipes, Setting::LongPress];
+    /// Everything the Settings screen lists, page after page: what its
+    /// focus counts in.
+    pub const LISTED: [Setting; 13] = [
+        Setting::FontSize,
+        Setting::Margins,
+        Setting::LineSpacing,
+        Setting::Footer,
+        Setting::Refresh,
+        Setting::Images,
+        Setting::SwapButtons,
+        Setting::PowerKey,
+        Setting::HomeKey,
+        Setting::HomeHold,
+        Setting::TapZones,
+        Setting::Swipes,
+        Setting::LongPress,
+    ];
 
     /// The name the UI scripts and the settings file use.
     pub fn key(self) -> &'static str {
@@ -52,6 +94,13 @@ impl Setting {
             Setting::Warmth => "warmth",
             Setting::Light => "light",
             Setting::Images => "images",
+            Setting::SwapButtons => "swap_buttons",
+            Setting::PowerKey => "power",
+            Setting::HomeKey => "home",
+            Setting::HomeHold => "home_hold",
+            Setting::TapZones => "tap_zones",
+            Setting::Swipes => "swipes",
+            Setting::LongPress => "long_press",
         }
     }
 
@@ -85,6 +134,13 @@ impl Setting {
             Setting::Light => &[(0, "Off"), (1, "On")],
             // Bits per pixel: dithered black and white, or the four grays.
             Setting::Images => &[(1, "Black & white"), (2, "Grayscale")],
+            Setting::SwapButtons | Setting::Swipes => &[(0, "Off"), (1, "On")],
+            // The values are the enums' (`PowerKey as u16` and so on).
+            Setting::PowerKey => &[(0, "Menu"), (1, "Next page")],
+            Setting::HomeKey => &[(0, "Back"), (1, "Library"), (2, "Quick menu")],
+            Setting::HomeHold => &[(0, "Library"), (1, "Quick menu"), (2, "Refresh"), (3, "Nothing")],
+            Setting::TapZones => &[(0, "Left third"), (1, "Halves"), (2, "Forward")],
+            Setting::LongPress => &[(0, "Bookmark"), (1, "Nothing")],
         }
     }
 
@@ -93,6 +149,56 @@ impl Setting {
     pub fn changes_layout(self) -> bool {
         matches!(self, Setting::FontSize | Setting::Margins | Setting::LineSpacing | Setting::Footer)
     }
+}
+
+/// What Power does in a book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerKey {
+    /// Opens the book's menu.
+    Menu = 0,
+    /// Turns the page forward (the menu is a tap in the middle).
+    NextPage = 1,
+}
+
+/// What a short press of Home does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeKey {
+    /// One level back: a book to its detail page, a menu to its book.
+    Back = 0,
+    /// Straight to the library.
+    Library = 1,
+    /// Opens (or closes) the quick menu.
+    QuickMenu = 2,
+}
+
+/// What holding Home does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeHold {
+    Library = 0,
+    QuickMenu = 1,
+    /// A full refresh of the screen, to clear ghosting.
+    Refresh = 2,
+    Nothing = 3,
+}
+
+/// Which taps on a page turn it. The middle of the page (a third across,
+/// half down) opens the menu with any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapZones {
+    /// The left third turns back, the rest forward.
+    LeftThird = 0,
+    /// The left half back, the right half forward.
+    Halves = 1,
+    /// Everywhere forward: back is a button or a swipe.
+    Forward = 2,
+}
+
+/// What holding a finger on the page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongPress {
+    /// Bookmarks the page (or removes its bookmark).
+    Bookmark = 0,
+    Nothing = 1,
 }
 
 /// What the reading footer shows.
@@ -141,11 +247,38 @@ pub struct Settings {
     /// Bits per pixel images are drawn in: an option of [`Setting::Images`].
     /// Grayscale (2) unless set to black and white.
     pub image_bits: u16,
+    /// Prev and Next swapped.
+    pub swap_buttons: bool,
+    /// The controls below: each an option of its [`Setting`].
+    pub power_key: u16,
+    pub home_key: u16,
+    pub home_hold: u16,
+    pub tap_zones: u16,
+    /// Sideways swipes turn pages.
+    pub swipes: bool,
+    pub long_press: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false, image_bits: 2 }
+        Self {
+            font_px: 24,
+            margin: 28,
+            leading: NORMAL_LEADING,
+            footer: 0,
+            full_every: 10,
+            brightness: 40,
+            warmth: 30,
+            light: false,
+            image_bits: 2,
+            swap_buttons: false,
+            power_key: PowerKey::Menu as u16,
+            home_key: HomeKey::Back as u16,
+            home_hold: HomeHold::Library as u16,
+            tap_zones: TapZones::LeftThird as u16,
+            swipes: true,
+            long_press: LongPress::Bookmark as u16,
+        }
     }
 }
 
@@ -173,6 +306,13 @@ impl Settings {
             Setting::Warmth => self.warmth,
             Setting::Light => self.light as u16,
             Setting::Images => self.image_bits,
+            Setting::SwapButtons => self.swap_buttons as u16,
+            Setting::PowerKey => self.power_key,
+            Setting::HomeKey => self.home_key,
+            Setting::HomeHold => self.home_hold,
+            Setting::TapZones => self.tap_zones,
+            Setting::Swipes => self.swipes as u16,
+            Setting::LongPress => self.long_press,
         }
     }
 
@@ -189,6 +329,13 @@ impl Settings {
             Setting::Warmth => self.warmth = v,
             Setting::Light => self.light = v != 0,
             Setting::Images => self.image_bits = v,
+            Setting::SwapButtons => self.swap_buttons = v != 0,
+            Setting::PowerKey => self.power_key = v,
+            Setting::HomeKey => self.home_key = v,
+            Setting::HomeHold => self.home_hold = v,
+            Setting::TapZones => self.tap_zones = v,
+            Setting::Swipes => self.swipes = v != 0,
+            Setting::LongPress => self.long_press = v,
         }
     }
 
@@ -238,6 +385,39 @@ impl Settings {
     /// How images are drawn.
     pub fn image_depth(&self) -> crate::image::Depth {
         if self.image_bits >= 2 { crate::image::Depth::Gray } else { crate::image::Depth::Bw }
+    }
+
+    pub fn power(&self) -> PowerKey {
+        if self.power_key == 1 { PowerKey::NextPage } else { PowerKey::Menu }
+    }
+
+    pub fn home(&self) -> HomeKey {
+        match self.home_key {
+            1 => HomeKey::Library,
+            2 => HomeKey::QuickMenu,
+            _ => HomeKey::Back,
+        }
+    }
+
+    pub fn home_held(&self) -> HomeHold {
+        match self.home_hold {
+            1 => HomeHold::QuickMenu,
+            2 => HomeHold::Refresh,
+            3 => HomeHold::Nothing,
+            _ => HomeHold::Library,
+        }
+    }
+
+    pub fn zones(&self) -> TapZones {
+        match self.tap_zones {
+            1 => TapZones::Halves,
+            2 => TapZones::Forward,
+            _ => TapZones::LeftThird,
+        }
+    }
+
+    pub fn long_press(&self) -> LongPress {
+        if self.long_press == 1 { LongPress::Nothing } else { LongPress::Bookmark }
     }
 
     pub fn label(&self, s: Setting) -> &'static str {

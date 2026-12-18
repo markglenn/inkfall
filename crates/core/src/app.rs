@@ -15,6 +15,7 @@ use lua_nostd::{Integer, Table};
 use crate::reader::LinkTarget;
 use crate::{
     cache,
+    controls::{self, Action, Context, centre_column},
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::Font,
     hyphen::Hyphenator,
@@ -329,16 +330,10 @@ const CONTENTS_ROWS: usize = 10;
 /// Stretches the Go to page bar is tapped in (`seek:0` to `seek:19`).
 const SEEK_STEPS: usize = 20;
 
-/// A tap in the middle of a page opens the book's menu (the left third
-/// turns back, the rest forward).
-fn menu_zone(x: u16, y: u16) -> bool {
-    centre_column(x) && (HEIGHT / 4..HEIGHT * 3 / 4).contains(&(y as u32))
-}
-
-/// The middle third across: taps there don't turn pages. On an image they
-/// open it, anywhere down the page.
-fn centre_column(x: u16) -> bool {
-    (WIDTH / 3..WIDTH * 2 / 3).contains(&(x as u32))
+/// The Settings screen's page the `i`th of [`Setting::LISTED`] is on:
+/// 0 for text, 1 for controls.
+fn settings_page(i: usize) -> usize {
+    (i >= Setting::TEXT.len()) as usize
 }
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
@@ -805,15 +800,16 @@ impl<S: Storage> App<S> {
             .collect()
     }
 
-    /// An event on the library screen, showing the page that holds `anchor`.
-    fn library_event(&mut self, ev: Event, anchor: usize) -> Option<RefreshMode> {
-        match ev {
-            Event::Next => self.shelf_page(anchor, true),
-            Event::Prev => self.shelf_page(anchor, false),
-            // Home steps through the tabs.
-            Event::Home => self.switch_tab(self.tab.next(), anchor),
+    /// An action on the library screen, showing the page that holds `anchor`.
+    /// Nothing is selected: Next and Prev turn the shelf's pages.
+    fn library_event(&mut self, action: Action, anchor: usize) -> Option<RefreshMode> {
+        match action {
+            Action::Next => self.shelf_page(anchor, true),
+            Action::Prev => self.shelf_page(anchor, false),
+            // There's no level above the library: Back steps through the tabs.
+            Action::Back => self.switch_tab(self.tab.next(), anchor),
             // What was tapped is whatever the screen's script put there.
-            Event::Tap { x, y } => {
+            Action::Tap { x, y } => {
                 let action = self.tap_action(x, y)?;
                 if let Some(tab) = action.strip_prefix("tab:") {
                     return self.switch_tab(Tab::from_name(tab)?, anchor);
@@ -910,41 +906,73 @@ impl<S: Storage> App<S> {
         if let Screen::Epub { reader, .. } = underneath(&mut self.screen) {
             reader.complete(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
         }
-        let requested = match &mut self.screen {
-            Screen::Sleep { .. } => {
-                // Any event wakes, to the screen as it was.
-                let Screen::Sleep { back, .. } = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 }) else { unreachable!() };
-                self.screen = *back;
-                self.sleep_cover = None;
-                self.ahead = None;
-                return Some(self.policy.decide(RefreshMode::Full));
-            }
-            // Sideways on the shelf turns its pages.
-            Screen::Library { anchor } if ev.swipe_pages().is_some() => {
-                let (a, forward) = (*anchor, ev.swipe_pages() == Some(true));
-                self.shelf_page(a, forward)?
-            }
-            // Swipes: down from the top edge opens the quick menu, up
-            // closes it; others do nothing (yet).
-            _ if matches!(ev, Event::Swipe { .. }) => {
-                let quick = matches!(self.screen, Screen::Quick { .. });
-                let mode = if !quick && ev.pulls_down() {
-                    self.open_quick()
-                } else if quick && ev.pushes_up() {
-                    self.close_quick()
-                } else {
-                    return None;
-                };
+        if let Screen::Sleep { .. } = self.screen {
+            // Any event wakes, to the screen as it was.
+            let Screen::Sleep { back, .. } = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 }) else { unreachable!() };
+            self.screen = *back;
+            self.sleep_cover = None;
+            self.ahead = None;
+            return Some(self.policy.decide(RefreshMode::Full));
+        }
+        let ctx = match self.screen {
+            Screen::Epub { .. } | Screen::Reader { .. } => Context::Reading,
+            Screen::Quick { .. } => Context::Quick,
+            Screen::Library { .. } => Context::Shelf,
+            _ => Context::Menus,
+        };
+        let action = controls::action(ev, ctx, &self.settings)?;
+        self.act(action)
+    }
+
+    /// Do what `action` asks on the screen showing.
+    fn act(&mut self, action: Action) -> Option<RefreshMode> {
+        // Actions that mean the same on every screen.
+        match action {
+            Action::Sleep => return self.sleep(),
+            Action::Refresh => return Some(self.policy.decide(RefreshMode::Full)),
+            Action::Library => return self.go_home(),
+            Action::QuickMenu => {
+                let mode = if matches!(self.screen, Screen::Quick { .. }) { self.close_quick() } else { self.open_quick() };
                 return Some(self.policy.decide(mode));
             }
+            _ => {}
+        }
+        // A tap on a page: the corners, links and images first, then the
+        // tap zones.
+        let action = match (action, &self.screen) {
+            (Action::Tap { x, y }, Screen::Epub { book, reader }) => {
+                let book = *book;
+                if mark_zone(x, y) {
+                    Action::Bookmark
+                } else if back_zone(x, y) && self.link_back.is_some_and(|(b, _)| b == book) {
+                    let mode = self.link_return()?;
+                    return Some(self.policy.decide(mode));
+                } else if let Some(i) = reader.link_at(x as i32, y as i32, &Typeset { fonts: &self.fonts, hyph: &self.hyph }) {
+                    let mode = self.follow_link(i)?;
+                    return Some(self.policy.decide(mode));
+                } else if centre_column(x)
+                    && let Some(i) = reader.page_images().iter().position(|(_, r)| r.contains(embedded_graphics::prelude::Point::new(x as i32, y as i32)))
+                {
+                    // An image opens on its own screen.
+                    let mode = self.view_images(i);
+                    return Some(self.policy.decide(mode));
+                } else {
+                    controls::page_tap(x, y, &self.settings)
+                }
+            }
+            (Action::Tap { x, y }, Screen::Reader { .. }) => controls::page_tap(x, y, &self.settings),
+            (a, _) => a,
+        };
+        let requested = match &mut self.screen {
+            Screen::Sleep { .. } => return None, // woken in `apply`
             Screen::Quick { focus, .. } => {
                 let (f, n) = (*focus, QUICK_ITEMS.len());
-                match ev {
-                    Event::Home => self.close_quick(),
-                    Event::Next => self.focus_quick((f + 1) % n),
-                    Event::Prev => self.focus_quick((f + n - 1) % n),
-                    Event::Power => return self.quick_choose(QUICK_ITEMS[f], None),
-                    Event::Tap { x, y } => {
+                match action {
+                    Action::Back => self.close_quick(),
+                    Action::Next => self.focus_quick((f + 1) % n),
+                    Action::Prev => self.focus_quick((f + n - 1) % n),
+                    Action::Select => return self.quick_choose(QUICK_ITEMS[f], None),
+                    Action::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         let (item, arg) = match action.split_once(':') {
                             Some((item, arg)) => (item, Some(arg)),
@@ -956,26 +984,26 @@ impl<S: Storage> App<S> {
                         }
                         return self.quick_choose(item, arg);
                     }
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Library { anchor } => {
                 let a = *anchor;
-                self.library_event(ev, a)?
+                self.library_event(action, a)?
             }
             Screen::Detail { book, favorite } => {
                 let (b, fav) = (*book, *favorite);
                 let can_read = self.books[b].problem.is_none();
-                match ev {
-                    Event::Home => self.go_library(b),
+                match action {
+                    Action::Back => self.go_library(b),
                     // The buttons move the focus between Read and Favorites.
-                    Event::Prev | Event::Next if can_read => {
+                    Action::Prev | Action::Next if can_read => {
                         self.screen = Screen::Detail { book: b, favorite: !fav };
                         RefreshMode::Fast
                     }
-                    Event::Power if fav || !can_read => self.toggle_favorite(b),
-                    Event::Power => self.open_epub(b)?,
-                    Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                    Action::Select if fav || !can_read => self.toggle_favorite(b),
+                    Action::Select => self.open_epub(b)?,
+                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                         "back" => self.go_library(b),
                         "read" => self.open_epub(b)?,
                         "favorite" => self.toggle_favorite(b),
@@ -986,12 +1014,12 @@ impl<S: Storage> App<S> {
             }
             Screen::Menu { selected, reading } => {
                 let (sel, items) = (*selected, menu_items(&**reading, &self.marks));
-                match ev {
-                    Event::Home => self.resume(None),
-                    Event::Next => self.focus_item((sel + 1) % items.len()),
-                    Event::Prev => self.focus_item((sel + items.len() - 1) % items.len()),
-                    Event::Power => self.menu_choose(items[sel]),
-                    Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                match action {
+                    Action::Back => self.resume(None),
+                    Action::Next => self.focus_item((sel + 1) % items.len()),
+                    Action::Prev => self.focus_item((sel + items.len() - 1) % items.len()),
+                    Action::Select => self.menu_choose(items[sel]),
+                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                         "back" => self.resume(None),
                         a => {
                             let item = a.strip_prefix("item:")?;
@@ -999,35 +1027,34 @@ impl<S: Storage> App<S> {
                             self.menu_choose(item)
                         }
                     },
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Image { images, index, sideways, .. } => {
                 let (n, i, side) = (images.len(), *index, *sideways);
-                match ev {
-                    Event::Home => self.resume(None),
-                    Event::Next if n > 1 => self.show_image((i + 1) % n, None),
-                    Event::Prev if n > 1 => self.show_image((i + n - 1) % n, None),
-                    Event::Power => self.show_image(i, Some(!side)),
-                    Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                match action {
+                    Action::Back => self.resume(None),
+                    Action::Next if n > 1 => self.show_image((i + 1) % n, None),
+                    Action::Prev if n > 1 => self.show_image((i + n - 1) % n, None),
+                    Action::Select => self.show_image(i, Some(!side)),
+                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                         "back" => self.resume(None),
                         "turn" => self.show_image(i, Some(!side)),
                         "image:-1" if n > 1 => self.show_image((i + n - 1) % n, None),
                         "image:1" if n > 1 => self.show_image((i + 1) % n, None),
                         _ => return None,
                     },
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
                     _ => return None,
                 }
             }
-            Screen::Note { .. } => match ev {
-                Event::Power => self.jump_to_note()?,
-                Event::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+            Screen::Note { .. } => match action {
+                Action::Select => self.jump_to_note()?,
+                Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                     "jump" => self.jump_to_note()?,
                     "close" => self.resume_fast(),
                     _ => return None,
                 },
-                Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                // Anything else puts the note away.
                 _ => self.resume_fast(),
             },
             Screen::Bookmarks { selected, .. } => {
@@ -1035,12 +1062,12 @@ impl<S: Storage> App<S> {
                 if n == 0 {
                     return Some(self.back_to_menu());
                 }
-                match ev {
-                    Event::Home => self.back_to_menu(),
-                    Event::Next => self.focus_mark((sel + 1) % n),
-                    Event::Prev => self.focus_mark((sel + n - 1) % n),
-                    Event::Power => self.go_to_mark(sel)?,
-                    Event::Tap { x, y } => {
+                match action {
+                    Action::Back => self.back_to_menu(),
+                    Action::Next => self.focus_mark((sel + 1) % n),
+                    Action::Prev => self.focus_mark((sel + n - 1) % n),
+                    Action::Select => self.go_to_mark(sel)?,
+                    Action::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         match action.as_str() {
                             "back" => self.back_to_menu(),
@@ -1050,7 +1077,7 @@ impl<S: Storage> App<S> {
                             a => self.go_to_mark(a.strip_prefix("mark:")?.parse().ok()?)?,
                         }
                     }
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::GoTo { value, typing, reading } => {
@@ -1059,12 +1086,12 @@ impl<S: Storage> App<S> {
                 let (v, typing) = (*value, *typing);
                 // Buttons step a hundredth of the book.
                 let step = ((hi - lo + 1) / 100).max(1);
-                match ev {
-                    Event::Home => self.back_to_menu(),
-                    Event::Next => self.set_goto((v + step).min(hi), false),
-                    Event::Prev => self.set_goto(v.saturating_sub(step).max(lo), false),
-                    Event::Power => self.go_to_value()?,
-                    Event::Tap { x, y } => {
+                match action {
+                    Action::Back => self.back_to_menu(),
+                    Action::Next => self.set_goto((v + step).min(hi), false),
+                    Action::Prev => self.set_goto(v.saturating_sub(step).max(lo), false),
+                    Action::Select => self.go_to_value()?,
+                    Action::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         match action.as_str() {
                             "back" => self.back_to_menu(),
@@ -1083,18 +1110,18 @@ impl<S: Storage> App<S> {
                             _ => return None,
                         }
                     }
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Contents { selected, reading } => {
                 let Screen::Epub { reader, .. } = &**reading else { return None };
                 let (sel, n) = (*selected, reader.contents_len());
-                match ev {
-                    Event::Home => self.resume(None),
-                    Event::Next => self.focus_entry((sel + 1) % n),
-                    Event::Prev => self.focus_entry((sel + n - 1) % n),
-                    Event::Power => self.go_to_entry(sel)?,
-                    Event::Tap { x, y } => {
+                match action {
+                    Action::Back => self.back_to_menu(),
+                    Action::Next => self.focus_entry((sel + 1) % n),
+                    Action::Prev => self.focus_entry((sel + n - 1) % n),
+                    Action::Select => self.go_to_entry(sel)?,
+                    Action::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         match action.as_str() {
                             "back" => self.back_to_menu(),
@@ -1103,28 +1130,35 @@ impl<S: Storage> App<S> {
                             a => self.go_to_entry(a.strip_prefix("chapter:")?.parse().ok()?)?,
                         }
                     }
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Settings { selected, .. } => {
                 let sel = *selected;
-                let n = Setting::TEXT.len();
-                match ev {
-                    Event::Home => self.leave_settings(),
-                    Event::Next => self.focus_setting((sel + 1) % n),
-                    Event::Prev => self.focus_setting((sel + n - 1) % n),
-                    Event::Power => {
-                        self.settings.cycle(Setting::TEXT[sel]);
+                let n = Setting::LISTED.len();
+                match action {
+                    Action::Back => self.leave_settings(),
+                    Action::Next => self.focus_setting((sel + 1) % n),
+                    Action::Prev => self.focus_setting((sel + n - 1) % n),
+                    Action::Select => {
+                        self.settings.cycle(Setting::LISTED[sel]);
                         self.settings_changed()
                     }
-                    Event::Tap { x, y } => {
+                    Action::Tap { x, y } => {
                         let action = self.tap_action(x, y)?;
                         if action == "back" {
                             self.leave_settings()
+                        } else if let Some(page) = action.strip_prefix("section:") {
+                            // A page's tab: the focus to its first setting.
+                            let first = if page == "controls" { Setting::TEXT.len() } else { 0 };
+                            if settings_page(first) == settings_page(sel) {
+                                return None;
+                            }
+                            self.focus_setting(first)
                         } else {
                             let (key, step) = action.strip_prefix("set:")?.split_once(':')?;
                             let s = Setting::from_key(key)?;
-                            let i = Setting::TEXT.iter().position(|&x| x == s)?;
+                            let i = Setting::LISTED.iter().position(|&x| x == s)?;
                             let changed = self.settings.step(s, step.parse().ok()?);
                             if let Screen::Settings { selected, .. } = &mut self.screen {
                                 *selected = i;
@@ -1135,54 +1169,27 @@ impl<S: Storage> App<S> {
                             self.settings_changed()
                         }
                     }
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
+                    _ => return None,
                 }
             }
             Screen::Epub { book, reader } => {
-                let forward = match ev {
-                    Event::Next => true,
-                    Event::Prev => false,
-                    Event::Power => {
+                let forward = match action {
+                    Action::Next => true,
+                    Action::Prev => false,
+                    Action::Menu => {
                         let mode = self.open_menu();
                         return Some(self.policy.decide(mode));
                     }
-                    Event::Tap { x, y } if mark_zone(x, y) => {
+                    Action::Bookmark => {
                         let mode = self.toggle_bookmark();
                         return Some(self.policy.decide(mode));
                     }
-                    Event::Tap { x, y } if back_zone(x, y) && self.link_back.is_some_and(|(b, _)| b == *book) => {
-                        let mode = self.link_return()?;
-                        return Some(self.policy.decide(mode));
-                    }
-                    Event::Tap { x, y }
-                        if let Some(i) = reader.link_at(x as i32, y as i32, &Typeset { fonts: &self.fonts, hyph: &self.hyph }) =>
-                    {
-                        let mode = self.follow_link(i)?;
-                        return Some(self.policy.decide(mode));
-                    }
-                    Event::Tap { x, y }
-                        if centre_column(x)
-                            && let Some(i) = reader.page_images().iter().position(|(_, r)| r.contains(embedded_graphics::prelude::Point::new(x as i32, y as i32))) =>
-                    {
-                        // An image opens on its own screen.
-                        let mode = self.view_images(i);
-                        return Some(self.policy.decide(mode));
-                    }
-                    Event::Tap { x, y } if menu_zone(x, y) => {
-                        let mode = self.open_menu();
-                        return Some(self.policy.decide(mode));
-                    }
-                    Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
-                    Event::Home => {
+                    Action::Back => {
                         let b = *book;
-                        self.note_progress();
-                        self.save_progress();
-                        self.storage.write_cache(Speed::FILE, &self.speed.encode());
-                        self.turned_at = None;
-                        let mode = self.go_detail(b);
+                        let mode = self.close_epub(b);
                         return Some(self.policy.decide(mode));
                     }
+                    _ => return None,
                 };
                 let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
                 let document = reader.key().0;
@@ -1208,27 +1215,21 @@ impl<S: Storage> App<S> {
             }
             Screen::Reader { book, lines, page, .. } => {
                 let pages = page_count(lines.len(), text_rows(&page_box(&self.settings)));
-                let forward = match ev {
-                    Event::Next => true,
-                    Event::Prev => false,
-                    Event::Power => {
+                let forward = match action {
+                    Action::Next => true,
+                    Action::Prev => false,
+                    Action::Menu => {
                         let mode = self.open_menu();
                         return Some(self.policy.decide(mode));
                     }
-                    Event::Tap { x, y } if menu_zone(x, y) => {
-                        let mode = self.open_menu();
-                        return Some(self.policy.decide(mode));
-                    }
-                    // Tap zones: left third back, rest forward.
-                    Event::Tap { x, .. } => x as u32 >= WIDTH / 3,
-                    Event::Sleep | Event::Swipe { .. } => unreachable!("handled above"),
-                    Event::Home => {
+                    Action::Back => {
                         let b = *book;
                         self.note_progress();
                         self.save_progress();
                         let mode = self.go_library(b);
                         return Some(self.policy.decide(mode));
                     }
+                    _ => return None,
                 };
                 match (forward, *page) {
                     (true, p) if p + 1 < pages => *page += 1,
@@ -1240,6 +1241,32 @@ impl<S: Storage> App<S> {
         };
         self.note_progress();
         Some(self.policy.decide(requested))
+    }
+
+    /// Leave the book open for its detail page, saving where it is.
+    fn close_epub(&mut self, book: usize) -> RefreshMode {
+        self.note_progress();
+        self.save_progress();
+        self.storage.write_cache(Speed::FILE, &self.speed.encode());
+        self.turned_at = None;
+        self.go_detail(book)
+    }
+
+    /// Straight to the library: back a level at a time, so each screen
+    /// left saves what it saves when left by hand (settings, the place in
+    /// a book), and the library's selection is the book that was open.
+    fn go_home(&mut self) -> Option<RefreshMode> {
+        if matches!(self.screen, Screen::Library { .. }) {
+            return None;
+        }
+        // The deepest stack is a few screens; the bound is in case a
+        // screen ever refuses to go back.
+        for _ in 0..10 {
+            if matches!(self.screen, Screen::Library { .. }) || self.act(Action::Back).is_none() {
+                break;
+            }
+        }
+        Some(self.policy.decide(RefreshMode::Full))
     }
 
     /// Where the open book is now, if one is open.
@@ -2144,7 +2171,8 @@ impl<S: Storage> App<S> {
     /// margins and spacing for the sample.
     fn settings_state(&self, selected: usize, from_book: bool) -> Table {
         let mut list = Table::new();
-        for (i, &s) in Setting::TEXT.iter().enumerate() {
+        let page = settings_page(selected);
+        for (i, &s) in Setting::LISTED.iter().enumerate().filter(|&(i, _)| settings_page(i) == page) {
             let at = self.settings.index(s);
             let mut t = Table::new();
             t.set("key", s.key())
@@ -2156,6 +2184,7 @@ impl<S: Storage> App<S> {
         }
         let mut t = Table::new();
         t.set("settings", list)
+            .set("section", if page == 0 { "text" } else { "controls" })
             .set("back", if from_book { "book" } else { "library" })
             .set("battery", self.battery.map(|b| b as Integer))
             .set("font_size", self.settings.font_px as Integer)
@@ -2465,6 +2494,7 @@ fn layout_fingerprint(fonts: &Fonts, b: &PageBox) -> u64 {
 mod tests {
     use super::*;
     use crate::font::tests::TEST_FONT;
+    use crate::input::Button;
     use crate::ui::ellipsize;
 
     use alloc::{borrow::ToOwned, vec};
@@ -3034,9 +3064,10 @@ mod tests {
             assert_eq!(a.handle(Event::Tap { x: at.0, y: at.1 }), Some(RefreshMode::Full));
             assert!(matches!(a.screen, Screen::Contents { selected, .. } if selected == (target / CONTENTS_ROWS + 1) * CONTENTS_ROWS));
         }
-        // Back goes to the menu; "About this book" leaves for the detail page.
+        // Home goes back to the menu, as the back bar does; "About this
+        // book" (the last item) leaves for the detail page.
         a.handle(Event::Home);
-        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Menu { .. }));
         a.handle(Event::Prev);
         a.handle(Event::Power);
         assert!(matches!(a.screen, Screen::Detail { .. }));
@@ -3232,6 +3263,127 @@ mod tests {
         assert!(!menu_items(reading, &a.marks).contains(&"bookmarks"));
         let a = restart(a);
         assert!(Bookmark::decode_all(&a.storage.1.borrow()[&cache::key("c.epub", "marks")]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn controls_have_their_own_settings_page_and_are_kept() {
+        let mut a = reading_chapters();
+        a.handle(Event::Home); // detail
+        a.handle(Event::Home); // library
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        a.screen = Screen::Library { anchor: 0 };
+        let a2 = a.go_settings(0);
+        assert_eq!(a2, RefreshMode::Full);
+        // Prev from the first setting wraps round to the last control.
+        a.handle(Event::Prev);
+        assert!(matches!(a.screen, Screen::Settings { selected: 12, .. }));
+        let tree = a.current_tree().unwrap();
+        assert!(find_tap(&tree, "set:long_press:+1").is_some(), "the controls page");
+        assert!(find_tap(&tree, "set:font_size:+1").is_none(), "not the text page");
+        a.render(&mut Framebuffer::new());
+        // The tabs move the focus to each page's first setting.
+        tap(&mut a, "section:text");
+        assert!(matches!(a.screen, Screen::Settings { selected: 0, .. }));
+        assert_eq!(tap(&mut a, "section:text"), None, "already there");
+        tap(&mut a, "section:controls");
+        assert!(matches!(a.screen, Screen::Settings { selected: 6, .. }));
+        // Power steps the focused one: Prev and Next swapped.
+        a.handle(Event::Power);
+        assert!(a.settings.swap_buttons);
+        tap(&mut a, "set:tap_zones:+1");
+        assert_eq!(a.settings.zones(), crate::settings::TapZones::Halves);
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        let mut a = restart(a);
+        assert!(a.settings.swap_buttons, "saved on the card");
+        // In the book, Next now turns back and Prev forward.
+        open_book(&mut a, 0);
+        a.handle(Event::Power);
+        let start = reader_of(&a).position();
+        a.handle(Event::Prev);
+        let on = reader_of(&a).position();
+        assert_ne!(on, start);
+        a.handle(Event::Next);
+        assert_eq!(reader_of(&a).position(), start);
+    }
+
+    #[test]
+    fn home_goes_back_a_level_and_held_goes_to_the_library() {
+        let mut a = reading_chapters();
+        a.handle(Event::Next);
+        a.handle(Event::Next);
+        let at = reader_of(&a).position();
+        // Contents, from the menu: Home goes back one level at a time.
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Contents { .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Menu { .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Detail { book: 0, .. }));
+        a.handle(Event::Power);
+        // Held, from deep down: straight to the library, the place saved.
+        a.handle(Event::Power);
+        a.handle(Event::Power);
+        assert_eq!(a.handle(Event::Hold(Button::Home)), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Library { anchor: 0 }));
+        assert!(a.unsaved.is_empty(), "the place is saved");
+        assert_eq!(a.handle(Event::Hold(Button::Home)), None, "already there");
+        let mut a = restart(a);
+        open_book(&mut a, 0); // detail
+        a.handle(Event::Power); // reading
+        assert_eq!(reader_of(&a).position(), at);
+        // From the settings opened in a book: the change is kept.
+        a.handle(Event::Power);
+        let i = menu_items(match &a.screen { Screen::Menu { reading, .. } => reading, _ => panic!() }, &a.marks).iter().position(|&i| i == "settings").unwrap();
+        for _ in 0..i {
+            a.handle(Event::Next);
+        }
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Settings { .. }));
+        a.handle(Event::Power); // font size up
+        a.handle(Event::Hold(Button::Home));
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        assert_eq!(restart(a).settings.font_px, 26);
+        // Home set to the library: one press from the page.
+        let mut a = reading_chapters();
+        a.settings.home_key = crate::settings::HomeKey::Library as u16;
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { .. }));
+    }
+
+    #[test]
+    fn page_gestures_and_held_power() {
+        let mut a = reading_chapters();
+        let start = reader_of(&a).position();
+        // Sideways swipes turn pages: leftwards forward.
+        a.handle(Event::Swipe { x0: 400, y0: 400, x1: 100, y1: 420 });
+        assert_ne!(reader_of(&a).position(), start);
+        a.handle(Event::Swipe { x0: 100, y0: 400, x1: 400, y1: 380 });
+        assert_eq!(reader_of(&a).position(), start);
+        // Holding a finger on the page bookmarks it.
+        a.handle(Event::HoldAt { x: 100, y: 300 });
+        assert_eq!(a.marks.len(), 1);
+        a.handle(Event::HoldAt { x: 100, y: 300 });
+        assert!(a.marks.is_empty(), "and takes it off");
+        // Tap zones: everywhere forward.
+        a.settings.tap_zones = crate::settings::TapZones::Forward as u16;
+        a.handle(Event::Tap { x: 20, y: 700 });
+        assert_ne!(reader_of(&a).position(), start);
+        // Power as next page; the menu is still a tap in the middle.
+        a.settings.power_key = crate::settings::PowerKey::NextPage as u16;
+        let at = reader_of(&a).position();
+        a.handle(Event::Power);
+        assert_ne!(reader_of(&a).position(), at);
+        a.handle(Event::Tap { x: 240, y: 400 });
+        assert!(matches!(a.screen, Screen::Menu { .. }));
+        // Holding Power sleeps, from anywhere.
+        assert_eq!(a.handle(Event::Hold(Button::Power)), Some(RefreshMode::Full));
+        assert!(matches!(a.screen, Screen::Sleep { .. }));
+        a.handle(Event::Next);
+        assert!(matches!(a.screen, Screen::Menu { .. }), "woken where it was");
     }
 
     #[test]

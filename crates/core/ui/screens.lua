@@ -3,7 +3,8 @@
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
---   "back", "read", "favorite", "set:<setting>:<+1|-1>", "item:<menu item>",
+--   "back", "read", "favorite", "set:<setting>:<+1|-1>",
+--   "section:<text|controls>", "item:<menu item>",
 --   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>";
 --   the quick menu: "<brightness|warmth|font_size>:<+1|-1|step>", "light",
 --   "refresh", "settings", "sleep", "close".
@@ -107,13 +108,14 @@ local function now_reading(c)
   }
 end
 
--- One filter: a word; the current one bold and underlined.
-local function filter(f, current)
+-- One filter: a word; the current one bold and underlined. Tapping one
+-- sends `prefix` (default "tab:") and its id.
+local function filter(f, current, prefix)
   local here = f.id == current
   -- As wide as the word in bold, whichever is current, so choosing one
   -- doesn't move the others.
   local width = math.max(ui.measure(f.label, "ui", 22), ui.measure(f.label, "ui_bold", 22))
-  return column{ tap = "tab:" .. f.id, gap = 6, width = width,
+  return column{ tap = (prefix or "tab:") .. f.id, gap = 6, width = width,
     text{ f.label, size = 22, font = here and "ui_bold" or "ui", color = here and "ink" or "gray" },
     rule{ height = 3, fill = here and "ink" or "paper" },
   }
@@ -301,6 +303,18 @@ local SETTING_NAMES = {
   footer = "Footer",
   refresh = "Full refresh",
   images = "Images",
+  swap_buttons = "Swap buttons",
+  power = "Power button",
+  home = "Home button",
+  home_hold = "Home held",
+  tap_zones = "Tap to turn",
+  swipes = "Swipe to turn",
+  long_press = "Hold on page",
+}
+
+local SECTIONS = {
+  { id = "text", label = "Text" },
+  { id = "controls", label = "Controls" },
 }
 
 local SAMPLE = "It was larger than she had expected. Not a settlement, but a capital: "
@@ -329,25 +343,41 @@ local function setting_row(st)
   }
 end
 
+-- Two pages, Text and Controls, under tabs; the focus moves from the last
+-- setting of one to the first of the other.
 function screens.settings(s)
   local list = { gap = 0 }
   for _, st in ipairs(s.settings) do
     list[#list + 1] = setting_row(st)
   end
-  -- The sample is set as the book would be: the reading font, its size,
-  -- margins and line spacing (wrapped, not justified).
+  local tabs = { height = 44, pad = { 0, SIDE }, gap = 24, align = "end" }
+  for _, t in ipairs(SECTIONS) do
+    tabs[#tabs + 1] = filter(t, s.section, "section:")
+  end
+  -- The text page ends with a sample set as the book would be: the
+  -- reading font, its size, margins and line spacing (wrapped, not
+  -- justified).
+  local foot
+  if s.section == "controls" then
+    foot = text{ "Holding Power puts the reader to sleep.", size = 20,
+                 wrap = true, pad = { 0, SIDE } }
+  else
+    foot = text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing,
+                 wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } }
+  end
   return column{
     back_bar(s, s.back == "book" and "Book" or "Library"),
     row{ height = 56, pad = { 0, SIDE }, align = "center",
       text{ "Settings", font = "ui_bold", size = 36 },
     },
+    space(4),
+    row(tabs),
     space(6),
     column(list),
     space(10),
     rule{ pad = { 0, SIDE } },
     space(16),
-    text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing,
-          wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } },
+    foot,
   }
 end
 

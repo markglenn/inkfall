@@ -17,6 +17,10 @@
 //! Enter/P = Power, H/Backspace = Home pad, S = sleep (any key wakes),
 //! mouse click = touch, mouse drag = swipe (from the top edge down: the
 //! quick menu), Down/Up = swipe down from the top / up, Esc/Q = quit.
+//! Power and Home can be held (Power held sleeps), and so can the mouse
+//! button: a long touch (it counts when the button comes up, as the
+//! window doesn't report the mouse moving).
+//! Headless keys: also hold:power, hold:home, hold:X:Y (a long touch).
 //!
 //! The paper is tinted by the frontlight (brighter, warmer), roughly as
 //! it would look in a dim room.
@@ -40,7 +44,7 @@ use embedded_graphics_simulator::{
 use inkfall_core::{
     app::App,
     display::{Framebuffer, HEIGHT, Panel, RefreshMode, WIDTH},
-    input::Event,
+    input::{Button, Event, HOLD_MS},
     settings::Frontlight,
 };
 
@@ -145,6 +149,8 @@ fn parse_key(s: &str) -> Result<Event, String> {
         "power" => Event::Power,
         "home" => Event::Home,
         "sleep" => Event::Sleep,
+        "hold:power" => Event::Hold(Button::Power),
+        "hold:home" => Event::Hold(Button::Home),
         "pull" => PULL_DOWN,
         "push" => PUSH_UP,
         _ => {
@@ -152,12 +158,15 @@ fn parse_key(s: &str) -> Result<Event, String> {
             if let Some(r) = s.strip_prefix("tap:") {
                 let (x, y) = r.split_once(':').ok_or_else(|| format!("tap needs X:Y in {s}"))?;
                 Event::Tap { x: num(x)?, y: num(y)? }
+            } else if let Some(r) = s.strip_prefix("hold:") {
+                let (x, y) = r.split_once(':').ok_or_else(|| format!("hold needs power, home or X:Y in {s}"))?;
+                Event::HoldAt { x: num(x)?, y: num(y)? }
             } else if let Some(r) = s.strip_prefix("swipe:") {
                 let v: Vec<&str> = r.split(':').collect();
                 let [x0, y0, x1, y1] = v[..] else { return Err(format!("swipe needs X0:Y0:X1:Y1 in {s}")) };
                 Event::Swipe { x0: num(x0)?, y0: num(y0)?, x1: num(x1)?, y1: num(y1)? }
             } else {
-                return Err(format!("unknown key {s:?} (prev|next|power|home|sleep|pull|push|tap:X:Y|swipe:X0:Y0:X1:Y1)"));
+                return Err(format!("unknown key {s:?} (prev|next|power|home|sleep|hold:power|hold:home|hold:X:Y|pull|push|tap:X:Y|swipe:X0:Y0:X1:Y1)"));
             }
         }
     })
@@ -169,6 +178,16 @@ const PUSH_UP: Event = Event::Swipe { x0: 240, y0: 500, x1: 240, y1: 100 };
 
 /// A touch that moved this far (in pixels, either way) is a swipe.
 const SWIPE_MIN: i32 = 24;
+
+/// The button a key stands for, if it can be held: its short press is
+/// sent when it comes up, its hold when the time is up.
+fn holdable(k: Keycode) -> Option<Button> {
+    match k {
+        Keycode::Return | Keycode::P => Some(Button::Power),
+        Keycode::H | Keycode::Backspace => Some(Button::Home),
+        _ => None,
+    }
+}
 
 fn map_key(k: Keycode) -> Option<Event> {
     Some(match k {
@@ -322,8 +341,13 @@ fn main() -> ExitCode {
     // sleeps, as the device will (it waits on its buttons instead).
     let mut shown_at = Instant::now();
     let mut checked_ui = Instant::now();
-    // Where the mouse went down: a tap if it comes up near there, else a swipe.
-    let mut pressed: Option<Point> = None;
+    // Where and when the mouse went down: a tap if it comes up near there,
+    // a long touch if that was a while ago, else a swipe.
+    let mut pressed: Option<(Point, Instant)> = None;
+    // A key that can be held, while it's down: which, since when, and
+    // whether its hold was sent.
+    let mut held: Option<(Keycode, Instant, bool)> = None;
+    let hold = Duration::from_millis(HOLD_MS);
     loop {
         let window = panel.window.as_mut().expect("window mode");
         if panel.dirty || shown_at.elapsed() >= Duration::from_secs(1) {
@@ -339,19 +363,28 @@ fn main() -> ExitCode {
                     eprintln!("refreshes: {} full, {} fast", panel.full, panel.fast);
                     return ExitCode::SUCCESS;
                 }
+                SimulatorEvent::KeyDown { keycode, repeat: false, .. } if holdable(keycode).is_some() => {
+                    held = Some((keycode, Instant::now(), false));
+                    None
+                }
+                SimulatorEvent::KeyUp { keycode, .. } if holdable(keycode).is_some() => match held.take() {
+                    Some((k, _, false)) if k == keycode => map_key(keycode),
+                    _ => None,
+                },
                 SimulatorEvent::KeyDown { keycode, repeat: false, .. } => map_key(keycode),
                 SimulatorEvent::MouseButtonDown { point, .. } => {
-                    pressed = Some(point);
+                    pressed = Some((point, Instant::now()));
                     None
                 }
                 SimulatorEvent::MouseButtonUp { point, .. } => {
                     let clamp = |p: Point| (p.x.clamp(0, WIDTH as i32 - 1) as u16, p.y.clamp(0, HEIGHT as i32 - 1) as u16);
                     let (x1, y1) = clamp(point);
                     match pressed.take() {
-                        Some(down) if (down - point).x.abs().max((down - point).y.abs()) >= SWIPE_MIN => {
+                        Some((down, _)) if (down - point).x.abs().max((down - point).y.abs()) >= SWIPE_MIN => {
                             let (x0, y0) = clamp(down);
                             Some(Event::Swipe { x0, y0, x1, y1 })
                         }
+                        Some((_, t)) if t.elapsed() >= hold => Some(Event::HoldAt { x: x1, y: y1 }),
                         _ => Some(Event::Tap { x: x1, y: y1 }),
                     }
                 }
@@ -361,6 +394,15 @@ fn main() -> ExitCode {
                 app.set_time(clock.elapsed().as_millis() as u64);
                 step(&mut app, &mut fb, &mut spare, &mut panel, ev);
             }
+        }
+        // A key held long enough: its hold, once.
+        if let Some((k, t, sent @ false)) = &mut held
+            && t.elapsed() >= hold
+        {
+            *sent = true;
+            let ev = Event::Hold(holdable(*k).expect("only holdable keys are held"));
+            app.set_time(clock.elapsed().as_millis() as u64);
+            step(&mut app, &mut fb, &mut spare, &mut panel, ev);
         }
         // Hot reload: a saved screens file redraws the screen.
         if let Some(p) = &ui_path

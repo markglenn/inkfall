@@ -78,7 +78,11 @@ cargo run -p inkfall-sim -- --keys power,next,next --shot page.png   # headless,
 
 Simulator keys: Left/A = prev button, Right/D/Space = next, Enter/P = power,
 H/Backspace = Home pad, mouse click = touch, mouse drag = swipe, Down/Up =
-swipe down from the top (the quick menu) / back up, Esc/Q = quit. A full
+swipe down from the top (the quick menu) / back up, Esc/Q = quit. Power,
+Home and the mouse button can be held (600 ms): Power held sleeps, Home
+held goes to the library, a long touch on a page bookmarks it; Settings >
+Controls changes what they do. In QEMU's console, P and H (capitals) hold
+Power and Home. A full
 refresh flashes the window the way the panel flashes, and the frontlight
 tints the paper.
 

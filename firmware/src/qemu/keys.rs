@@ -1,9 +1,11 @@
 //! Buttons from the serial console. QEMU puts the terminal in raw mode, so
 //! each key arrives as it is pressed; arrows come as `ESC [ A` to `ESC [ D`.
 //! The keys match the simulator's: Down and Up stand in for a swipe down
-//! from the top edge (the quick menu) and back up.
+//! from the top edge (the quick menu) and back up. A terminal sends no key
+//! releases, so holds are their own keys: P holds Power (sleep), H holds
+//! Home.
 
-use inkfall_core::input::Event;
+use inkfall_core::input::{Button, Event};
 
 /// UART0, which QEMU connects to its stdio.
 const UART0: usize = 0x6000_0000;
@@ -43,6 +45,8 @@ impl Keys {
             (_, b'\r' | b'\n' | b'p') => return Some(Event::Power),
             (_, b'h' | 0x7F) => return Some(Event::Home),
             (_, b's') => return Some(Event::Sleep),
+            (_, b'P') => return Some(Event::Hold(Button::Power)),
+            (_, b'H') => return Some(Event::Hold(Button::Home)),
             _ => {}
         }
         None

@@ -1,5 +1,15 @@
 //! Input events, already mapped from raw hardware (GPIO buttons, GT911 touch)
-//! into logical portrait coordinates.
+//! into logical portrait coordinates. What they do is up to the controls
+//! settings: see [`crate::controls`].
+
+/// A hardware button, for [`Event::Hold`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Prev,
+    Next,
+    Power,
+    Home,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -9,10 +19,15 @@ pub enum Event {
     Next,
     /// Power button (GPIO3), short press.
     Power,
-    /// Capacitive home pad (GT911 key bit).
+    /// Capacitive home pad (GT911 key bit), short press.
     Home,
-    /// Go to sleep (the runner decides when: a long press of Power, or
-    /// idle time). Shows the sleep screen; the next event wakes.
+    /// A button held down ([`HOLD_MS`]). The runner sends it as soon as
+    /// the time is up, and nothing on release; a shorter press is the
+    /// plain event, sent on release for buttons that can be held (Power,
+    /// Home) and on press for the others.
+    Hold(Button),
+    /// Go to sleep, when the runner decides (idle time). Shows the sleep
+    /// screen; the next event wakes. Holding Power sleeps too.
     Sleep,
     /// Touch, in logical coordinates (0..480, 0..800).
     Tap { x: u16, y: u16 },
@@ -20,7 +35,13 @@ pub enum Event {
     /// The runner sends it instead of a tap once the finger has moved
     /// more than a few pixels.
     Swipe { x0: u16, y0: u16, x1: u16, y1: u16 },
+    /// A touch held still for [`HOLD_MS`]: sent when the time is up, with
+    /// nothing on lifting.
+    HoldAt { x: u16, y: u16 },
 }
+
+/// How long a press must last to be a hold, in milliseconds.
+pub const HOLD_MS: u64 = 600;
 
 impl Event {
     /// A swipe down from the top edge of the screen (it opens the quick menu).

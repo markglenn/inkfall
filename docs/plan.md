@@ -676,7 +676,37 @@ the simulator and QEMU, so they can go before steps 8-10. Controls come
 first, because the other two need what it builds: an action layer, a long
 press and a home for new settings.
 
-### 12. Controls: the Home button and customization
+### 12. Controls: the Home button and customization (done in the simulator and QEMU; the device's Home waits for the touch driver, step 8)
+- Done. `controls::action` maps an event to an `Action` (`Next`, `Prev`,
+  `Select`, `Back`, `Library`, `Menu`, `QuickMenu`, `Bookmark`,
+  `Refresh`, `Sleep`, `Tap`) by context (reading, the quick menu, other
+  screens) and the settings; `App::act` handles actions, so screens no
+  longer match buttons. `controls::page_tap` turns a tap on the page
+  (after the corners, links and images) into a turn or the menu.
+- Holds: `Event::Hold(Button)` and `Event::HoldAt { x, y }` (`HOLD_MS`
+  600). The simulator times Power and Home keys (the short press is sent
+  on release) and the mouse (a long touch counts on release: the window
+  reports no mouse moves); QEMU's console has P and H for holds.
+- Home: one level back on a short press (a book to its detail page or
+  the library, a menu to its page, Contents, Bookmarks and Go to page to
+  the menu, Settings to where it was opened from; in the library, the
+  next tab), the library on a long press, which goes back a level at a
+  time so each screen saves what it saves when left by hand. Contents
+  used to resume the page on Home; it now goes to the menu, as its back
+  bar did. Power held sleeps, everywhere.
+- Settings > Controls, the Settings screen's second page (tabs, and the
+  focus runs on from the last text setting): swap Prev/Next; Power in a
+  book (menu or next page); Home (back, library, quick menu); Home held
+  (library, quick menu, refresh, nothing); tap zones (left third, halves,
+  forward everywhere; the middle always opens the menu); swipe to turn
+  (on by default: sideways swipes turned nothing before); hold on page
+  (bookmark or nothing; Look up joins with step 13). Saved with the rest.
+- Checked: `controls` tests for the tables, and app tests for the
+  controls page, Home and Home held from deep screens (place and settings
+  saved), swipes, long touches, tap zones, Power as next page and Power
+  held.
+
+The plan as written before the work:
 Today each screen matches raw events (`Prev`, `Next`, `Power`, `Home`,
 taps, swipes) itself, about 40 places for `Event::Home` alone, so any
 remapping would touch every screen. Home works in the simulator (key H)
