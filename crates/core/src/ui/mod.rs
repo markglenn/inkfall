@@ -41,7 +41,7 @@ use crate::{
     display::{DARK, Framebuffer, INK, LIGHT, PAPER, WIDTH},
     font::{Font, FontStyle},
     icons::{self, Icon},
-    image::{Depth, Gray},
+    image::{Bitmap, Depth, Gray},
     library::{BookInfo, COVER_BOX, THUMB_BOX},
     svg,
     text::Layout,
@@ -54,7 +54,10 @@ pub struct Ctx<'a> {
     /// What `cover{size = "full"}` shows: the sleep screen's cover, or the
     /// image viewer's picture.
     pub full_cover: Option<&'a Gray>,
-    /// How covers and pictures are drawn.
+    /// The one large cover loaded (the detail page's), and its book.
+    pub large_cover: Option<(usize, &'a Bitmap)>,
+    /// How the full cover and pictures are drawn (thumbnails and the large
+    /// cover come dithered already).
     pub images: Depth,
 }
 
@@ -557,12 +560,12 @@ fn cover_box(size: CoverSize) -> (u32, u32) {
     }
 }
 
-fn cover_image<'a>(ctx: &Ctx<'a>, book: usize, size: CoverSize) -> Option<&'a Gray> {
-    let b = ctx.books.get(book);
+/// A thumbnail or large cover, dithered already. Not the full cover.
+fn cover_bitmap<'a>(ctx: &Ctx<'a>, book: usize, size: CoverSize) -> Option<&'a Bitmap> {
     match size {
-        CoverSize::Thumb => b?.thumb.as_ref(),
-        CoverSize::Large => b?.cover.as_ref(),
-        CoverSize::Full => ctx.full_cover,
+        CoverSize::Thumb => ctx.books.get(book)?.thumb.as_ref(),
+        CoverSize::Large => ctx.large_cover.filter(|&(b, _)| b == book).map(|(_, c)| c),
+        CoverSize::Full => None,
     }
 }
 
@@ -599,13 +602,13 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
         }
         Kind::Icon { size, .. } => (*size as i32, *size as i32),
         Kind::Battery { width, .. } => (*width as i32, icons::battery_height(*width) as i32),
-        Kind::Cover { book, size: CoverSize::Full, .. } => {
+        Kind::Cover { size: CoverSize::Full, .. } => {
             // Its own size: placed (centred) by its parent like any node.
-            cover_image(ctx, *book, CoverSize::Full).map_or((0, 0), |g| (g.width as i32, g.height as i32))
+            ctx.full_cover.map_or((0, 0), |g| (g.width as i32, g.height as i32))
         }
         Kind::Cover { book, size, .. } => {
             let bx = cover_box(*size);
-            let h = cover_image(ctx, *book, *size).map_or(bx.1, |g| g.height);
+            let h = cover_bitmap(ctx, *book, *size).map_or(bx.1, |b| b.height);
             (bx.0 as i32, h as i32)
         }
         Kind::Progress { .. } => (0, 8),
@@ -742,14 +745,14 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
         Kind::Text(t) => draw_text_node(t, fb, ctx, inner),
         Kind::Icon { icon, size, filled, invert } => icon.draw(fb, ctx.fonts.icons.as_ref(), at, *size, *filled, *invert),
         Kind::Battery { percent, width, invert } => icons::draw_battery(fb, at, *width, *percent, *invert),
-        Kind::Cover { book, size: CoverSize::Full, .. } => {
+        Kind::Cover { size: CoverSize::Full, .. } => {
             // No frame: the picture is all there is.
-            if let Some(g) = cover_image(ctx, *book, CoverSize::Full) {
+            if let Some(g) = ctx.full_cover {
                 g.dither(ctx.images).draw(fb, at);
             }
         }
         Kind::Cover { book, size, label } => {
-            draw_cover(fb, cover_image(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label, ctx.images);
+            draw_cover(fb, cover_bitmap(ctx, *book, *size), at, cover_box(*size), &ctx.fonts.ui, label);
         }
         Kind::Progress { done, total } => progress_bar(fb, inner, (*done, *total)),
         Kind::Logo { height } => draw_logo(fb, at, *height),
@@ -813,11 +816,11 @@ fn draw_logo(fb: &mut Framebuffer, at: Point, height: u32) {
 }
 
 /// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
-fn draw_cover(fb: &mut Framebuffer, cover: Option<&Gray>, at: Point, bx: (u32, u32), font: &Font, label: &str, depth: Depth) {
+fn draw_cover(fb: &mut Framebuffer, cover: Option<&Bitmap>, at: Point, bx: (u32, u32), font: &Font, label: &str) {
     match cover {
         Some(g) => {
             let off = Point::new((bx.0 - g.width) as i32 / 2, 0);
-            g.dither(depth).draw(fb, at + off);
+            g.draw(fb, at + off);
             let _ = Rectangle::new(at + off, Size::new(g.width, g.height))
                 .into_styled(PrimitiveStyle::with_stroke(INK, 1))
                 .draw(fb);
@@ -881,7 +884,7 @@ mod tests {
         let fonts = fonts();
         let mut ui = Ui::load(fonts.clone(), src, "test.lua", Origin::Dev)?;
         let mut n = ui.build("t", Table::new())?;
-        n.layout(&Ctx { fonts: &fonts, books: &[], full_cover: None, images: Depth::Bw }, Rectangle::new(Point::zero(), Size::new(480, 800)));
+        n.layout(&Ctx { fonts: &fonts, books: &[], full_cover: None, large_cover: None, images: Depth::Bw }, Rectangle::new(Point::zero(), Size::new(480, 800)));
         Ok(n)
     }
 

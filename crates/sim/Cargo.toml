@@ -3,6 +3,7 @@ name = "inkfall-sim"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+default-run = "inkfall-sim"
 
 [dependencies]
 inkfall-core = { path = "../core" }

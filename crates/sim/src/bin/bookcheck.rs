@@ -15,6 +15,10 @@
 //!   that lead nowhere.
 //! - Every image is decoded at the size a page shows it.
 //!
+//! First, the whole folder as one library: scanned once to build the
+//! caches, then again from them as at boot, for what the library holds in
+//! memory and what boot reads from the card.
+//!
 //! Memory is the heap's peak while the book was open, over what was in use
 //! before. Times are this machine's: the device is many times slower, so
 //! they're for comparing books, and for finding the slow parts.
@@ -36,7 +40,8 @@ use std::{
 use inkfall_core::{
     app::App,
     display::{Framebuffer, HEIGHT, WIDTH},
-    image::{DECODE_BUDGET, Gray, decode_cost},
+    image::{DECODE_BUDGET, Depth, Gray, decode_cost},
+    library,
     input::Event,
     reader::{EpubReader, HEAVY_AHEAD, LinkTarget, PageBox, PageCounts, Position},
     storage::Storage,
@@ -144,6 +149,76 @@ impl Storage for OneBook {
     fn write_cache(&mut self, key: &str, data: &[u8]) {
         self.cache.insert(key.to_owned(), data.to_vec());
     }
+}
+
+// ---------------------------------------------------------------------------
+// The folder as one library, its cache in memory; counts what's read from it.
+
+struct Shelf {
+    dir: DirStorage,
+    names: Vec<String>,
+    cache: HashMap<String, Vec<u8>>,
+    read: usize,
+}
+
+impl Storage for Shelf {
+    type File = HostFile;
+    fn list_books(&mut self) -> Vec<String> {
+        self.names.clone()
+    }
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.dir.read(name)
+    }
+    fn open(&mut self, name: &str) -> Option<HostFile> {
+        self.dir.open(name)
+    }
+    fn stamp(&mut self, name: &str) -> Option<u64> {
+        self.dir.stamp(name)
+    }
+    fn read_cache(&mut self, key: &str) -> Option<Vec<u8>> {
+        let data = self.cache.get(key).cloned();
+        self.read += data.as_ref().map_or(0, Vec::len);
+        data
+    }
+    fn write_cache(&mut self, key: &str, data: &[u8]) {
+        self.cache.insert(key.to_owned(), data.to_vec());
+    }
+}
+
+/// The library's scan, cold (reading every book) and from its caches.
+struct LibraryReport {
+    books: usize,
+    cold: Duration,
+    cached: Duration,
+    /// Heap the scanned library holds, at each image depth.
+    held: [usize; 2],
+    /// Bytes read from the cache at boot.
+    boot_read: usize,
+    /// Bytes the covers' cache files take on the card.
+    cover_files: usize,
+}
+
+fn check_library(dir: &Path, names: &[String]) -> LibraryReport {
+    let mut shelf = Shelf { dir: DirStorage(dir.to_path_buf()), names: names.to_vec(), cache: HashMap::new(), read: 0 };
+    let t = Instant::now();
+    drop(library::scan(&mut shelf, Depth::Bw));
+    let cold = t.elapsed();
+    let mut held = [0; 2];
+    let mut cached = Duration::ZERO;
+    let mut boot_read = 0;
+    for (i, depth) in [Depth::Bw, Depth::Gray].into_iter().enumerate() {
+        shelf.read = 0;
+        let before = CURRENT.load(Ordering::Relaxed);
+        let t = Instant::now();
+        let books = library::scan(&mut shelf, depth);
+        if i == 0 {
+            (cached, boot_read) = (t.elapsed(), shelf.read);
+        }
+        held[i] = CURRENT.load(Ordering::Relaxed).saturating_sub(before);
+        drop(books);
+    }
+    let cover_files = shelf.cache.iter().filter(|(k, _)| k.ends_with(".cover")).map(|(_, v)| v.len()).sum();
+    LibraryReport { books: names.len(), cold, cached, held, boot_read, cover_files }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,9 +591,11 @@ fn main() -> ExitCode {
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.to_lowercase().ends_with(".epub"))
-        .filter(|n| only.as_ref().is_none_or(|o| n.to_lowercase().contains(o.as_str())))
         .collect();
     names.sort();
+    // The library is every book; `--only` picks the ones checked one by one.
+    let all = names.clone();
+    names.retain(|n| only.as_ref().is_none_or(|o| n.to_lowercase().contains(o.as_str())));
     if names.is_empty() {
         eprintln!("bookcheck: no EPUBs in {}", dir.display());
         return ExitCode::FAILURE;
@@ -535,6 +612,10 @@ fn main() -> ExitCode {
         PANIC.with(|p| *p.borrow_mut() = Some(format!("{msg}{at}")));
     }));
     inkfall_core::lua::set_output(|_, _| {});
+
+    eprint!("library of {} books … ", all.len());
+    let lib = check_library(&dir, &all);
+    eprintln!("{:.1} s", (lib.cold + lib.cached).as_secs_f64());
 
     let mut reports = Vec::new();
     for (i, name) in names.iter().enumerate() {
@@ -555,7 +636,7 @@ fn main() -> ExitCode {
         reports.push(r);
     }
 
-    let text = render(&reports, fonts_heap);
+    let text = render(&lib, &reports, fonts_heap);
     println!("{text}");
     if let Some(p) = report_path {
         if let Err(e) = fs::write(&p, &text) {
@@ -569,9 +650,22 @@ fn main() -> ExitCode {
 
 /// The report, in Markdown: a table of every book, then the problems, worst
 /// first.
-fn render(reports: &[Report], fonts_heap: usize) -> String {
+fn render(lib: &LibraryReport, reports: &[Report], fonts_heap: usize) -> String {
     let mut out = String::from("# Book check\n\n");
     out += &format!("The fonts take {} of every heap figure. The device has 8 MB of PSRAM for the heap (and 64 KB of internal RAM).\n\n", mb(fonts_heap));
+    let each = |n: usize| format!("{:.1} KB", n as f64 / 1024.0 / lib.books.max(1) as f64);
+    out += &format!(
+        "Library of {} books: {} ms to scan cold, {} ms from the caches (boot), reading {} from them. It holds {} in black and white ({} a book), {} in grayscale ({} a book). Large covers take {} on the card, read only for the detail page.\n\n",
+        lib.books,
+        ms(lib.cold),
+        ms(lib.cached),
+        mb(lib.boot_read),
+        mb(lib.held[0]),
+        each(lib.held[0]),
+        mb(lib.held[1]),
+        each(lib.held[1]),
+        mb(lib.cover_files),
+    );
     out += "Times are this machine's (ms); the device is many times slower. Heap reading is the peak while the app read the book (what the device needs); heap checking is the harness's own checks of every link and image.\n\n";
     out += "| Book | MB | Docs | Pages | Open (ms) | Counting (ms) | Slowest slice | Turn avg | Turn max | Drawn ahead | Links (notes/jumps/dead) | Follow max | Images (failed) | Biggest doc | Its parse peak | It held | Heap reading | Worst case | Heap checking |\n";
     out += "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|\n";
