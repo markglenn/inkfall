@@ -582,7 +582,7 @@ Waits for a real panel, since the waveforms can't be checked anywhere else.
   and fast page turns stay crisp.
 
 ### 11. Optimization pass (from a December 2026 review)
-What's left after steps 4, 7 and 7b, biggest first (11a done). Device times are the
+What's left after steps 4, 7 and 7b, biggest first (11a and 11b done). Device times are the
 20-50x estimate, not measurements; there was no profiler, so 11b comes from
 reading the code. 11a and 11b can be checked in the simulator, so they need
 not wait for steps 8-10.
@@ -612,18 +612,44 @@ not wait for steps 8-10.
 - Library, detail and sleep screens are pixel-identical at both depths,
   on the first scan and from the caches.
 
-#### 11b. Lay out any page alone, not just on resume
+#### 11b. Lay out any page alone, not just on resume (done)
 Forward turns are laid out ahead, but a turn back into the previous
-document, a contents jump or Go to page lays out the whole document first.
+document, a contents jump or Go to page laid out the whole document first.
 Book check's slowest turns are 20-28 ms here (Ulysses, KJV, SE Gibbon):
 about 0.5-1.4 s on the device.
-- Page counting already lays out every page: have it store where each page
-  starts (as the `IKPH` hint does for one page) in the `.pages` cache, so
-  any page can be laid out alone, as instant resume does, and the rest of
-  its document completed when idle. About 8 bytes a page (~120 KB on the
-  card for SE Gibbon's 15k pages).
-- **Done when:** jumps to counted pages cost about one page's layout, and
-  every book's pages are unchanged.
+- Done. Page counting records where every page starts, as (block, line
+  within the block) (`PageCounts::starts`, 8 bytes a page), cached in its
+  own `.starts` file (`IKPS`) beside `.pages`: the library keeps every
+  book's counts in RAM, but only the open book needs the starts. The job
+  writes both; opening a counted book reads its starts.
+- The partial document of instant resume is now a run of consecutive
+  pages (`EpubReader::layout_pages`; `Doc::known`, `Doc::places`). A jump
+  into another document lays out only what it needs: Go to page and
+  percent, and contents entries (their counted page), one page; turning
+  back into the previous document, its last page; `go_to` (links,
+  bookmarks, Back), the pages from the last starting at or before the
+  block's start to the last starting in the block, then the one holding
+  the byte. The rest is laid out at the next idle tick or before any
+  event, as on resume. Without starts (not counted yet, or a stale
+  cache), the whole document is laid out, as before.
+- `LAYOUT_VERSION` 9: every book is counted once more, to get its starts.
+- Checked: `jumps_lay_out_their_pages_alone_and_match_whole_layouts`
+  jumps to every page of a book from another document (Go to page,
+  `go_to` its position, back turns at document starts) and to every
+  contents entry, and compares with a reader without starts: same
+  pixels, footer, position, hint, snippet and bookmark state, and the
+  same page once completed. The sdcard books: 12,160 jumps, every page
+  laid out alone. `jumps_lay_out_their_page_alone` (app) checks the
+  starts survive a restart.
+- Time (`jump_speed`, ignored test: Go to page into each document's
+  middle and back into its last page, summed): Moby Dick 278 -> 51 ms,
+  Rails 261 -> 101 ms, Calculus 205 -> 118 ms. Worst single jumps barely
+  move (Moby Dick 14 -> 9 ms, Calculus 11 -> 10 ms): what remains is
+  opening the zip entry and parsing the chapter, as on resume, plus the
+  page's images. Parsing only the blocks needed would be the next step,
+  if the device shows it matters.
+- Still to check: the 27 stress books (`INKFALL_BOOKS=$PWD/testbooks`;
+  the variable needs an absolute path, as tests run in `crates/core`).
 
 #### 11c. Counting on core 1
 Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, now
