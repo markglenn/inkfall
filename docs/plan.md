@@ -773,6 +773,15 @@ replacing it.
   and a word list from dictionary lookups (step 13).
 - Later: plugins that draw on the page or footer, and maybe a front end
   for the dictionary written as a plugin.
+- Online services (later, not planned yet): the API should make plugins
+  for library and store services possible (a loan manager of the Libby
+  kind, catalogs, sync), so it needs: HTTP and HTTPS through the Wi-Fi
+  stack (step 15), JSON, the on-screen keyboard for sign-in and setup
+  codes, saving downloaded books to the card (then scanned into the
+  library), and long-running work (downloads) with progress, off the
+  page-turn path. No such plugin is planned: services like Libby lend
+  mostly DRM-protected books (Adobe), which we can't open, and have no
+  public API.
 - Our own features as plugins, once the API has settled: anything that
   only reads data, adds menu items or screens and reacts to events, and
   that someone might want off or different. Building them on the API is
@@ -788,6 +797,142 @@ replacing it.
 - **Done when:** two example plugins run in the simulator and in QEMU, a
   broken or greedy plugin is stopped and reported without harming
   reading, and the API is documented in `docs/plugins.md`.
+
+### 15. Wi-Fi
+The S3 has Wi-Fi; nothing uses it yet. The radio can't be checked in QEMU
+(it has no Wi-Fi), so the driver comes with the device stages; everything
+above it is built behind a `Net` trait (like `Storage`) that the simulator
+implements with the PC's network, so it can be checked there first.
+- Driver: `esp-radio` (formerly `esp-wifi`) with `embassy-net`. It needs
+  internal SRAM (tens of KB plus buffers), which competes with the 128 KB
+  glyph heap: measure and set a budget.
+- Off by default; on only while something uses it, and off again after a
+  minute idle (power, step 10).
+- Joining a network: a list of networks found, and a password typed on an
+  on-screen keyboard (a new screen, which plugins can use too). Networks
+  saved in `.inkfall/wifi`.
+- HTTPS: most catalogs need TLS (`embedded-tls` or `esp-mbedtls`), with a
+  CA bundle on the card. Tens of KB of RAM while a connection is open.
+- Uses, in order:
+  - Getting books onto the card (the open question): a small web server
+    on the device, so a browser on the same network can upload, list and
+    delete books. No cable or card reader.
+  - The time, by NTP (a clock, reading statistics).
+  - OPDS catalogs (Standard Ebooks, Project Gutenberg, a calibre server):
+    browse and download, as a Discover screen.
+  - HTTP for plugins (step 14), for those that say they need it in their
+    manifest.
+- **Done when:** in the simulator, a book uploaded from a browser shows in
+  the library and one downloaded from an OPDS catalog opens; on the
+  device (after step 9), the same over Wi-Fi, with the radio off when
+  idle.
+
+## From CrossPoint and CrossInk (December 2026 review)
+
+What the two C++ firmwares for these readers
+([CrossPoint](https://github.com/crosspoint-reader/crosspoint-reader),
+[CrossInk](https://github.com/uxjulia/CrossInk), a CrossPoint fork) have
+that we don't, from their READMEs, user guides and sources (not run).
+Ideas only, not a baseline. Steps 16-24 are planned; the backlog is kept
+for reference.
+
+### 16. Firmware updates without a cable
+Some units ship with USB flashing locked, and a cable is a chore anyway.
+- From the card: a `firmware.bin` in the card's root is offered on boot
+  (checked, written to the other OTA slot, booted, the file renamed).
+- Over Wi-Fi (step 15): check our GitHub releases, download, the same.
+- Two app slots and a rollback: a new image that doesn't reach the library
+  boots the old one again. Needs the partition table sorted out in step 8.
+- **Done when:** on the device (after step 9), an update from the card and
+  one over Wi-Fi both install, and a broken image rolls back.
+
+### 17. Highlights and clippings
+- Select text: a long press on a word (step 12) and drag handles, or
+  buttons to grow the selection. Save it as a highlight, drawn on the page
+  (underline or gray), and look it up (step 13).
+- A list per book in the menu, which jumps to each; a note on one, typed
+  on the on-screen keyboard (step 15).
+- Kept in `.inkfall/<book>.clips` by position (as bookmarks are, so they
+  survive a text size change), and exported as text for the PC.
+- **Done when:** highlights survive a restart and a change of text size,
+  and the list jumps to each.
+
+### 18. Reading statistics and finished books (plugins)
+The first of our own features built as plugins (step 14).
+- Statistics: sessions, time read, pages turned, pages a minute, by day
+  and by book; books finished. Optional as a sleep screen.
+- Finished books: a prompt near the end (about 99%) and a "Mark as
+  finished" menu item; finished books get a tab or filter in the library,
+  and optionally move to a folder.
+- **Done when:** both run as plugins, and statistics match a scripted
+  reading session in the simulator.
+
+### 19. Library: search, sorting, folders
+- Search by title and author (an on-screen keyboard, step 15).
+- Sort by title, author, recently opened, recently added; a cover grid as
+  well as the list.
+- Folders on the card as a browser, or as collections (the Collections
+  screen, step 14).
+- Should stay fast with 1000+ books: the metadata cache already avoids
+  opening books at boot (11a).
+
+### 20. Orientation, night mode, auto page turn
+- Reading in landscape (both ways) and upside down: the page box changes,
+  so it is a layout setting (the fingerprint changes and books recount);
+  buttons follow the orientation, optionally (step 12).
+- Night mode: white on black, the framebuffer inverted at refresh.
+- Auto page turn every 5-120 seconds, stopped by any input.
+
+### 21. Text overrides and the book's own fonts
+- Settings: the book's styles on or off; force alignment (justified,
+  left); extra space between paragraphs; force indents (books that come
+  out as one wall of text); hyphenation on or off.
+- Fonts embedded in the book: off, all but the body font, or all. Needs
+  outline fonts drawn at runtime (fontdue, already in the tree), measured
+  on the device.
+
+### 22. Fonts from the card
+Today a font must be built on the PC (`inkfall-fontgen`). Let a TTF/OTF
+dropped in `fonts/` be used: converted on the device to `.ifnt` once (slow,
+in the background, with progress) or drawn as outlines. Choosing the UI
+font too.
+
+### 23. KOReader position sync
+Sync the reading position with KOReader's sync server (or a self-hosted
+one) over Wi-Fi: same book on a phone or another reader. Its API is
+public and simple (document hash, progress). On opening and leaving a
+book, and on sleep.
+
+### 24. Bluetooth page-turner remotes
+The S3 has BLE: pair a page-turner remote (they act as keyboards: HID
+over GATT) and map its short and long presses to actions (step 12).
+Memory for the BLE stack in internal SRAM is the open question.
+
+### Backlog (reference only, not planned)
+- Reading aids: Focus Reading (word starts in bold), guide dots, a reading
+  ruler (CrossInk).
+- Tables laid out as tables (we only handle code listings in tables).
+- Strikethrough, `<hr>`, "redaction" styling: check what we do today.
+- Scripts beyond Latin: right-to-left, complex shaping, CJK line breaking
+  and ruby; hyphenation for more languages.
+- Images: GIF (first frame), and alt text instead of images, or none.
+- Formats: Xteink's XTC/XTCH (pre-rendered pages), BMP files.
+- DRM: Readium LCP (CrossPoint unlocks it through its own service, with a
+  key only its official builds carry).
+- Dictionary: suggestions when a word isn't found.
+- Wi-Fi extras: hotspot mode (no network to join), WebDAV, Calibre's
+  wireless device connection, settings from a browser, an EPUB optimizer
+  (shrinks images before upload), QR codes for the address.
+- Sleep screen: custom images, a pinned favourite, transparent overlays,
+  "quick resume".
+- Themes, and UI languages (CrossPoint has 34; our wording is English, in
+  `screens.lua`).
+- Screenshots; a crash screen with recovery; clearing caches from the
+  device.
+- Device-to-device sync of position and statistics (CrossInk).
+- USB drive mode (the card as USB storage; the open question below).
+- Clock: time zone setting (NTP is in step 15).
+- Auto-sleep time as a setting (step 10).
 
 ## Decisions
 
@@ -857,4 +1002,5 @@ hardware yet (QEMU doesn't model timing).
 - Dictionaries (step 13): which free dictionaries to recommend, and whether
   to support any format besides StarDict (Kindle MOBI dictionaries,
   plain-text lists).
-- Getting books onto the card: USB through the pogo dongle, or Wi-Fi upload?
+- Getting books onto the card: Wi-Fi upload first (step 15); USB through
+  the pogo dongle too?
