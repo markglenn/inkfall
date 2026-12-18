@@ -669,6 +669,126 @@ competing with page turns on core 0. Moving it to core 1 is the plan in
 - Not worth chasing: page draw (~1.8 ms here), progress saving (already
   batched), image decoding (streamed), layout memory (already 8 -> 4 MB).
 
+## Features to add (not started)
+
+New features rather than polish. All of them can be built and checked in
+the simulator and QEMU, so they can go before steps 8-10. Controls come
+first, because the other two need what it builds: an action layer, a long
+press and a home for new settings.
+
+### 12. Controls: the Home button and customization
+Today each screen matches raw events (`Prev`, `Next`, `Power`, `Home`,
+taps, swipes) itself, about 40 places for `Event::Home` alone, so any
+remapping would touch every screen. Home works in the simulator (key H)
+and QEMU, but on the device it comes from the GT911's key bit (status
+register 0x814E bit 4, `docs/hardware-x4pro.md`), which waits for the touch
+driver in step 8.
+- An action layer: input maps to actions (`NextPage`, `PrevPage`, `Menu`,
+  `Library`, `Back`, `QuickMenu`, `Bookmark`, `Refresh`, `Sleep`,
+  `LookUp`, …) through one table per context (reading, menus, lists).
+  Screens handle actions, not keys. This is mostly a refactor, checked by
+  the existing app tests.
+- Home: decide what it means everywhere. Proposal: one level back (reader
+  → library, menu → page) on a short press, and the library from anywhere
+  on a long press. The runner times presses, so `Event` gains a held form
+  (`Hold(Button)`), for Power too.
+- Settings > Controls:
+  - Swap Prev/Next, for the left hand or the device turned round.
+  - What Power does while reading: the menu (today) or next page.
+  - What Home does, short and held.
+  - Tap zones for turning pages: left/right halves, or back on the left
+    third and forward everywhere else (today: the sides, with the centre
+    for the menu).
+  - Swipe left/right to turn pages: on or off.
+  - What a long press on the page does: look up a word (step 13),
+    bookmark, or nothing.
+  Saved in `.inkfall/settings` like the rest.
+- A long-press touch event (`Event::Hold { x, y }`), from the runner,
+  needed by step 13.
+- **Done when:** every screen acts on actions, each setting above changes
+  behaviour in the simulator, and Home works the same way on every screen.
+
+### 13. Dictionary
+Look up a word on the page without leaving the book.
+- Format: StarDict (`.ifo`, `.idx`, `.dict` or dictzip `.dict.dz`), which
+  many free dictionaries are published in (Wiktionary-derived, WordNet,
+  GCIDE). Dictionaries go in `dictionaries/` on the card, picked per book
+  language, with a choice in settings when there are several.
+- Never load a whole dictionary: `.idx` files run to megabytes. Build a
+  small sparse index once (every Nth headword and its offset, cached in
+  `.inkfall/`), then binary search on the card. dictzip has a chunk table,
+  so one chunk is inflated (`miniz_oxide`, already in the tree).
+- Choosing the word: a long press (step 12) hit-tests the page's pieces,
+  as `link_at` does for links. The word is shown inverted while its entry
+  is looked up.
+- Matching: exact first, then lowercase, then simple English endings
+  (-s, -es, -ed, -ing, -ly, doubled consonants), then the words around it
+  for compounds. Hyphenated words are joined back first.
+- Showing: a sheet over the bottom of the page, as footnotes are, with the
+  headword, the definition and a scroll if it's long. Definitions are often
+  HTML: reuse the EPUB parser and typesetter. Tapping another word in the
+  definition looks that up.
+- Later: a history of looked-up words per book (for review), and selecting
+  several words.
+- **Done when:** a long press on a word in the simulator shows its entry
+  from a StarDict dictionary on the card, within a few tens of ms here, in
+  a few KB of heap beyond the definition itself.
+
+### 14. Plugins in Lua
+Screens are already Lua (`ui/screens.lua`, which can be replaced from the
+card). Plugins go further: separate scripts that add to the app without
+replacing it.
+- Layout: `plugins/<name>/plugin.lua` on the card, which returns a table
+  with its name, version and the plugin API version it was written for. A
+  plugin for another API version is listed as unusable, not run.
+- What a plugin can do, first version:
+  - Hooks: book opened or closed, page turned, sleep and wake, a timer.
+    None of them run while a page is being drawn.
+  - Add items to the in-book menu, the quick menu and Settings, and open
+    screens of its own, built from the same nodes as the built-in screens.
+  - Bind actions from step 12, or add new ones that can be mapped to
+    buttons.
+  - Read (not change) the book's metadata, position, page number,
+    chapter, the page's text, and the time and battery.
+  - Keep data in `.inkfall/plugins/<name>/` (key-value, written
+    atomically).
+- One Lua runtime for everything: the screens and every plugin share it.
+  Plugins aren't protected from each other (not a goal), so they can call
+  each other and the screens directly, and the runtime and libraries load
+  once. Each plugin still gets its own environment table (`_ENV`), so
+  their globals don't collide by accident.
+- The runtime is limited instead, by what it is given: only the safe
+  libraries (as today; no `io`, `os`, `debug`, no loading bytecode), no
+  file access except through the API (a plugin's own data folder, and the
+  books read-only through the reader), and no hardware: light, sleep and
+  refresh are requests the app may refuse. Anything not in the API can't
+  be done.
+- Robustness, not security: an error in a hook disables that plugin and
+  shows why; an instruction-count hook stops a call that runs too long
+  (we know which plugin was called); the whole runtime has a memory
+  budget, and running out is a Lua error the app recovers from. Settings
+  > Plugins turns each one on or off.
+- Examples to build alongside it, to test the API: reading statistics
+  (time per book, pages per day), a clock or a quote on the sleep screen,
+  and a word list from dictionary lookups (step 13).
+- Later: plugins that draw on the page or footer, and maybe a front end
+  for the dictionary written as a plugin.
+- Our own features as plugins, once the API has settled: anything that
+  only reads data, adds menu items or screens and reacts to events, and
+  that someone might want off or different. Building them on the API is
+  what proves it. In order: the sleep screen's content and reading
+  statistics (with time left), then Collections and Discover (written as
+  plugins from the start), then the library tabs, then perhaps what the
+  quick and in-book menus hold. The dictionary's sheet and word list too
+  (step 13; the lookup stays in Rust).
+- Stays in Rust: parsing, layout, drawing, page counting and caches,
+  image decoding, dictionary search, saved state (atomic writes), the
+  action table's engine (step 12), power, light and drivers. Nothing in
+  Lua runs while a page is drawn, except the footer, as today.
+- **Done when:** two example plugins run in the simulator and in QEMU, a
+  broken or greedy plugin is stopped and reported without harming
+  reading, and the API is documented in `docs/plugins.md`.
+
 ## Decisions
 
 - **Rust, `no_std` core**, shared by the simulator and firmware. The firmware
@@ -730,5 +850,11 @@ hardware yet (QEMU doesn't model timing).
 - Grayscale refresh on each controller variant: how many passes, how long, and whether it ghosts.
 - Rotation direction of the framebuffer (`display.rs` `to_native`): unverified.
 - What the library tabs should become (placeholders for now).
-- Beyond screens, what else should scripts do (plugins, input handling)?
+- Plugins (step 14): how much of the book should the API expose? The
+  page's text only, or the whole book? Can they draw on the reading page?
+- Home button (step 12): is a short press back and a long press the
+  library the right split, or should Home always go to the library?
+- Dictionaries (step 13): which free dictionaries to recommend, and whether
+  to support any format besides StarDict (Kindle MOBI dictionaries,
+  plain-text lists).
 - Getting books onto the card: USB through the pogo dongle, or Wi-Fi upload?
