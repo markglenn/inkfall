@@ -20,7 +20,7 @@ use crate::{
     hyphen::Hyphenator,
     input::Event,
     library::{self, BookInfo, Kind},
-    image::Gray,
+    image::{Bitmap, Depth, Gray},
     reader::{self, EpubReader, PageBox, PageCounts, PageHint, Position},
     settings::{Frontlight, Setting, Settings},
     storage::Storage,
@@ -566,6 +566,9 @@ pub struct App<S: Storage> {
     sleep_cover: Option<Gray>,
     /// The image viewer's picture, while it's open.
     picture: Option<Gray>,
+    /// The detail page's large cover (book, depth, cover if it has one),
+    /// loaded while that page shows and dropped when it doesn't.
+    detail_cover: Option<(usize, Depth, Option<Bitmap>)>,
     /// The open EPUB's bookmarks, in reading order.
     marks: Vec<Bookmark>,
     /// Where a followed link was (book, place), to go back to.
@@ -574,8 +577,8 @@ pub struct App<S: Storage> {
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
-        let books = library::scan(&mut storage);
         let settings = storage.read_cache(Settings::FILE).map(|d| Settings::decode(&d)).unwrap_or_default();
+        let books = library::scan(&mut storage, settings.image_depth());
         let layout = layout_fingerprint(&fonts, &page_box(&settings));
         // Book text is most of what's drawn: its glyphs get the fast memory.
         for f in [Some(&fonts.reader), fonts.reader_bold.as_ref(), fonts.reader_italic.as_ref(), fonts.reader_bold_italic.as_ref()].into_iter().flatten() {
@@ -626,6 +629,7 @@ impl<S: Storage> App<S> {
             recent,
             sleep_cover: None,
             picture: None,
+            detail_cover: None,
             marks: Vec::new(),
             link_back: None,
         }
@@ -857,6 +861,30 @@ impl<S: Storage> App<S> {
 
     /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
+        let refresh = self.apply(ev);
+        self.load_detail_cover();
+        refresh
+    }
+
+    /// Have the large cover loaded if the detail page shows (also under the
+    /// quick menu), at the depth images are drawn in; else none.
+    fn load_detail_cover(&mut self) {
+        let screen = match &self.screen {
+            Screen::Quick { back, .. } => &**back,
+            s => s,
+        };
+        let want = match screen {
+            Screen::Detail { book, .. } => Some((*book, self.settings.image_depth())),
+            _ => None,
+        };
+        if self.detail_cover.as_ref().map(|&(b, d, _)| (b, d)) == want {
+            return;
+        }
+        self.detail_cover = None; // drop the old one first
+        self.detail_cover = want.map(|(b, d)| (b, d, library::cover(&mut self.storage, &self.books[b], d)));
+    }
+
+    fn apply(&mut self, ev: Event) -> Option<RefreshMode> {
         if ev == Event::Sleep {
             return self.sleep();
         }
@@ -1761,6 +1789,9 @@ impl<S: Storage> App<S> {
             self.storage.write_cache(Settings::FILE, &self.settings.encode());
             self.ahead = None; // drawn with the old settings
         }
+        if self.settings.image_depth() != before.image_depth() {
+            library::set_depth(&mut self.storage, &mut self.books, self.settings.image_depth());
+        }
         let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
         let changed = layout != self.layout;
         if changed {
@@ -1948,7 +1979,13 @@ impl<S: Storage> App<S> {
     }
 
     fn ctx(&self) -> Ctx<'_> {
-        Ctx { fonts: &self.fonts, books: &self.books, full_cover: self.sleep_cover.as_ref().or(self.picture.as_ref()), images: self.settings.image_depth() }
+        Ctx {
+            fonts: &self.fonts,
+            books: &self.books,
+            full_cover: self.sleep_cover.as_ref().or(self.picture.as_ref()),
+            large_cover: self.detail_cover.as_ref().and_then(|(b, _, c)| Some((*b, c.as_ref()?))),
+            images: self.settings.image_depth(),
+        }
     }
 
     /// The script's tree for `name`, laid out on the whole screen. Screens
@@ -2308,7 +2345,7 @@ fn draw_error(fb: &mut Framebuffer, fonts: &Fonts, msg: &str) {
         t.wrap = true;
     }
     root.children.push(body);
-    let ctx = Ctx { fonts, books: &[], full_cover: None, images: Default::default() };
+    let ctx = Ctx { fonts, books: &[], full_cover: None, large_cover: None, images: Default::default() };
     root.layout(&ctx, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
     root.draw(fb, &ctx);
 }
@@ -2388,9 +2425,14 @@ mod tests {
 
     /// Books in memory, and an `.inkfall/` folder shared between apps (a
     /// restart is a new app on the same card).
-    struct Mem(Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>);
+    /// With `stamped`, books have stamps, so caches built from them are
+    /// kept and read back.
+    struct Mem(Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>, bool);
     fn mem(books: Vec<(String, Vec<u8>)>) -> Mem {
-        Mem(books, Default::default())
+        Mem(books, Default::default(), false)
+    }
+    fn stamped(books: Vec<(String, Vec<u8>)>) -> Mem {
+        Mem(books, Default::default(), true)
     }
     impl Storage for Mem {
         type File = Vec<u8>;
@@ -2402,6 +2444,9 @@ mod tests {
         }
         fn open(&mut self, name: &str) -> Option<Vec<u8>> {
             self.read(name)
+        }
+        fn stamp(&mut self, name: &str) -> Option<u64> {
+            self.2.then(|| self.read(name).map(|b| cache::Hash::default().bytes(&b).0)).flatten()
         }
         fn read_cache(&mut self, key: &str) -> Option<Vec<u8>> {
             self.1.borrow().get(key).cloned()
@@ -2514,7 +2559,7 @@ mod tests {
     /// A restart: a new app on the same card.
     fn restart(a: App<Mem>) -> App<Mem> {
         let s = a.storage;
-        App::new(Mem(s.0, s.1), fonts())
+        App::new(Mem(s.0, s.1, s.2), fonts())
     }
 
     #[test]
@@ -3302,6 +3347,61 @@ mod tests {
         a.handle(Event::Tap { x: 30, y: 15 });
         assert_eq!(reader_of(&a).position(), start, "back");
         assert!(a.link_back.is_none());
+    }
+
+    /// A book with a gray gradient cover (so grayscale dithering uses the
+    /// in-between levels).
+    fn epub_with_cover() -> Vec<u8> {
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Covered</dc:title><meta name="cover" content="cv"/></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/><item id="cv" href="cover.png" media-type="image/png"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+        let chapter = br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Text.</p></body></html>"#;
+        stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("c.xhtml", chapter), ("cover.png", &gray_png(400, 600))])
+    }
+
+    /// Covers are cached dithered: the thumbnail stays in memory at the
+    /// depth images are drawn in, and the large cover is read from its own
+    /// file only while the detail page shows. Changing the Images setting
+    /// swaps the thumbnails without reading the book again.
+    #[test]
+    fn covers_are_cached_dithered_and_the_large_one_loaded_only_for_its_page() {
+        use crate::image::Depth;
+        let depth = |b: &Bitmap| if b.planes().1.is_empty() { Depth::Bw } else { Depth::Gray };
+        let mut a = App::new(stamped(vec![("f.epub".to_owned(), epub_with_cover())]), fonts());
+        let file = a.books[0].file.clone();
+        let thumb = a.books[0].thumb.clone().expect("a thumbnail");
+        assert_eq!((thumb.width, thumb.height, depth(&thumb)), (64, 96, Depth::Bw));
+        assert!(a.storage.read_cache(&cache::key(&file, "cover")).is_some(), "the large cover cached with the info");
+        assert!(a.detail_cover.is_none(), "not loaded for the library");
+
+        a.handle(Event::Power);
+        assert!(matches!(a.screen, Screen::Detail { .. }));
+        let large = a.detail_cover.as_ref().and_then(|(_, _, c)| c.clone()).expect("the large cover loaded");
+        assert_eq!((large.width, large.height, depth(&large)), (240, 360, Depth::Bw));
+        a.handle(Event::Home);
+        assert!(a.detail_cover.is_none(), "dropped on leaving its page");
+
+        // Grayscale, from the library's settings: thumbnails swap at once.
+        let tree = a.current_tree().unwrap();
+        let at = find_tap(&tree, "nav:settings").expect("a Settings button");
+        a.handle(Event::Tap { x: at.0, y: at.1 });
+        let selected = Setting::TEXT.iter().position(|&s| s == Setting::Images).unwrap();
+        let tree = a.screen_tree("settings", a.settings_state(selected, false)).unwrap();
+        let at = find_tap(&tree, "set:images:+1").expect("an Images stepper");
+        a.handle(Event::Tap { x: at.0, y: at.1 });
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { .. }));
+        let gray_thumb = a.books[0].thumb.clone().unwrap();
+        assert_eq!(depth(&gray_thumb), Depth::Gray);
+        a.handle(Event::Power);
+        assert!(a.detail_cover.as_ref().and_then(|(_, _, c)| c.as_ref()).is_some_and(|c| depth(c) == Depth::Gray));
+
+        // After a restart, from the caches; a missing .cover file is made again.
+        let mut a = restart(a);
+        assert_eq!(a.books[0].thumb.as_ref(), Some(&gray_thumb));
+        let cover_file = a.storage.1.borrow_mut().remove(&cache::key(&file, "cover")).unwrap();
+        a.handle(Event::Power);
+        assert!(a.detail_cover.as_ref().and_then(|(_, _, c)| c.as_ref()).is_some_and(|c| depth(c) == Depth::Gray));
+        assert_eq!(a.storage.read_cache(&cache::key(&file, "cover")), Some(cover_file), "written again, the same");
     }
 
     /// The Images setting, changed from inside a book, redraws the page's

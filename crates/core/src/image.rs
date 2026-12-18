@@ -772,6 +772,19 @@ impl Bitmap {
         Self { width, height, ink: vec![0; n], odd: if depth == Depth::Gray { vec![0; n] } else { Vec::new() } }
     }
 
+    /// The black/white and gray planes, for saving; [`Self::from_planes`]
+    /// reads them back. The gray plane is empty for a [`Depth::Bw`] image.
+    pub fn planes(&self) -> (&[u8], &[u8]) {
+        (&self.ink, &self.odd)
+    }
+
+    /// An image from saved [`planes`](Self::planes); `None` if they aren't
+    /// the size `width` x `height` needs.
+    pub fn from_planes(width: u32, height: u32, ink: Vec<u8>, odd: Vec<u8>) -> Option<Self> {
+        let n = (width as usize * height as usize).div_ceil(8);
+        (ink.len() == n && (odd.is_empty() || odd.len() == n)).then_some(Self { width, height, ink, odd })
+    }
+
     /// Set ink level `level` (0..=3); without a gray plane it rounds to 0 or 3.
     fn set(&mut self, x: u32, y: u32, level: u8) {
         let i = (y * self.width + x) as usize;

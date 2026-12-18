@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/epub", "crates/fontgen", "crates/lua", "crates/sim"]
+# A bare `cargo run` at the root starts the simulator. Use --workspace for
+# build/test/clippy across every crate.
+default-members = ["crates/sim"]
 exclude = ["firmware", "vendor"]
 # firmware/ is deliberately NOT a member: it builds for xtensa-esp32s3-none-elf
 # with the Espressif toolchain (espup), while this workspace builds on stock Rust.

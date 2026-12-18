@@ -1,5 +1,6 @@
 //! Small binary records for the files in `.inkfall/`: book metadata with
-//! covers (so the library starts without decoding JPEGs), page counts per
+//! thumbnails, and large covers (so the library starts without decoding
+//! JPEGs), page counts per
 //! document (so page numbers are exact without laying out the whole book),
 //! and where each book was left.
 //!
@@ -11,7 +12,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::{
-    image::Gray,
+    image::Bitmap,
     reader::{PageCounts, PageHint},
 };
 
@@ -68,13 +69,15 @@ impl Writer {
             None => self.0.push(0),
         }
     }
-    pub fn opt_gray(&mut self, g: Option<&Gray>) {
-        match g {
-            Some(g) => {
+    pub fn opt_bitmap(&mut self, b: Option<&Bitmap>) {
+        match b {
+            Some(b) => {
                 self.0.push(1);
-                self.u32(g.width);
-                self.u32(g.height);
-                self.bytes(&g.pixels);
+                self.u32(b.width);
+                self.u32(b.height);
+                let (ink, gray) = b.planes();
+                self.bytes(ink);
+                self.bytes(gray);
             }
             None => self.0.push(0),
         }
@@ -138,13 +141,13 @@ impl<'a> Reader<'a> {
             _ => Some(Some(self.str()?)),
         }
     }
-    pub fn opt_gray(&mut self) -> Option<Option<Gray>> {
+    pub fn opt_bitmap(&mut self) -> Option<Option<Bitmap>> {
         match self.byte()? {
             0 => Some(None),
             _ => {
                 let (width, height) = (self.u32()?, self.u32()?);
-                let pixels = self.bytes()?.to_vec();
-                (pixels.len() == width as usize * height as usize).then_some(Some(Gray { width, height, pixels }))
+                let (ink, gray) = (self.bytes()?.to_vec(), self.bytes()?.to_vec());
+                Some(Some(Bitmap::from_planes(width, height, ink, gray)?))
             }
         }
     }

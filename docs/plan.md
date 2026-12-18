@@ -554,7 +554,7 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 ### 9. First flash
 - Run `backup-stock.sh`, verify the 16 MiB image and its checksum.
 - Flash; fix rotation, touch axes and refresh timing on real hardware.
-- Verify the grayscale pass on the real panel (text falls back to crisp 1-bit if not).
+- Grayscale refresh comes later (step 10b): first flash runs 1-bit only.
 
 ### 10. Power
 - Light sleep whenever idle: with the loop in step 8 waiting on interrupts,
@@ -564,29 +564,53 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - Measure and tune battery life: current while idle on a page, per turn,
   and asleep.
 
+### 10b. Grayscale refresh
+Text (2-bit `.ifnt` glyphs) and images (the Images setting) already draw in
+the panel's four levels, but nothing shows them yet: `RefreshMode` has only
+`Full` and `Fast`, and only the QEMU panel reads `Framebuffer::gray_plane`.
+Waits for a real panel, since the waveforms can't be checked anywhere else.
+- A `RefreshMode::Gray` per controller (SSD1677, UC8179, UC8279): load the
+  gray plane, run the 4-level waveform, measure its time and ghosting
+  (see "Open questions"). The simulator shows the grays on a gray refresh.
+- One setting for when to pay for it, covering text and images together:
+  never (1-bit only, today's look), on full refreshes only, or every page
+  turn (smoothest, slowest). Not a per-font bit depth: glyph edges are
+  coverage rounded to the nearest gray, which is already right.
+- After a gray refresh, a fast refresh must not leave gray edges behind as
+  ghosts: check whether the next fast refresh needs to clear them first.
+- **Done when:** soft text edges and gray images are visible on the panel,
+  and fast page turns stay crisp.
+
 ### 11. Optimization pass (from a December 2026 review)
-What's left after steps 4, 7 and 7b, biggest first. Device times are the
+What's left after steps 4, 7 and 7b, biggest first (11a done). Device times are the
 20-50x estimate, not measurements; there was no profiler, so 11b comes from
 reading the code. 11a and 11b can be checked in the simulator, so they need
 not wait for steps 8-10.
 
-#### 11a. Covers: 1-bit on the card, only thumbnails in RAM (important)
-`library::scan` reads every book's `.meta` at boot and keeps its covers in
-`BookInfo` for good (`library.rs`, `encode`/`decode`): a 240x360 8-bit cover
-(86 KB) and a 68x96 thumbnail (6.5 KB), about 93 KB a book. 100 books need
-about 9 MB, more than the 8 MB of PSRAM, so a real library would run out of
-memory before a book opens, and boot would read ~9 MB from the card.
-- Covers are only ever drawn dithered (`g.dither()` in `ui/mod.rs`), so
-  cache the dithered 1-bit `Bitmap`: ~11 KB a cover, ~0.8 KB a thumbnail.
-- Keep only thumbnails resident; put the large cover in its own file, read
-  when the detail page opens and dropped on leaving it. 100 books then hold
-  ~80 KB.
-- The detail page no longer re-dithers its cover on every redraw (each
-  focus move dithers 86K pixels and allocates 172 KB today).
-- Bump the cache version (old `.meta` files are rebuilt). The sleep
-  screen's full-size cover (`sleep_cover`) is separate and unchanged.
-- **Done when:** heap after the library scales with thumbnails only
-  (measure with 100+ books); screens are pixel-identical.
+#### 11a. Covers: dithered on the card, only thumbnails in RAM (done)
+`library::scan` read every book's `.meta` at boot and kept its covers in
+`BookInfo` for good: a 240x360 8-bit cover (86 KB) and a 68x96 thumbnail
+(6.5 KB), about 88 KB a book. 100 books needed about 9 MB, more than the
+8 MB of PSRAM, and boot read all of it from the card. Now:
+- Covers are cached already dithered, at both image depths (the Images
+  setting), so drawing one is a copy. `.meta` (now `IKM2`; old `IKMD`
+  records are read again from the book, once) holds the thumbnail in black
+  and white and in grayscale; only the depth in use stays in `BookInfo`.
+- The large cover has its own `.cover` file (both depths, ~33 KB), read
+  when the detail page shows (also under the quick menu), dropped on
+  leaving it, and made again from the book if it's missing.
+- Changing the Images setting swaps every thumbnail from the `.meta` files
+  on leaving Settings, without opening the books.
+- The detail page no longer re-dithers its cover on every redraw.
+- The page counts' cache version is unchanged, so nothing is recounted.
+- The sleep screen's full-size cover (`sleep_cover`) is separate and unchanged.
+- `bookcheck` scans the whole folder as one library first and reports what
+  it holds and what boot reads. 120 books: 10.26 MB held and 10.24 MB read
+  at boot before; now 0.11 MB in black and white (1.0 KB a book), 0.20 MB
+  in grayscale (1.7 KB), 0.26 MB read at boot. The first, cold scan is
+  slower (746 -> 1021 ms here: four dithers a book), once per book.
+- Library, detail and sleep screens are pixel-identical at both depths,
+  on the first scan and from the caches.
 
 #### 11b. Lay out any page alone, not just on resume
 Forward turns are laid out ahead, but a turn back into the previous
