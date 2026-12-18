@@ -648,8 +648,10 @@ about 0.5-1.4 s on the device.
   opening the zip entry and parsing the chapter, as on resume, plus the
   page's images. Parsing only the blocks needed would be the next step,
   if the device shows it matters.
-- Still to check: the 27 stress books (`INKFALL_BOOKS=$PWD/testbooks`;
-  the variable needs an absolute path, as tests run in `crates/core`).
+- The 27 stress books (`INKFALL_BOOKS=$PWD/testbooks`; the variable
+  needs an absolute path, as tests run in `crates/core`): 236,257 jumps,
+  every one of 77,343 pages laid out alone and matching (48 minutes in
+  release).
 
 #### 11c. Counting on core 1
 Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, now
