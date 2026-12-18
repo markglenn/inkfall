@@ -205,7 +205,35 @@ pub fn read_pages(data: &[u8], stamp: u64, layout: u64) -> Option<PageCounts> {
         (0..n.min(100_000)).map(|_| r.u32()).collect()
     };
     let (docs, entries) = (list()?, list()?);
-    r.done().then_some(PageCounts { docs, entries })
+    r.done().then_some(PageCounts { docs, entries, starts: Vec::new() })
+}
+
+/// Where every page starts (see [`PageCounts::starts`]), for one layout:
+/// apart from the counts, which every book keeps, as only the open book
+/// needs these.
+pub fn write_starts(stamp: u64, layout: u64, starts: &[(u32, u32)]) -> Vec<u8> {
+    let mut w = Writer::new(b"IKPS", stamp);
+    w.u64(layout);
+    w.u32(starts.len() as u32);
+    w.0.reserve(starts.len() * 8);
+    for &(block, line) in starts {
+        w.u32(block);
+        w.u32(line);
+    }
+    w.0
+}
+
+pub fn read_starts(data: &[u8], stamp: u64, layout: u64) -> Option<Vec<(u32, u32)>> {
+    let mut r = Reader::new(data, b"IKPS", stamp)?;
+    if r.u64()? != layout {
+        return None;
+    }
+    let n = r.u32()? as usize;
+    let mut out = Vec::with_capacity(n.min(data.len() / 8));
+    for _ in 0..n {
+        out.push((r.u32()?, r.u32()?));
+    }
+    r.done().then_some(out)
 }
 
 /// Where the page a book was left at lies in its document, for one layout
@@ -247,12 +275,22 @@ mod tests {
 
     #[test]
     fn pages_round_trip_and_reject_mismatches() {
-        let c = PageCounts { docs: alloc::vec![3, 0, 12], entries: alloc::vec![0, 4] };
+        let c = PageCounts { docs: alloc::vec![3, 0, 12], entries: alloc::vec![0, 4], starts: Vec::new() };
         let d = write_pages(7, 99, &c);
         assert_eq!(read_pages(&d, 7, 99), Some(c));
         assert_eq!(read_pages(&d, 8, 99), None, "book changed");
         assert_eq!(read_pages(&d, 7, 98), None, "layout changed");
         assert_eq!(read_pages(&d[..d.len() - 1], 7, 99), None, "truncated");
+    }
+
+    #[test]
+    fn starts_round_trip_and_reject_mismatches() {
+        let s = alloc::vec![(0, 0), (3, 12), (3, 40), (70_000, 2)];
+        let d = write_starts(7, 99, &s);
+        assert_eq!(read_starts(&d, 7, 99), Some(s));
+        assert_eq!(read_starts(&d, 8, 99), None, "book changed");
+        assert_eq!(read_starts(&d, 7, 98), None, "layout changed");
+        assert_eq!(read_starts(&d[..d.len() - 1], 7, 99), None, "truncated");
     }
 
     #[test]

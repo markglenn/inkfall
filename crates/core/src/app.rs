@@ -339,7 +339,7 @@ fn centre_column(x: u16) -> bool {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 8;
+const LAYOUT_VERSION: u64 = 9;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {
@@ -719,11 +719,14 @@ impl<S: Storage> App<S> {
             job.counts.add_document(&mut job.epub, &ts, page_box(&self.settings));
             return None;
         }
-        let job = self.job.take()?;
+        let mut job = self.job.take()?;
         let file = self.books[job.book].file.clone();
         if let Some(st) = job.stamp {
             self.storage.write_cache(&cache::key(&file, "pages"), &cache::write_pages(st, self.layout, &job.counts));
+            self.storage.write_cache(&cache::key(&file, "starts"), &cache::write_starts(st, self.layout, &job.counts.starts));
         }
+        // Only the reader keeps where pages start (and only if it's this book).
+        let starts = core::mem::take(&mut job.counts.starts);
         // The reader gets them even under its menu; screens showing page
         // numbers redraw.
         let shown = match &self.screen {
@@ -736,7 +739,7 @@ impl<S: Storage> App<S> {
         if let Screen::Epub { book, reader } = underneath(&mut self.screen)
             && *book == job.book
         {
-            reader.set_page_counts(job.counts.clone());
+            reader.set_page_counts(PageCounts { starts, ..job.counts.clone() });
             self.ahead = None; // its footer had no page numbers
         }
         // Go to page was choosing a percent: now it's a page.
@@ -1884,7 +1887,16 @@ impl<S: Storage> App<S> {
         self.turned_at = self.now;
         self.shown_speed = self.speed;
         match self.pages.get(&self.books[i].file) {
-            Some(c) => reader.set_page_counts(c.clone()),
+            Some(c) => {
+                let file = &self.books[i].file;
+                let starts = self
+                    .storage
+                    .stamp(file)
+                    .and_then(|st| Some((st, self.storage.read_cache(&cache::key(file, "starts"))?)))
+                    .and_then(|(st, data)| cache::read_starts(&data, st, self.layout))
+                    .unwrap_or_default();
+                reader.set_page_counts(PageCounts { starts, ..c.clone() });
+            }
             None => self.prioritize(i),
         }
         self.screen = Screen::Epub { book: i, reader: alloc::boxed::Box::new(reader) };
@@ -3151,6 +3163,47 @@ mod tests {
         assert_eq!(r.current_entry(), Some(2));
         assert_eq!(r.page_number().map(|p| p.0), all[2].page);
         assert_eq!(r.chapter_number().0, 1, "still chapter one");
+    }
+
+    /// Once counted, a jump into another chapter lays out only its page
+    /// (the rest when idle); after a restart too, from the cached starts.
+    #[test]
+    fn jumps_lay_out_their_page_alone() {
+        let mut a = reading_chapters();
+        let total = reader_of(&a).page_number().unwrap().1;
+        for run in 0..2 {
+            a.handle(Event::Power); // menu
+            tap(&mut a, "item:goto");
+            for _ in 0..4 {
+                tap(&mut a, "digit:9");
+            }
+            tap(&mut a, "go");
+            let r = reader_of(&a);
+            assert_eq!(r.page_number(), Some((total, total)), "run {run}");
+            assert!(r.partial(), "run {run}: the last chapter laid out whole");
+            while a.busy() {
+                a.tick();
+            }
+            assert!(!reader_of(&a).partial());
+            assert_eq!(reader_of(&a).page_number(), Some((total, total)));
+            // Again from the start of the book, after a restart.
+            a.handle(Event::Home);
+            a = restart(a);
+            a.handle(Event::Power); // detail
+            a.handle(Event::Power); // reading, at the last page
+            while a.busy() {
+                a.tick();
+            }
+            a.handle(Event::Power); // menu
+            tap(&mut a, "item:goto");
+            tap(&mut a, "digit:1");
+            tap(&mut a, "go");
+            assert!(reader_of(&a).partial(), "run {run}: the first chapter laid out whole");
+            assert_eq!(reader_of(&a).page_number(), Some((1, total)));
+            while a.busy() {
+                a.tick();
+            }
+        }
     }
 
     #[test]
