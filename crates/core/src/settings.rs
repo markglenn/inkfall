@@ -139,12 +139,13 @@ pub struct Settings {
     /// The frontlight is on.
     pub light: bool,
     /// Bits per pixel images are drawn in: an option of [`Setting::Images`].
+    /// Grayscale (2) unless set to black and white.
     pub image_bits: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false, image_bits: 1 }
+        Self { font_px: 24, margin: 28, leading: NORMAL_LEADING, footer: 0, full_every: 10, brightness: 40, warmth: 30, light: false, image_bits: 2 }
     }
 }
 
@@ -319,11 +320,11 @@ mod tests {
     }
 
     #[test]
-    fn image_depth_saves_and_defaults_to_black_and_white() {
+    fn image_depth_saves_and_defaults_to_grayscale() {
         let mut s = Settings::default();
-        assert_eq!(s.image_depth(), crate::image::Depth::Bw);
-        s.cycle(Setting::Images);
         assert_eq!((s.label(Setting::Images), s.image_depth()), ("Grayscale", crate::image::Depth::Gray));
+        s.cycle(Setting::Images);
+        assert_eq!((s.label(Setting::Images), s.image_depth()), ("Black & white", crate::image::Depth::Bw));
         assert_eq!(Settings::decode(&s.encode()), s);
         assert!(!Setting::Images.changes_layout(), "same size either way");
     }

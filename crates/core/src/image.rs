@@ -25,9 +25,13 @@ pub struct Gray {
     pub pixels: Vec<u8>,
 }
 
-/// [`Gray::enhanced`]: the share of pixels (numerator, denominator) let go
-/// to pure black at the dark end, and to white at the light end.
+/// [`Gray::enhanced`] and [`Gray::leveled`]: the share of pixels
+/// (numerator, denominator) let go to pure black at the dark end, and to
+/// white at the light end.
 const CLIP: (usize, usize) = (1, 100);
+/// [`Gray::leveled`]: how near black (or white) a picture's darkest (or
+/// lightest) pixels must be for them to be made black (white).
+const NEAR: i32 = 64;
 /// [`Gray::enhanced`]: how much of each pixel's difference from its
 /// neighbours' average is added back (numerator, denominator).
 const SHARPEN: (i32, i32) = (3, 4);
@@ -726,10 +730,46 @@ impl Gray {
     /// mask over each pixel's 3x3 neighbourhood, [`SHARPEN`] strong, to win
     /// back the edges shrinking softened. A flat image is left as it is.
     pub fn enhanced(&self) -> Self {
-        let n = self.pixels.len();
-        if n == 0 {
+        if self.pixels.is_empty() {
             return self.clone();
         }
+        let stretched = self.stretched(false);
+        let (w, h) = (self.width as i32, self.height as i32);
+        let at = |x: i32, y: i32| stretched[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+        let mut pixels = Vec::with_capacity(self.pixels.len());
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        sum += at(x + dx, y + dy);
+                    }
+                }
+                let p = at(x, y);
+                let detail = p - sum / 9;
+                pixels.push((p + detail * SHARPEN.0 / SHARPEN.1).clamp(0, 255) as u8);
+            }
+        }
+        Self { width: self.width, height: self.height, pixels }
+    }
+
+    /// For pictures in books: a scan's near-blacks made black and its
+    /// near-whites white, so they don't dither into speckle against the
+    /// panel's darkest and lightest grays. Unlike [`Self::enhanced`] the
+    /// levels only move at an end that's already within [`NEAR`] of black
+    /// or white: a picture meant to be pale stays pale, and nothing is
+    /// sharpened.
+    pub fn leveled(&self) -> Self {
+        let pixels = self.stretched(true).into_iter().map(|p| p as u8).collect();
+        Self { width: self.width, height: self.height, pixels }
+    }
+
+    /// The pixels with the levels stretched from the darkest [`CLIP`] (to
+    /// black) to the lightest (to white); if `near_only`, an end moves only
+    /// if it's within [`NEAR`] of black or white. Unchanged if the two are
+    /// too close (a flat image).
+    fn stretched(&self, near_only: bool) -> Vec<i32> {
+        let n = self.pixels.len();
         let mut hist = [0usize; 256];
         for &p in &self.pixels {
             hist[p as usize] += 1;
@@ -746,29 +786,20 @@ impl Gray {
             }
             if from_dark { 255 } else { 0 }
         };
-        let (lo, hi) = (level(true), level(false));
-        let stretched: Vec<i32> = if hi - lo >= 16 {
+        let (mut lo, mut hi) = (level(true), level(false));
+        if near_only {
+            if lo > NEAR {
+                lo = 0;
+            }
+            if hi < 255 - NEAR {
+                hi = 255;
+            }
+        }
+        if hi - lo >= 16 {
             self.pixels.iter().map(|&p| ((p as i32 - lo) * 255 / (hi - lo)).clamp(0, 255)).collect()
         } else {
             self.pixels.iter().map(|&p| p as i32).collect()
-        };
-        let (w, h) = (self.width as i32, self.height as i32);
-        let at = |x: i32, y: i32| stretched[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
-        let mut pixels = Vec::with_capacity(n);
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = 0;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        sum += at(x + dx, y + dy);
-                    }
-                }
-                let p = at(x, y);
-                let detail = p - sum / 9;
-                pixels.push((p + detail * SHARPEN.0 / SHARPEN.1).clamp(0, 255) as u8);
-            }
         }
-        Self { width: self.width, height: self.height, pixels }
     }
 
     /// Atkinson dithering to `depth`. It spreads only 3/4 of the error, which
@@ -950,6 +981,30 @@ mod tests {
         let e = g.enhanced();
         assert!(e.pixels[0] == 0 && e.pixels[100] == 255, "{:?}", (e.pixels[0], e.pixels[100]));
         assert!(e.pixels.windows(2).all(|w| w[0] <= w[1]), "still a ramp");
+    }
+
+    #[test]
+    fn leveled_makes_near_black_and_white_pure() {
+        // A muddy scan, 30..=220: its ends go to black and white.
+        let g = Gray { width: 191, height: 1, pixels: (30..=220).collect() };
+        let l = g.leveled();
+        assert!(l.pixels[0] == 0 && l.pixels[190] == 255, "{:?}", (l.pixels[0], l.pixels[190]));
+        assert!(l.pixels.windows(2).all(|w| w[0] <= w[1]), "still a ramp");
+    }
+
+    #[test]
+    fn leveled_leaves_pale_pictures_pale() {
+        // Light grays only (a pale drawing): nothing's darkened.
+        let g = Gray { width: 101, height: 1, pixels: (140..=240).collect() };
+        let l = g.leveled();
+        assert!(l.pixels.iter().zip(&g.pixels).all(|(a, b)| a >= b), "never darker");
+        assert!(l.pixels[0] > 128, "the darkest still a light gray: {}", l.pixels[0]);
+        assert_eq!(l.pixels[100], 255, "near white made white");
+        // Dark only (a night scene): nothing's lightened.
+        let g = Gray { width: 101, height: 1, pixels: (10..=110).collect() };
+        let l = g.leveled();
+        assert!(l.pixels.iter().zip(&g.pixels).all(|(a, b)| a <= b), "never lighter");
+        assert!(l.pixels[0] == 0 && l.pixels[100] > 96, "{:?}", (l.pixels[0], l.pixels[100]));
     }
 
     #[test]

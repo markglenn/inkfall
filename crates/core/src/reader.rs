@@ -472,7 +472,8 @@ fn note_text(ch: &Chapter, blocks: Range<usize>) -> String {
 }
 
 /// Decode the images on page `page` of `doc` that aren't decoded yet:
-/// block images at their line's size, inline ones at their box's.
+/// block images at their line's size, inline ones at their box's, with
+/// near-black and near-white made pure ([`Gray::leveled`]).
 fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox: PageBox) {
     let Some(range) = doc.pages.get(page).cloned() else { return };
     for l in &doc.lines[range] {
@@ -480,7 +481,7 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox
             && !doc.images.contains_key(&(l.block, BLOCK_IMAGE))
             && let Kind::Image(path) = &doc.chapter.blocks[l.block].kind
         {
-            let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.dither(pbox.images));
+            let bm = book.read(path).ok().and_then(|bytes| Gray::decode_resized(&bytes, w as u32, l.height.max(1) as u32)).map(|g| g.leveled().dither(pbox.images));
             // An image that won't decode is left blank (its space stays).
             doc.images.insert((l.block, BLOCK_IMAGE), (bm.unwrap_or_else(|| Bitmap::new(0, 0, Depth::Bw)), 0));
         }
@@ -496,7 +497,7 @@ fn decode_images<F: Source>(book: &mut Book<F>, doc: &mut Doc, page: usize, pbox
             let Ok(bytes) = book.read(&img.path) else { continue };
             let natural = Gray::size(&bytes).map(|s| fit(s, pbox));
             let Some(bx) = crate::typeset::inline_box(img, span_px(l.px, p.style), pbox.width, natural) else { continue };
-            let bm = Gray::decode_resized(&bytes, bx.width as u32, bx.height as u32).map(|g| g.dither(pbox.images));
+            let bm = Gray::decode_resized(&bytes, bx.width as u32, bx.height as u32).map(|g| g.leveled().dither(pbox.images));
             doc.images.insert((l.block, img.at), (bm.unwrap_or_else(|| Bitmap::new(0, 0, Depth::Bw)), bx.drop));
         }
     }

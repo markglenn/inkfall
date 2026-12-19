@@ -313,12 +313,13 @@ fn better_sideways(size: (u32, u32)) -> bool {
 }
 
 /// An image's picture for the viewer: as big as it fits (at most
-/// [`VIEWER_ZOOM`] times), turned a quarter clockwise if `sideways`.
+/// [`VIEWER_ZOOM`] times), leveled as on the page, turned a quarter
+/// clockwise if `sideways`.
 fn viewer_picture(bytes: &[u8], sideways: bool) -> Option<Gray> {
     let (sw, sh) = Gray::size(bytes)?;
     let scale = viewer_scale((sw, sh), viewer_room(sideways));
     let (w, h) = (((sw as f32 * scale) as u32).max(1), ((sh as f32 * scale) as u32).max(1));
-    let g = Gray::decode_resized(bytes, w, h)?;
+    let g = Gray::decode_resized(bytes, w, h)?.leveled();
     Some(if sideways { g.turned() } else { g })
 }
 
@@ -3321,6 +3322,7 @@ mod tests {
         use crate::image::Depth;
         let depth = |b: &Bitmap| if b.planes().1.is_empty() { Depth::Bw } else { Depth::Gray };
         let mut a = App::new(stamped(vec![("f.epub".to_owned(), epub_with_cover())]), fonts());
+        a.settings.set(Setting::Images, 1); // black and white, to see covers stay in grays
         assert_eq!(a.settings.image_depth(), Depth::Bw, "pictures in black and white…");
         let file = a.books[0].file.clone();
         let thumb = a.books[0].thumb.clone().expect("a thumbnail");
@@ -3373,7 +3375,7 @@ mod tests {
             assert_eq!(rects.len(), 2);
             rects.iter().flat_map(|r| r.points()).filter(|p| matches!(fb.level(p.x as u32, p.y as u32), 1 | 2)).count()
         };
-        assert_eq!(grays(&a), 0, "black and white by default");
+        assert!(grays(&a) > 1000, "the images in four levels by default");
         let page = reader_of(&a).position();
         let set_images = |a: &mut App<Mem>, step: &str| {
             a.handle(PULL);
@@ -3384,13 +3386,13 @@ mod tests {
             a.handle(Event::Tap { x: at.0, y: at.1 });
             a.handle(Event::Home); // back to the book
         };
-        set_images(&mut a, "+1");
-        assert_eq!(a.settings.image_depth(), crate::image::Depth::Gray);
-        assert!(grays(&a) > 1000, "the images in four levels");
-        assert_eq!(reader_of(&a).position(), page, "the same page");
-        assert!(a.storage.read_cache(Settings::FILE).is_some_and(|f| Settings::decode(&f).image_bits == 2), "saved");
         set_images(&mut a, "-1");
-        assert_eq!(grays(&a), 0, "black and white again");
+        assert_eq!(a.settings.image_depth(), crate::image::Depth::Bw);
+        assert_eq!(grays(&a), 0, "black and white");
+        assert_eq!(reader_of(&a).position(), page, "the same page");
+        assert!(a.storage.read_cache(Settings::FILE).is_some_and(|f| Settings::decode(&f).image_bits == 1), "saved");
+        set_images(&mut a, "+1");
+        assert!(grays(&a) > 1000, "the four levels again");
     }
 
     #[test]
