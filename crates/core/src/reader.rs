@@ -1603,6 +1603,13 @@ pub(crate) mod speed {
         })
     }
 
+    /// The tests' face in every style, for the tests that don't need the
+    /// card's fonts.
+    pub fn test_fonts() -> Fonts {
+        let face = || Font::from_bytes(crate::font::tests::TEST_FONT).unwrap();
+        Fonts { ui: face(), ui_bold: face(), reader: face(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None }
+    }
+
     /// The books in sdcard/, or in `INKFALL_BOOKS` (a folder) if it's set.
     pub fn sd_books() -> Vec<std::path::PathBuf> {
         let dir = std::env::var("INKFALL_BOOKS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard").into());
@@ -1800,9 +1807,7 @@ pub(crate) mod speed {
     /// in a long document, after hyphenated breaks.
     #[test]
     fn pages_opened_from_hints_match_whole_layouts() {
-        let face = || Font::from_bytes(crate::font::tests::TEST_FONT).unwrap();
-        let fonts = Fonts { ui: face(), ui_bold: face(), reader: face(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None };
-        let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
+        let f = Hyphenated(test_fonts(), crate::hyphen::Hyphenator::english());
         let n = hints_match_whole_layouts("long_book", &crate::testbooks::long_book(), &f);
         assert!(n > 100, "only {n} pages reopened");
     }
@@ -1820,40 +1825,36 @@ pub(crate) mod speed {
         }
     }
 
-    /// Jumps into another document lay out only the pages they need, from
-    /// the counted page starts, and show what a whole layout shows: Go to
-    /// page, contents entries, places (bookmarks, links, mid-block), and
-    /// turning back into the previous document. Completing lands on the
-    /// same page.
-    #[test]
-    fn jumps_lay_out_their_pages_alone_and_match_whole_layouts() {
-        let Some(fonts) = sd_fonts() else { return };
-        let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
+    /// Jumps into another document of the book `name` lay out only the
+    /// pages they need, from the counted page starts, and show what a whole
+    /// layout shows: Go to page, contents entries, places (bookmarks, links,
+    /// mid-block), and turning back into the previous document. Completing
+    /// lands on the same page.
+    fn jumps_match_whole_layouts<F: Faces>(name: &str, bytes: &[u8], f: &F) {
         let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
-        for path in sd_books() {
-            let bytes = std::fs::read(&path).unwrap();
-            let open = || Book::open(bytes.clone()).unwrap();
-            let counts = PageCounts::build(&mut open(), &f, PBOX_SPEED);
+        {
+            let open = || Book::open(bytes.to_vec()).unwrap();
+            let counts = PageCounts::build(&mut open(), f, PBOX_SPEED);
             let total = counts.total();
             assert_eq!(counts.starts.len(), total);
             // `w` lays out whole documents (no starts), `p` only the pages.
-            let mut w = EpubReader::open(open(), Position::default(), &f, PBOX_SPEED);
+            let mut w = EpubReader::open(open(), Position::default(), f, PBOX_SPEED);
             w.set_page_counts(PageCounts { starts: Vec::new(), ..counts.clone() });
-            let mut p = EpubReader::open(open(), Position::default(), &f, PBOX_SPEED);
+            let mut p = EpubReader::open(open(), Position::default(), f, PBOX_SPEED);
             p.set_page_counts(counts.clone());
             // Somewhere in another document than `spine`.
             let away = |p: &mut EpubReader<_>, spine: usize| {
                 let n = if counts.docs[..=spine].iter().all(|&d| d == 0) || counts.before(spine) > 0 { 0 } else { total - 1 };
-                p.go_to_page(n, &f);
-                p.complete(&f);
+                p.go_to_page(n, f);
+                p.complete(f);
                 assert_ne!(p.key().0, spine, "nowhere else to go");
             };
             let mut same = |p: &EpubReader<_>, w: &EpubReader<_>, what: &str| {
                 assert_eq!((p.key(), p.position()), (w.key(), w.position()), "{what}");
                 let _ = a.clear(PAPER);
                 let _ = b.clear(PAPER);
-                w.render(&mut a, &f);
-                p.render(&mut b, &f);
+                w.render(&mut a, f);
+                p.render(&mut b, f);
                 assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{what}: drawn differently");
                 assert_eq!((p.footer(), p.current_entry(), p.hint()), (w.footer(), w.current_entry(), w.hint()), "{what}");
                 assert_eq!(p.page_snippet(70), w.page_snippet(70), "{what}");
@@ -1868,46 +1869,65 @@ pub(crate) mod speed {
             let (mut jumps, mut partial) = (0, 0);
             let multi = counts.docs.iter().filter(|&&d| d > 0).count() > 1;
             if !multi {
-                continue;
+                return;
             }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
             for n in 0..total {
-                w.go_to_page(n, &f);
+                w.go_to_page(n, f);
                 let what = format!("{name} page {n}");
                 away(&mut p, w.key().0);
-                p.go_to_page(n, &f);
+                p.go_to_page(n, f);
                 partial += p.partial() as usize;
                 same(&p, &w, &format!("{what}: go to page"));
                 // Turning back into the previous document.
                 if w.page_in_document().0 == 0 && n > 0 {
-                    let mut w2 = EpubReader::open(open(), w.position(), &f, PBOX_SPEED);
+                    let mut w2 = EpubReader::open(open(), w.position(), f, PBOX_SPEED);
                     w2.set_page_counts(PageCounts { starts: Vec::new(), ..counts.clone() });
-                    assert!(w2.prev(&f) && p.prev(&f));
+                    assert!(w2.prev(f) && p.prev(f));
                     assert!(p.partial(), "{what}: back laid out whole");
                     same(&p, &w2, &format!("{what}: back"));
                 }
                 // The place it starts at, as a bookmark or link would.
                 let at = w.position();
                 away(&mut p, at.spine);
-                p.go_to(at, &f);
+                p.go_to(at, f);
                 same(&p, &w, &format!("{what}: go to {at:?}"));
-                p.complete(&f);
+                p.complete(f);
                 same(&p, &w, &format!("{what}: completed"));
                 jumps += 3;
             }
             for i in 0..p.contents_len() {
                 let what = format!("{name} entry {i}");
-                let ok = w.go_to_entry(i, &f);
+                let ok = w.go_to_entry(i, f);
                 if !ok {
                     continue;
                 }
                 away(&mut p, w.key().0);
-                assert!(p.go_to_entry(i, &f), "{what}");
+                assert!(p.go_to_entry(i, f), "{what}");
                 same(&p, &w, &what);
                 jumps += 1;
             }
             std::eprintln!("{name}: {jumps} jumps, {partial} of {total} pages laid out alone");
             assert!(partial * 10 >= total * 9, "{name}: most jumps should be partial");
+        }
+    }
+
+    /// The test face with hyphenation, through the long synthetic book.
+    #[test]
+    fn jumps_lay_out_their_pages_alone_and_match_whole_layouts() {
+        let f = Hyphenated(test_fonts(), crate::hyphen::Hyphenator::english());
+        jumps_match_whole_layouts("long_book", &crate::testbooks::long_book(), &f);
+    }
+
+    /// The same on every book on the card, in its fonts:
+    /// `cargo test -p inkfall-core -- --ignored jumps_lay_out_their_pages_alone_and_match_whole_layouts_on_the_card`.
+    #[test]
+    #[ignore]
+    fn jumps_lay_out_their_pages_alone_and_match_whole_layouts_on_the_card() {
+        let Some(fonts) = sd_fonts() else { return };
+        let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
+        for path in sd_books() {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            jumps_match_whole_layouts(&name, &std::fs::read(&path).unwrap(), &f);
         }
     }
 

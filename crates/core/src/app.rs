@@ -3117,7 +3117,7 @@ mod tests {
             // Again from the start of the book, after a restart.
             a.handle(Event::Home);
             a = restart(a);
-            a.handle(Event::Power); // detail
+            open_book(&mut a, 0); // detail
             a.handle(Event::Power); // reading, at the last page
             while a.busy() {
                 a.tick();
