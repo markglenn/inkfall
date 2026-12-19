@@ -110,7 +110,10 @@ end
 -- One filter: a word; the current one bold and underlined.
 local function filter(f, current)
   local here = f.id == current
-  return column{ tap = "tab:" .. f.id, gap = 6,
+  -- As wide as the word in bold, whichever is current, so choosing one
+  -- doesn't move the others.
+  local width = math.max(ui.measure(f.label, "ui", 22), ui.measure(f.label, "ui_bold", 22))
+  return column{ tap = "tab:" .. f.id, gap = 6, width = width,
     text{ f.label, size = 22, font = here and "ui_bold" or "ui", color = here and "ink" or "gray" },
     rule{ height = 3, fill = here and "ink" or "paper" },
   }
