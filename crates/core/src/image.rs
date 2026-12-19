@@ -25,6 +25,13 @@ pub struct Gray {
     pub pixels: Vec<u8>,
 }
 
+/// [`Gray::enhanced`]: the share of pixels (numerator, denominator) let go
+/// to pure black at the dark end, and to white at the light end.
+const CLIP: (usize, usize) = (1, 100);
+/// [`Gray::enhanced`]: how much of each pixel's difference from its
+/// neighbours' average is added back (numerator, denominator).
+const SHARPEN: (i32, i32) = (3, 4);
+
 /// Largest image dimension we'll decode. Bigger files are rejected rather than
 /// risking the heap: a 4096x4096 grayscale decode is already 16 MiB.
 const MAX_DECODE: usize = 4096;
@@ -713,6 +720,57 @@ impl Gray {
         shrink.finish()
     }
 
+    /// Made to read well small on e-paper, for covers: the levels stretched
+    /// so the darkest [`CLIP`] of the pixels go black and the lightest go
+    /// white (a pale scan gets its blacks), then sharpened with an unsharp
+    /// mask over each pixel's 3x3 neighbourhood, [`SHARPEN`] strong, to win
+    /// back the edges shrinking softened. A flat image is left as it is.
+    pub fn enhanced(&self) -> Self {
+        let n = self.pixels.len();
+        if n == 0 {
+            return self.clone();
+        }
+        let mut hist = [0usize; 256];
+        for &p in &self.pixels {
+            hist[p as usize] += 1;
+        }
+        let clip = n * CLIP.0 / CLIP.1;
+        let level = |from_dark: bool| {
+            let mut seen = 0;
+            let order: &mut dyn Iterator<Item = usize> = if from_dark { &mut (0..256) } else { &mut (0..256).rev() };
+            for v in order {
+                seen += hist[v];
+                if seen > clip {
+                    return v as i32;
+                }
+            }
+            if from_dark { 255 } else { 0 }
+        };
+        let (lo, hi) = (level(true), level(false));
+        let stretched: Vec<i32> = if hi - lo >= 16 {
+            self.pixels.iter().map(|&p| ((p as i32 - lo) * 255 / (hi - lo)).clamp(0, 255)).collect()
+        } else {
+            self.pixels.iter().map(|&p| p as i32).collect()
+        };
+        let (w, h) = (self.width as i32, self.height as i32);
+        let at = |x: i32, y: i32| stretched[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+        let mut pixels = Vec::with_capacity(n);
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        sum += at(x + dx, y + dy);
+                    }
+                }
+                let p = at(x, y);
+                let detail = p - sum / 9;
+                pixels.push((p + detail * SHARPEN.0 / SHARPEN.1).clamp(0, 255) as u8);
+            }
+        }
+        Self { width: self.width, height: self.height, pixels }
+    }
+
     /// Atkinson dithering to `depth`. It spreads only 3/4 of the error, which
     /// keeps highlights and shadows clean: well suited to e-paper. In
     /// [`Depth::Gray`] each pixel goes to the nearest of the panel's four
@@ -883,6 +941,34 @@ mod tests {
         assert!(t.pixels.iter().all(|&p| p == 128), "flat gray stays flat");
         let wide = Gray::new(400, 100, 0).fit(100, 100);
         assert_eq!((wide.width, wide.height), (100, 25));
+    }
+
+    #[test]
+    fn enhanced_stretches_levels() {
+        // A pale ramp, 100..=200, comes out from black to white.
+        let g = Gray { width: 101, height: 1, pixels: (100..=200).collect() };
+        let e = g.enhanced();
+        assert!(e.pixels[0] == 0 && e.pixels[100] == 255, "{:?}", (e.pixels[0], e.pixels[100]));
+        assert!(e.pixels.windows(2).all(|w| w[0] <= w[1]), "still a ramp");
+    }
+
+    #[test]
+    fn enhanced_leaves_flat_images_alone() {
+        for luma in [0, 90, 255] {
+            assert_eq!(Gray::new(8, 8, luma).enhanced(), Gray::new(8, 8, luma));
+        }
+    }
+
+    #[test]
+    fn enhanced_sharpens_edges() {
+        // Two grays meeting, with black and white at the ends (so the
+        // levels already span the range): each side of the edge is pushed
+        // away from the other; away from it nothing changes.
+        let row = [0u8, 100, 100, 100, 160, 160, 160, 255];
+        let g = Gray { width: 8, height: 3, pixels: row.repeat(3) };
+        let mid = &g.enhanced().pixels[8..16];
+        assert_eq!((mid[2], mid[5]), (100, 160), "{mid:?}");
+        assert!(mid[3] < 100 && mid[4] > 160, "overshoot either side of the edge: {mid:?}");
     }
 
     #[test]

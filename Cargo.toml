@@ -19,3 +19,8 @@ embedded-graphics = "0.8"
 # vendor/README.md): unpatched, decoding one cover took ~250 KB of stack.
 [patch.crates-io]
 zune-jpeg = { path = "vendor/zune-jpeg" }
+
+# Tests lay out and draw whole books: optimized, they run several times
+# faster (debug assertions and overflow checks stay on).
+[profile.test]
+opt-level = 2

@@ -29,6 +29,15 @@ impl Event {
             if y0 < 64 && y1 >= y0 + 80 && (y1 - y0) > x0.abs_diff(x1))
     }
 
+    /// A swipe mostly sideways, far enough to turn a page: `Some(true)`
+    /// right to left (onwards), `Some(false)` left to right (back).
+    pub fn swipe_pages(self) -> Option<bool> {
+        match self {
+            Event::Swipe { x0, y0, x1, y1 } if x0.abs_diff(x1) >= 60 && x0.abs_diff(x1) > y0.abs_diff(y1) => Some(x1 < x0),
+            _ => None,
+        }
+    }
+
     /// A swipe mostly upwards (it closes the quick menu).
     pub fn pushes_up(self) -> bool {
         matches!(self, Event::Swipe { x0, y0, x1, y1 }

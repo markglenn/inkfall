@@ -10,9 +10,6 @@
 
 local SIDE = 24          -- left and right margin
 local VIEWER_BAR = 64    -- the image viewer's top bar (App's VIEWER_BAR)
-local NAV_H = 104        -- bottom bar
-local ROW_H = 112        -- one book in the library list
-local LIST_TOP = 134     -- where the list starts (header, tabs and rule above)
 
 -- Battery percent and icon, for the top right corner.
 local function status(s)
@@ -47,118 +44,163 @@ local function time_left(minutes)
 end
 
 -- Library ---------------------------------------------------------------
+--
+-- The book being read leads, big: its cover, its title in the book face,
+-- how far and how long to go. Under it the shelf is a grid of covers, three
+-- across; a filter (All, Reading, Favorites) heads it as words, not tabs.
 
-local TABS = {
-  { id = "library", label = "Library" },
+local FILTERS = {
+  { id = "library", label = "All" },
   { id = "reading", label = "Reading" },
   { id = "favorites", label = "Favorites" },
 }
 
-local NAV = {
-  { icon = "book", label = "Library" },
-  { icon = "compass", label = "Discover" },
-  { icon = "folder", label = "Collections" },
-  { icon = "settings", label = "Settings", tap = "nav:settings" },
-}
+local COVER_W, COVER_H = 120, 180   -- library.rs THUMB_BOX
+local CELL_PAD = 5                  -- around each cover
+local CELL_H = COVER_H + 2 * CELL_PAD + 10   -- and the progress line under it
+local GRID_GAP = 8                  -- between rows of covers
 
--- The selected tab is white on a black pill.
-local function tab(t, current)
-  local here = t.id == current
-  local label = text{ t.label, size = 24,
-    font = here and "ui_bold" or "ui",
-    color = here and "paper" or "ink" }
-  return row{ grow = 1, justify = "center", align = "center", tap = "tab:" .. t.id,
-    here and row{ height = 44, pad = { 0, 18 }, fill = "ink", radius = 12, align = "center", label }
-      or label,
+-- A cover, or for a book without one a plain card with its title set in
+-- the book face.
+local function book_cover(b, w, h)
+  if b.has_cover then
+    return cover{ book = b.index }
+  end
+  return column{ width = w, height = h, border = 2, radius = 6, pad = { 0, 10 },
+                 justify = "center", align = "center", gap = 8,
+    text{ b.title, font = "reader_bold", size = 20, wrap = true, max_lines = 4, align = "center" },
+    b.author and text{ b.author, size = 16, color = "gray", wrap = true, max_lines = 2, align = "center" }
+      or text{ b.kind == "text" and "Plain text" or "", size = 16, color = "gray", align = "center" },
   }
 end
 
--- One book: thumbnail; title; author (or the problem) with the percent read;
--- a progress bar. The selected book is framed; others are divided by a rule.
-local function book_row(b, selected, divider, pct_col)
-  local sub = b.problem or b.author or (b.kind == "text" and "Plain text" or "Unknown author")
-  return column{ height = ROW_H, tap = "book:" .. b.index,
-    row{ height = ROW_H - 1, pad = { 3, 8, 2, 8 },
-      row{ grow = 1, border = selected and 3 or 0, radius = 12, pad = { 5, SIDE, 0, SIDE },
-           gap = 18, align = "start",
-        cover{ book = b.index, label = b.kind == "text" and "TXT" or "EPUB" },
-        column{ grow = 1, pad = { 6, 0, 0, 0 },
-          text{ b.title, font = "ui_bold", size = 28, height = 36 },
-          row{ height = 34, gap = 12,
-            text{ sub, size = 22, grow = 1 },
-            text{ b.percent and (b.percent .. "%") or "—", size = 22, width = pct_col, align = "end" },
-          },
-          row{ gap = 12,
-            progress{ done = b.percent or 0, total = 100, height = 8, grow = 1 },
-            space(pct_col),
-          },
-        },
+-- "42%  ·  1h 17m left", or the page, or just the percent.
+local function how_far(c)
+  local parts = { c.percent .. "%" }
+  if c.minutes_left then
+    parts[2] = time_left(c.minutes_left)
+  elseif c.page then
+    parts[2] = "page " .. c.page .. " of " .. c.pages
+  end
+  return table.concat(parts, "  ·  ")
+end
+
+-- The book being read, under a small label: cover on the left; to its
+-- right the title large in the book face, the author, and at the foot how far.
+local function now_reading(c)
+  local b = c.book
+  return column{ pad = { 20, SIDE, 0, SIDE }, tap = "book:" .. b.index,
+    text{ "Continue reading", size = 18, color = "gray" },
+    space(10),
+    row{ gap = 22,
+      book_cover(b, COVER_W, COVER_H),
+      column{ grow = 1, height = COVER_H,
+        text{ b.title, font = "reader_bold", size = 32, wrap = true, max_lines = 3, leading = 105 },
+        b.author and space(12),
+        b.author and text{ b.author, size = 20, color = "gray" },
+        space{ grow = 1 },
+        text{ how_far(c), font = "ui_bold", size = 20 },
+        space(10),
+        progress{ done = c.percent, total = 100, height = 6 },
       },
     },
-    divider and rule{ pad = { 0, SIDE, 0, 118 } },
   }
 end
 
-local function book_list(s)
-  local books = s.books
-  if #books == 0 then
-    local msg = "No books on the SD card."
-    if not s.no_books then
-      if s.tab == "reading" then
-        msg = "Books you've started show here."
-      elseif s.tab == "favorites" then
-        msg = "No favorites yet."
-      end
+-- One filter: a word; the current one bold and underlined.
+local function filter(f, current)
+  local here = f.id == current
+  return column{ tap = "tab:" .. f.id, gap = 6,
+    text{ f.label, size = 22, font = here and "ui_bold" or "ui", color = here and "ink" or "gray" },
+    rule{ height = 3, fill = here and "ink" or "paper" },
+  }
+end
+
+-- A shelf's cover; a line under it shows how far a started book is.
+local function shelf_cell(b)
+  return column{ width = COVER_W + 2 * CELL_PAD, pad = CELL_PAD, tap = "book:" .. b.index,
+    book_cover(b, COVER_W, COVER_H),
+    space(6),
+    b.percent and b.percent > 0
+      and progress{ done = b.percent, total = 100, height = 4 }
+      or space(4),
+  }
+end
+
+local function empty_shelf(s)
+  local msg = "No books on the card yet."
+  if not s.no_books then
+    if s.tab == "reading" then
+      msg = "Books you've started will wait here."
+    elseif s.tab == "favorites" then
+      msg = "Nothing saved as a favorite yet."
     end
-    return column{ grow = 1, pad = { 24, SIDE }, text{ msg, size = 22 } }
   end
-
-  -- Keep the selection on screen: scroll by whole pages of rows.
-  local per_page = (ui.height - NAV_H - LIST_TOP) // ROW_H
-  local first = ((s.selected or 1) - 1) // per_page * per_page + 1
-  local last = math.min(first + per_page - 1, #books)
-  local pct_col = ui.measure("100%", "ui", 22)
-  local list = { grow = 1 }
-  for i = first, last do
-    local selected = i == s.selected
-    local next_selected = i + 1 == s.selected
-    list[#list + 1] = book_row(books[i], selected, not selected and not next_selected and i < last, pct_col)
-  end
-  return column(list)
+  return column{ grow = 1, pad = { 40, SIDE }, align = "center",
+    text{ msg, font = "reader_italic", size = 24, color = "gray", wrap = true, align = "center" },
+  }
 end
 
--- The bottom bar: Library (where we are), Discover, Collections, Settings.
-local function nav()
-  local items = { grow = 1 }
-  for k, item in ipairs(NAV) do
-    local here = k == 1
-    items[#items + 1] = column{ grow = 1, align = "center", pad = { 10, 0, 0, 0 }, tap = item.tap,
-      icon{ item.icon, size = 40, filled = here },
-      space(8),
-      text{ item.label, size = 22, font = here and "ui_bold" or "ui" },
-    }
-  end
-  return column{ height = NAV_H, rule{ height = 2 }, row(items) }
+-- Covers on a page of the shelf: as many rows of three as fit under the
+-- header (and the book being read). The app asks, to turn the pages.
+-- (Header 12 + 52; the book being read 20 + label 24 + 10 + cover;
+-- the filter row 22 + 32 + 12.)
+function screens.library_page_size(s)
+  local top = 64 + (s.current and 54 + COVER_H or 0) + 66
+  local rows = math.max(1, (ui.height - top + GRID_GAP) // (CELL_H + GRID_GAP))
+  return rows * 3
 end
 
+-- No cover is selected: they're tapped. The page shown is the one holding
+-- `anchor`; Prev/Next and sideways swipes turn it.
 function screens.library(s)
-  local tabs = { height = 44, pad = { 0, SIDE } }
-  for _, t in ipairs(TABS) do
-    tabs[#tabs + 1] = tab(t, s.tab)
+  local books, current = s.books, s.current
+  local filters = { gap = 24, align = "end" }
+  for _, f in ipairs(FILTERS) do
+    filters[#filters + 1] = filter(f, s.tab)
   end
-  return column{ pad = { 16, 0, 0, 0 },
-    row{ height = 44, pad = { 0, SIDE }, align = "center",
-      text{ "Inkfall", font = "ui_bold", size = 40, self_align = "start" },
+
+  local per_page = screens.library_page_size(s)
+  local first = ((s.anchor or 1) - 1) // per_page * per_page + 1
+  local last = math.min(first + per_page - 1, #books)
+
+  local shelf
+  if #books == 0 then
+    shelf = empty_shelf(s)
+  else
+    shelf = column{ gap = GRID_GAP, pad = { 0, SIDE - CELL_PAD } }
+    for r = first, last, 3 do
+      local line = { justify = "between" }
+      for i = r, math.min(r + 2, last) do
+        line[#line + 1] = shelf_cell(books[i])
+      end
+      -- Keep a short last row on the grid.
+      for _ = #line + 1, 3 do
+        line[#line + 1] = space(COVER_W + 2 * CELL_PAD)
+      end
+      shelf[#shelf + 1] = row(line)
+    end
+  end
+
+  local where = #books > per_page
+    and (first .. "–" .. last .. " of " .. #books)
+    or (#books == 1 and "1 book" or #books .. " books")
+
+  return column{ pad = { 12, 0, 0, 0 },
+    row{ height = 52, pad = { 0, SIDE }, align = "center", gap = 18,
+      logo{ size = 52 },
       space{ grow = 1 },
-      status(s),
+      s.battery and text{ s.battery .. "%", size = 20, color = "gray" },
+      s.battery and battery{ s.battery, size = 32 },
+      row{ tap = "nav:settings", pad = { 0, 0, 0, 6 }, icon{ "settings", size = 28 } },
     },
-    space(16),
-    row(tabs),
-    space(8),
-    rule{},
-    space(5),
-    book_list(s),
-    nav(),
+    current and now_reading(current),
+    row{ pad = { 22, SIDE, 12, SIDE }, align = "end",
+      row(filters),
+      space{ grow = 1 },
+      #books > 0 and text{ where, size = 18, color = "gray", pad = { 0, 0, 9, 0 } },
+    },
+    shelf,
   }
 end
 

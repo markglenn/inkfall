@@ -20,6 +20,8 @@ pub mod settings;
 pub mod storage;
 pub mod svg;
 pub mod text;
+#[cfg(test)]
+pub(crate) mod testbooks;
 pub mod typeset;
 pub mod ui;
 

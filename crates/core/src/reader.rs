@@ -1381,18 +1381,36 @@ mod tests {
         }
     }
 
-    /// The real book, if it's in sdcard/ (the test is skipped otherwise).
-    fn moby() -> Option<Book<Vec<u8>>> {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
-        let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "epub"))?;
-        Book::open(std::fs::read(path).ok()?).ok()
+    /// [`crate::testbooks::long_book`], opened.
+    fn long() -> Book<Vec<u8>> {
+        Book::open(crate::testbooks::long_book()).unwrap()
     }
 
     const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw };
 
+    /// [`crate::testbooks::long_book`] has the cases the tests use it for,
+    /// so changing it can't quietly drop one.
+    #[test]
+    fn long_book_has_its_hard_cases() {
+        let mut b = long();
+        assert!(hyphenates(&b), "English, so hyphenated");
+        assert!(b.toc.iter().any(|t| t.depth > 0), "nested contents");
+        let entries = |b: &Book<Vec<u8>>, i: usize| b.toc.iter().filter(|t| b.spine_index(&t.path) == Some(i)).count();
+        assert!((1..b.spine_len()).any(|i| entries(&b, i) == 0), "a chapter running on into a document of no entry");
+        let chapters: Vec<_> = (0..b.spine_len()).map(|i| b.chapter(i).unwrap()).collect();
+        assert!(chapters.iter().any(|c| !c.inline_images.is_empty()), "an inline image");
+        assert!(chapters[0].inline_images.is_empty(), "not on the first page");
+        let longest = chapters.iter().flat_map(|c| &c.blocks).map(|b| b.text.len()).max().unwrap();
+        assert!(longest > 6_000, "a paragraph of several pages: {longest} bytes");
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let counts = PageCounts::build(&mut b, &f, PBOX);
+        assert!(counts.docs.iter().any(|&n| n >= 50), "a document of many pages: {:?}", counts.docs);
+        assert!((121..400).contains(&counts.total()), "{} pages", counts.total());
+    }
+
     #[test]
     fn pages_through_documents_and_back() {
-        let Some(book) = moby() else { return };
+        let book = long();
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
         let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
         let mut fb = Framebuffer::new();
@@ -1414,9 +1432,9 @@ mod tests {
 
     #[test]
     fn page_counts_match_what_the_reader_shows() {
-        let Some(book) = moby() else { return };
+        let book = long();
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
-        let mut counter = moby().unwrap();
+        let mut counter = long();
         let counts = PageCounts::build(&mut counter, &f, PBOX);
         let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
         assert_eq!(r.page_number(), None, "unknown until counts arrive");
@@ -1434,34 +1452,47 @@ mod tests {
     }
 
     /// The page within the chapter counts up by one a turn, from 1 to the
-    /// chapter's length, through whole books.
+    /// chapter's length, through the book `name` (up to `turns` pages; a
+    /// longer book is checked as far as that).
+    fn chapter_pages_count_up(name: &str, bytes: Vec<u8>, turns: usize) {
+        let f = One(Font::from_bytes(TEST_FONT).unwrap());
+        let mut counter = Book::open(bytes.clone()).unwrap();
+        let counts = PageCounts::build(&mut counter, &f, PBOX);
+        let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), &f, PBOX);
+        r.set_page_counts(counts);
+        let mut prev = r.footer();
+        let mut turned = 0;
+        while turned < turns && r.next(&f) {
+            turned += 1;
+            let now = r.footer();
+            let ((n, t), (pn, pt)) = (now.chapter_page.expect("counts are known"), prev.chapter_page.unwrap());
+            let at = || format!("{name} turn {turned}: {prev:?} -> {now:?}");
+            if now.chapter == prev.chapter {
+                assert_eq!((n, t), (pn + 1, pt), "{}", at());
+            } else {
+                assert_eq!((pn, n), (pt, 1), "chapter changed early or late: {}", at());
+            }
+            prev = now;
+        }
+        if turned < turns {
+            let (n, t) = prev.chapter_page.unwrap();
+            assert_eq!(n, t, "{name}: the book's last page");
+        }
+    }
+
+    /// Through nested contents and a chapter that runs over two documents.
     #[test]
     fn pages_in_chapter_count_up() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
-        let f = One(Font::from_bytes(TEST_FONT).unwrap());
-        let books: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "epub")).collect();
-        for path in books {
-            let bytes = std::fs::read(&path).unwrap();
-            let mut counter = Book::open(bytes.clone()).unwrap();
-            let counts = PageCounts::build(&mut counter, &f, PBOX);
-            let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), &f, PBOX);
-            r.set_page_counts(counts);
-            let mut prev = r.footer();
-            let mut turns = 0;
-            while r.next(&f) && turns < 3000 {
-                turns += 1;
-                let now = r.footer();
-                let ((n, t), (pn, pt)) = (now.chapter_page.expect("counts are known"), prev.chapter_page.unwrap());
-                let at = || format!("{} turn {turns}: {prev:?} -> {now:?}", path.display());
-                if now.chapter == prev.chapter {
-                    assert_eq!((n, t), (pn + 1, pt), "{}", at());
-                } else {
-                    assert_eq!((pn, n), (pt, 1), "chapter changed early or late: {}", at());
-                }
-                prev = now;
-            }
-            let (n, t) = prev.chapter_page.unwrap();
-            assert_eq!(n, t, "the book's last page");
+        chapter_pages_count_up("long_book", crate::testbooks::long_book(), usize::MAX);
+    }
+
+    /// The same through every book on the card (or in `INKFALL_BOOKS`):
+    /// `cargo test -p inkfall-core -- --ignored pages_in_chapter_count_up_on_the_card`.
+    #[test]
+    #[ignore]
+    fn pages_in_chapter_count_up_on_the_card() {
+        for path in speed::sd_books() {
+            chapter_pages_count_up(&path.display().to_string(), std::fs::read(&path).unwrap(), 3000);
         }
     }
 
@@ -1509,7 +1540,7 @@ mod tests {
     /// last page; at another text size, at the page holding the same text.
     #[test]
     fn resumes_inside_long_blocks_at_any_size() {
-        let Some(book) = moby() else { return };
+        let book = long();
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
         let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
         // A page that starts inside a block, with more pages starting in it.
@@ -1517,11 +1548,11 @@ mod tests {
             assert!(r.next(&f), "no page inside a long block");
         }
         let at = r.position();
-        let again = EpubReader::open(moby().unwrap(), at, &f, PBOX);
+        let again = EpubReader::open(long(), at, &f, PBOX);
         assert_eq!((again.key(), again.position()), (r.key(), at), "same page");
         // Smaller text: the page holding that byte.
         let small = PageBox { px: 18, ..PBOX };
-        let mut s = EpubReader::open(moby().unwrap(), at, &f, small);
+        let mut s = EpubReader::open(long(), at, &f, small);
         let p = s.position();
         assert!((p.spine, p.block, p.offset) <= (at.spine, at.block, at.offset), "{p:?} starts after {at:?}");
         s.next(&f);
@@ -1531,7 +1562,7 @@ mod tests {
 
     #[test]
     fn resumes_at_a_saved_position_and_counts_chapters() {
-        let Some(book) = moby() else { return };
+        let book = long();
         let f = One(Font::from_bytes(TEST_FONT).unwrap());
         let mut r = EpubReader::open(book, Position::default(), &f, PBOX);
         for _ in 0..120 {
@@ -1540,7 +1571,7 @@ mod tests {
         let (pos, pct, ch) = (r.position(), r.percent(), r.chapter_number());
         assert!(ch.0 > 0 && ch.0 <= ch.1, "{ch:?}");
         assert!((1..100).contains(&pct), "{pct}% after 120 pages");
-        let r2 = EpubReader::open(moby().unwrap(), pos, &f, PBOX);
+        let r2 = EpubReader::open(long(), pos, &f, PBOX);
         assert_eq!((r2.position(), r2.percent(), r2.chapter_number()), (pos, pct, ch));
     }
 }
@@ -1642,23 +1673,37 @@ pub(crate) mod speed {
     }
 
     /// The fast glyph path draws exactly what embedded-graphics does, on
-    /// every page of real books (all faces, sizes, code, frames).
+    /// every page of the book `name` (up to 400).
+    fn fast_drawing_matches(name: &str, bytes: Vec<u8>, fonts: &Fonts) {
+        let mut r = EpubReader::open(Book::open(bytes).unwrap(), Position::default(), fonts, PBOX_SPEED);
+        let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+        for page in 0..400 {
+            let _ = a.clear(PAPER);
+            let _ = b.clear(PAPER);
+            r.render_with(&mut a, fonts, true);
+            r.render_with(&mut b, fonts, false);
+            assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{name} page {page} differs");
+            if !r.next(fonts) {
+                break;
+            }
+        }
+    }
+
+    /// With the card's bitmap fonts (skipped without them).
     #[test]
-    fn fast_drawing_matches_reference_on_real_pages() {
+    fn fast_drawing_matches_reference() {
+        let Some(fonts) = sd_fonts() else { return };
+        fast_drawing_matches("long_book", crate::testbooks::long_book(), &fonts);
+    }
+
+    /// On every book on the card (all faces, sizes, code, frames):
+    /// `cargo test -p inkfall-core -- --ignored fast_drawing_matches_reference_on_the_card`.
+    #[test]
+    #[ignore]
+    fn fast_drawing_matches_reference_on_the_card() {
         let Some(fonts) = sd_fonts() else { return };
         for path in sd_books() {
-            let mut r = EpubReader::open(Book::open(std::fs::read(&path).unwrap()).unwrap(), Position::default(), &fonts, PBOX_SPEED);
-            let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
-            for page in 0..400 {
-                let _ = a.clear(PAPER);
-                let _ = b.clear(PAPER);
-                r.render_with(&mut a, &fonts, true);
-                r.render_with(&mut b, &fonts, false);
-                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{} page {page} differs", path.display());
-                if !r.next(&fonts) {
-                    break;
-                }
-            }
+            fast_drawing_matches(&path.display().to_string(), std::fs::read(&path).unwrap(), &fonts);
         }
     }
 
@@ -1702,58 +1747,76 @@ pub(crate) mod speed {
         }
     }
 
-    /// Every page reopened from its hint, laid out alone, looks as it does
-    /// laid out with its whole document (text, footer, what it holds), and
-    /// completing it lands on the same page. Reopened without one (laid out
-    /// whole), it's the same page too, even when it starts mid-block.
+    /// Every page of the book `name` reopened from its hint, laid out alone,
+    /// looks as it does laid out with its whole document (text, footer,
+    /// what it holds), and completing it lands on the same page. Reopened
+    /// without one (laid out whole), it's the same page too, even when it
+    /// starts mid-block. Returns the pages checked.
+    fn hints_match_whole_layouts<F: Faces>(name: &str, bytes: &[u8], f: &F) -> usize {
+        let open = || Book::open(bytes.to_vec()).unwrap();
+        let counts = PageCounts::build(&mut open(), f, PBOX_SPEED);
+        let mut r = EpubReader::open(open(), Position::default(), f, PBOX_SPEED);
+        r.set_page_counts(counts.clone());
+        let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
+        let mut n = 0;
+        loop {
+            let (at, h) = (r.position(), r.hint().unwrap());
+            assert_eq!(at.block, h.start.0);
+            let whole = EpubReader::open(open(), at, f, PBOX_SPEED);
+            assert_eq!(whole.key(), r.key(), "{name} {at:?}: reopened elsewhere");
+            {
+                let mut p = EpubReader::open_with(open(), at, Some(h), f, PBOX_SPEED);
+                p.set_page_counts(counts.clone());
+                let what = format!("{name} {h:?}");
+                assert!(p.partial(), "{what}: not laid out from the hint");
+                assert_eq!(p.hint(), Some(h), "{what}");
+                let _ = a.clear(PAPER);
+                let _ = b.clear(PAPER);
+                r.render(&mut a, f);
+                p.render(&mut b, f);
+                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{what}: drawn differently");
+                assert_eq!(p.footer(), r.footer(), "{what}");
+                assert_eq!((p.position(), p.key(), p.current_entry()), (r.position(), r.key(), r.current_entry()), "{what}");
+                assert_eq!(p.page_snippet(70), r.page_snippet(70), "{what}");
+                for block in at.block.saturating_sub(2)..at.block + 40 {
+                    for offset in [0, 1, 30, 200, 1000, 5000] {
+                        let q = Position { spine: at.spine, block, offset };
+                        assert_eq!(p.holds(q, false), r.holds(q, false), "{what}: holds {q:?}");
+                    }
+                }
+                p.complete(f);
+                assert!(!p.partial());
+                assert_eq!((p.key(), p.hint(), p.next_key()), (r.key(), r.hint(), r.next_key()), "{what}: completed");
+                n += 1;
+            }
+            if !r.next(f) {
+                break;
+            }
+        }
+        n
+    }
+
+    /// The test face with English hyphenation: pages starting mid-paragraph,
+    /// in a long document, after hyphenated breaks.
     #[test]
     fn pages_opened_from_hints_match_whole_layouts() {
+        let face = || Font::from_bytes(crate::font::tests::TEST_FONT).unwrap();
+        let fonts = Fonts { ui: face(), ui_bold: face(), reader: face(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None };
+        let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
+        let n = hints_match_whole_layouts("long_book", &crate::testbooks::long_book(), &f);
+        assert!(n > 100, "only {n} pages reopened");
+    }
+
+    /// The same on every book on the card, in its fonts:
+    /// `cargo test -p inkfall-core -- --ignored pages_opened_from_hints_match_whole_layouts_on_the_card`.
+    #[test]
+    #[ignore]
+    fn pages_opened_from_hints_match_whole_layouts_on_the_card() {
         let Some(fonts) = sd_fonts() else { return };
         let f = Hyphenated(fonts, crate::hyphen::Hyphenator::english());
         for path in sd_books() {
-            let bytes = std::fs::read(&path).unwrap();
-            let open = || Book::open(bytes.clone()).unwrap();
-            let counts = PageCounts::build(&mut open(), &f, PBOX_SPEED);
-            let mut r = EpubReader::open(open(), Position::default(), &f, PBOX_SPEED);
-            r.set_page_counts(counts.clone());
-            let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
-            let mut n = 0;
-            loop {
-                let (at, h) = (r.position(), r.hint().unwrap());
-                assert_eq!(at.block, h.start.0);
-                let whole = EpubReader::open(open(), at, &f, PBOX_SPEED);
-                assert_eq!(whole.key(), r.key(), "{} {at:?}: reopened elsewhere", path.display());
-                {
-                    let mut p = EpubReader::open_with(open(), at, Some(h), &f, PBOX_SPEED);
-                    p.set_page_counts(counts.clone());
-                    let what = format!("{} {h:?}", path.display());
-                    assert!(p.partial(), "{what}: not laid out from the hint");
-                    assert_eq!(p.hint(), Some(h), "{what}");
-                    let _ = a.clear(PAPER);
-                    let _ = b.clear(PAPER);
-                    r.render(&mut a, &f);
-                    p.render(&mut b, &f);
-                    assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{what}: drawn differently");
-                    assert_eq!(p.footer(), r.footer(), "{what}");
-                    assert_eq!((p.position(), p.key(), p.current_entry()), (r.position(), r.key(), r.current_entry()), "{what}");
-                    assert_eq!(p.page_snippet(70), r.page_snippet(70), "{what}");
-                    for block in at.block.saturating_sub(2)..at.block + 40 {
-                        for offset in [0, 1, 30, 200, 1000, 5000] {
-                            let q = Position { spine: at.spine, block, offset };
-                            assert_eq!(p.holds(q, false), r.holds(q, false), "{what}: holds {q:?}");
-                        }
-                    }
-                    p.complete(&f);
-                    assert!(!p.partial());
-                    assert_eq!((p.key(), p.hint(), p.next_key()), (r.key(), r.hint(), r.next_key()), "{what}: completed");
-                    n += 1;
-                }
-                if !r.next(&f) {
-                    break;
-                }
-            }
+            let n = hints_match_whole_layouts(&path.display().to_string(), &std::fs::read(&path).unwrap(), &f);
             std::eprintln!("{}: {n} pages reopened from hints", path.display());
-            assert!(n > 100);
         }
     }
 

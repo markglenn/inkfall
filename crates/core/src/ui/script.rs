@@ -90,6 +90,17 @@ impl Ui {
         Node::from_value(&v).map_err(|e| format!("screen \"{screen}\": {e}"))
     }
 
+    /// What `screen` (a function in the script's `screens` table) returns
+    /// for `state`, as it is: for screens' questions that aren't trees,
+    /// such as how many covers a page of the library holds.
+    pub fn call_screen(&mut self, screen: &str, state: Table) -> Result<Value, String> {
+        let out = self
+            .lua
+            .call("__screen", &[Value::from(screen), Value::Table(state)])
+            .map_err(|e| e.to_string())?;
+        Ok(out.into_iter().next().unwrap_or(Value::Nil))
+    }
+
     /// Bytes the scripts' state is using.
     pub fn memory_used(&self) -> usize {
         self.lua.memory_used()

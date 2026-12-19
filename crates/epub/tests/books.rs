@@ -1,5 +1,6 @@
-//! End-to-end tests on synthetic EPUBs built in memory, plus a smoke test on any
-//! real `.epub` in `sdcard/` (skipped when there are none).
+//! End-to-end tests on synthetic EPUBs built in memory, plus a smoke test on
+//! the real `.epub`s in `sdcard/` (or `INKFALL_BOOKS`, a folder), which runs
+//! only when asked: `cargo test -p inkfall-epub -- --ignored`.
 
 use inkfall_epub::{Book, Error, Zip};
 
@@ -151,8 +152,9 @@ fn rejects_non_zip_and_reports_missing_files() {
 }
 
 #[test]
+#[ignore]
 fn opens_real_books_in_sdcard() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard");
+    let dir = std::env::var("INKFALL_BOOKS").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard").into());
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let path = e.path();

@@ -437,7 +437,8 @@ fn text_from(t: &Table) -> Result<Text, String> {
     let color = match t.get("color").and_then(Value::as_str) {
         None | Some("ink") => INK,
         Some("paper") => PAPER,
-        Some(o) => return Err(format!("text color \"{o}\": use ink or paper")),
+        Some("gray") => crate::display::DARK,
+        Some(o) => return Err(format!("text color \"{o}\": use ink, paper or gray")),
     };
     let max_lines = match t.get("max_lines") {
         None => MaxLines::All,

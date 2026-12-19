@@ -40,7 +40,7 @@ use std::{
 use inkfall_core::{
     app::App,
     display::{Framebuffer, HEIGHT, WIDTH},
-    image::{DECODE_BUDGET, Depth, Gray, decode_cost},
+    image::{DECODE_BUDGET, Gray, decode_cost},
     library,
     input::Event,
     reader::{EpubReader, HEAVY_AHEAD, LinkTarget, PageBox, PageCounts, Position},
@@ -190,8 +190,8 @@ struct LibraryReport {
     books: usize,
     cold: Duration,
     cached: Duration,
-    /// Heap the scanned library holds, at each image depth.
-    held: [usize; 2],
+    /// Heap the scanned library holds (its covers are in grays).
+    held: usize,
     /// Bytes read from the cache at boot.
     boot_read: usize,
     /// Bytes the covers' cache files take on the card.
@@ -201,22 +201,15 @@ struct LibraryReport {
 fn check_library(dir: &Path, names: &[String]) -> LibraryReport {
     let mut shelf = Shelf { dir: DirStorage(dir.to_path_buf()), names: names.to_vec(), cache: HashMap::new(), read: 0 };
     let t = Instant::now();
-    drop(library::scan(&mut shelf, Depth::Bw));
+    drop(library::scan(&mut shelf));
     let cold = t.elapsed();
-    let mut held = [0; 2];
-    let mut cached = Duration::ZERO;
-    let mut boot_read = 0;
-    for (i, depth) in [Depth::Bw, Depth::Gray].into_iter().enumerate() {
-        shelf.read = 0;
-        let before = CURRENT.load(Ordering::Relaxed);
-        let t = Instant::now();
-        let books = library::scan(&mut shelf, depth);
-        if i == 0 {
-            (cached, boot_read) = (t.elapsed(), shelf.read);
-        }
-        held[i] = CURRENT.load(Ordering::Relaxed).saturating_sub(before);
-        drop(books);
-    }
+    shelf.read = 0;
+    let before = CURRENT.load(Ordering::Relaxed);
+    let t = Instant::now();
+    let books = library::scan(&mut shelf);
+    let (cached, boot_read) = (t.elapsed(), shelf.read);
+    let held = CURRENT.load(Ordering::Relaxed).saturating_sub(before);
+    drop(books);
     let cover_files = shelf.cache.iter().filter(|(k, _)| k.ends_with(".cover")).map(|(_, v)| v.len()).sum();
     LibraryReport { books: names.len(), cold, cached, held, boot_read, cover_files }
 }
@@ -655,15 +648,13 @@ fn render(lib: &LibraryReport, reports: &[Report], fonts_heap: usize) -> String 
     out += &format!("The fonts take {} of every heap figure. The device has 8 MB of PSRAM for the heap (and 64 KB of internal RAM).\n\n", mb(fonts_heap));
     let each = |n: usize| format!("{:.1} KB", n as f64 / 1024.0 / lib.books.max(1) as f64);
     out += &format!(
-        "Library of {} books: {} ms to scan cold, {} ms from the caches (boot), reading {} from them. It holds {} in black and white ({} a book), {} in grayscale ({} a book). Large covers take {} on the card, read only for the detail page.\n\n",
+        "Library of {} books: {} ms to scan cold, {} ms from the caches (boot), reading {} from them. It holds {} ({} a book). Large covers take {} on the card, read only for the detail page.\n\n",
         lib.books,
         ms(lib.cold),
         ms(lib.cached),
         mb(lib.boot_read),
-        mb(lib.held[0]),
-        each(lib.held[0]),
-        mb(lib.held[1]),
-        each(lib.held[1]),
+        mb(lib.held),
+        each(lib.held),
         mb(lib.cover_files),
     );
     out += "Times are this machine's (ms); the device is many times slower. Heap reading is the peak while the app read the book (what the device needs); heap checking is the harness's own checks of every link and image.\n\n";
