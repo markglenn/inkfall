@@ -1030,10 +1030,28 @@ The first of our own features built as plugins (step 14).
   license; `make-fonts.sh` builds Literata and Atkinson with it. A Latin
   family of four styles, nine sizes, is about 1.1 MB.
 - Open: converting a TTF/OTF dropped in `fonts/NAME/` on the device, into
-  the same `.ifnt` files (once, in the background, with progress), ideally
-  with the FreeType code `fontgen` uses so the output is identical. Card
-  space is no concern for Latin; CJK fonts (tens of thousands of glyphs)
-  would want drawing from outlines instead. Choosing the UI font too.
+  the same `.ifnt` files (once, in the background, with progress).
+  **Text quality comes first** (the only limit is drawing a page within a
+  refresh), so it must be the FreeType code `fontgen` uses, auto-hinter
+  included, for identical output; not fontdue or another unhinted
+  rasterizer, whatever they save in flash.
+  - Done: the conversion is `crates/fontconv`, `no_std` (builds for
+    `xtensa-esp32s3-none-elf`, rustybuzz included), over a `FreeType`
+    trait that takes FreeType's own load flags; `fontgen` is its command
+    line over the system's FreeType. Shaping plans are made once per
+    script (rustybuzz's `shape` built one per pair): a Literata style
+    went from 283 to 79 ms here, all-scripts Literata from 1830 to 411 ms,
+    and every output is byte-identical to before (seven cases: AA, mono
+    1 and 2 bpp, hints, levels, charsets, icons).
+  - Next: FreeType built for Xtensa (newlib, as Lua) with only the modules
+    needed (sfnt, truetype, cff, gxvar, smooth, autofit), a `FreeType`
+    impl over it, and a check that its output matches the PC's byte for
+    byte. Then the background job and its progress. Of the 79 ms, ~57 are
+    shaping (fixed) and ~22 the nine sizes' glyphs; estimated 20-40 s a
+    family on the device. Kerning from the GPOS/kern tables could cut the
+    shaping further, but only if it stays exact. CJK fonts (tens of thousands of glyphs) are the one case for
+  drawing hinted glyphs as needed (FreeType too) into a card cache.
+  Choosing the UI font too.
 
 ### 23. KOReader position sync
 Sync the reading position with KOReader's sync server (or a self-hosted

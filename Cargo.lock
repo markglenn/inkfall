@@ -272,12 +272,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkfall-fontconv"
+version = "0.1.0"
+dependencies = [
+ "inkfall-core",
+ "libm",
+ "rustybuzz",
+]
+
+[[package]]
 name = "inkfall-fontgen"
 version = "0.1.0"
 dependencies = [
  "freetype-rs",
  "inkfall-core",
- "rustybuzz",
+ "inkfall-fontconv",
 ]
 
 [[package]]

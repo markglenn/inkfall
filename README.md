@@ -26,7 +26,8 @@ GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). 
 |---|---|---|
 | `crates/core` | `no_std` + `alloc` app: framebuffer, input, text layout, UI state machine | stock Rust |
 | `crates/epub` | `no_std` EPUB container reading: zip, OPF metadata/spine/cover, nav/NCX table of contents | stock Rust |
-| `crates/fontgen` | PC tool: TTF/OTF to 2-bit anti-aliased bitmap font (`.ifnt`) via FreeType | stock Rust + system FreeType |
+| `crates/fontconv` | `no_std` TTF/OTF to bitmap font (`.ifnt`) conversion over any FreeType, for the PC tool and later the device | stock Rust |
+| `crates/fontgen` | PC tool: the command line for `fontconv`, over the system's FreeType | stock Rust + system FreeType |
 | `crates/sim` | Desktop simulator (SDL2) running the same core; a folder plays the SD card | stock Rust |
 | `firmware/` | ESP32-S3 binary (esp-hal + embassy): hardware drivers + core | Espressif `esp` toolchain (`espup`) |
 
