@@ -131,24 +131,12 @@ fn new_framebuffer() -> Box<Framebuffer> {
 /// headers are read here; a size's metrics are copied to RAM when it is
 /// first measured, its glyph images when it is first drawn.
 fn load_fonts() -> Result<Fonts, String> {
-    let load = |name: &str| -> Result<Option<Font>, String> {
+    Fonts::load(|name| {
         let path = alloc::format!("fonts/{name}.ifnt");
         match card::file(&path) {
             None => Ok(None),
             Some(bytes) => Font::open(bytes).map(Some).map_err(|e| alloc::format!("{path}: {e}")),
         }
-    };
-    let required = |name: &str| load(name)?.ok_or_else(|| alloc::format!("fonts/{name}.ifnt is not on the card (run make-fonts.sh, then rebuild)"));
-    Ok(Fonts {
-        ui: required("ui-regular")?,
-        ui_bold: required("ui-bold")?,
-        reader: required("reader")?,
-        reader_bold: load("reader-bold")?,
-        reader_italic: load("reader-italic")?,
-        reader_bold_italic: load("reader-bold-italic")?,
-        mono: load("mono")?,
-        mono_bold: load("mono-bold")?,
-        icons: load("icons")?,
     })
 }
 

@@ -40,7 +40,10 @@ nothing else differs between them.
 The simulator reads fonts from the card, as the device will:
 `sdcard/fonts/reader`, `reader-bold`, `reader-italic`, `reader-bold-italic`
 (the three styles are optional), `ui-regular` and `ui-bold`. Each one is a
-`.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`.
+`.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`. **Typeface** (in Settings
+and quick settings) sets book text in Literata (the `reader` files) or
+Atkinson Hyperlegible (the `ui` files, no italics); the table is `TYPEFACES`
+in `crates/core/src/app.rs`.
 
 **Bitmap fonts (`.ifnt`)** are what Inkfall uses. `inkfall-fontgen` renders a
 font with FreeType at fixed sizes (16-40 px), anti-aliased, each pixel's

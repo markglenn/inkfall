@@ -7,7 +7,7 @@ use alloc::{
     string::String,
     vec::Vec,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use embedded_graphics::{prelude::*, primitives::Rectangle, text::Baseline};
 use lua_nostd::{Integer, Table};
@@ -34,15 +34,56 @@ use crate::{
 };
 use inkfall_epub::{content::Style, css::Family};
 
-/// The faces the UI uses, loaded from the SD card's `fonts/` folder. Book text
-/// styles are optional: without them, bold and italic fall back to `reader`.
+/// One typeface for book text. Without bold or italic faces, those styles
+/// fall back to the nearest one there is.
+pub struct BookFaces {
+    pub regular: Font,
+    pub bold: Option<Font>,
+    pub italic: Option<Font>,
+    pub bold_italic: Option<Font>,
+}
+
+impl BookFaces {
+    /// A typeface with only its regular face.
+    pub fn regular(regular: Font) -> Self {
+        Self { regular, bold: None, italic: None, bold_italic: None }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Font> {
+        [Some(&self.regular), self.bold.as_ref(), self.italic.as_ref(), self.bold_italic.as_ref()].into_iter().flatten()
+    }
+
+    fn face(&self, bold: bool, italic: bool) -> &Font {
+        let (b, i) = (self.bold.as_ref(), self.italic.as_ref());
+        let pick = match (bold, italic) {
+            (true, true) => self.bold_italic.as_ref().or(b).or(i),
+            (true, false) => b,
+            (false, true) => i,
+            (false, false) => None,
+        };
+        pick.unwrap_or(&self.regular)
+    }
+}
+
+/// The book typefaces, by their value of [`Setting::Typeface`]: their files
+/// in the card's `fonts/` folder (without the extension) for regular, bold,
+/// italic and bold italic, "" for none. Atkinson Hyperlegible is the
+/// interface's own files; it has no italics here.
+pub const TYPEFACES: [[&str; 4]; 2] = [
+    ["reader", "reader-bold", "reader-italic", "reader-bold-italic"],
+    ["ui-regular", "ui-bold", "", ""],
+];
+
+/// The faces the UI uses, loaded from the SD card's `fonts/` folder (see
+/// [`Fonts::load`]).
 pub struct Fonts {
     pub ui: Font,
     pub ui_bold: Font,
-    pub reader: Font,
-    pub reader_bold: Option<Font>,
-    pub reader_italic: Option<Font>,
-    pub reader_bold_italic: Option<Font>,
+    /// Book text, by typeface (see [`TYPEFACES`]); `None` where its files
+    /// aren't on the card. The first is always there.
+    pub books: Vec<Option<BookFaces>>,
+    /// The typeface book text is set in: an index into `books`.
+    typeface: Cell<usize>,
     /// Code. Without it, code falls back to the book text faces.
     pub mono: Option<Font>,
     pub mono_bold: Option<Font>,
@@ -56,12 +97,57 @@ pub struct Fonts {
 pub const GLYPH_BUDGET: usize = 256 * 1024;
 
 impl Fonts {
+    /// The interface faces and one book typeface; no code faces or icons.
+    pub fn new(ui: Font, ui_bold: Font, book: BookFaces) -> Self {
+        Self { ui, ui_bold, books: alloc::vec![Some(book)], typeface: Cell::new(0), mono: None, mono_bold: None, icons: None }
+    }
+
+    /// Every face, by its file name in `fonts/` without the extension.
+    /// `open` gives `None` for a file that isn't there: only the interface
+    /// faces and the first typeface's regular face must be.
+    pub fn load(mut open: impl FnMut(&str) -> Result<Option<Font>, String>) -> Result<Self, String> {
+        let mut get = |name: &str, needed: bool| -> Result<Option<Font>, String> {
+            match open(name)? {
+                None if needed => Err(alloc::format!("fonts/{name} is not on the card (run scripts/make-fonts.sh)")),
+                f => Ok(f),
+            }
+        };
+        let ui = get("ui-regular", true)?.expect("needed");
+        let ui_bold = get("ui-bold", true)?.expect("needed");
+        let mut books = Vec::new();
+        for (i, [regular, bold, italic, bold_italic]) in TYPEFACES.iter().enumerate() {
+            let Some(regular) = get(regular, i == 0)? else {
+                books.push(None);
+                continue;
+            };
+            let mut opt = |name: &str| if name.is_empty() { Ok(None) } else { get(name, false) };
+            books.push(Some(BookFaces { regular, bold: opt(bold)?, italic: opt(italic)?, bold_italic: opt(bold_italic)? }));
+        }
+        Ok(Self { ui, ui_bold, books, typeface: Cell::new(0), mono: get("mono", false)?, mono_bold: get("mono-bold", false)?, icons: get("icons", false)? })
+    }
+
+    /// The typeface book text is set in.
+    pub fn book(&self) -> &BookFaces {
+        self.books.get(self.typeface.get()).and_then(Option::as_ref).or(self.books[0].as_ref()).expect("the first typeface is always there")
+    }
+
+    /// Whether typeface `t` (a value of [`Setting::Typeface`]) is on the card.
+    pub fn has_typeface(&self, t: u16) -> bool {
+        matches!(self.books.get(t as usize), Some(Some(_)))
+    }
+
+    /// Set book text in typeface `t`, or the first if `t` isn't on the card.
+    pub fn set_typeface(&self, t: u16) {
+        self.typeface.set(if self.has_typeface(t) { t as usize } else { 0 });
+    }
+
     /// Every face present.
     pub fn all(&self) -> impl Iterator<Item = &Font> {
-        [Some(&self.ui), Some(&self.ui_bold), Some(&self.reader)]
+        [Some(&self.ui), Some(&self.ui_bold)]
             .into_iter()
-            .chain([&self.reader_bold, &self.reader_italic, &self.reader_bold_italic, &self.mono, &self.mono_bold, &self.icons].map(Option::as_ref))
             .flatten()
+            .chain(self.books.iter().flatten().flat_map(BookFaces::all))
+            .chain([&self.mono, &self.mono_bold, &self.icons].into_iter().filter_map(Option::as_ref))
     }
 
     /// Drop glyph images past `budget` bytes (see [`crate::bitfont::trim`]).
@@ -84,14 +170,7 @@ impl Faces for Fonts {
             Family::Sans => return if s.bold { &self.ui_bold } else { &self.ui },
             _ => {}
         }
-        let (b, i) = (self.reader_bold.as_ref(), self.reader_italic.as_ref());
-        let pick = match (s.bold, s.italic) {
-            (true, true) => self.reader_bold_italic.as_ref().or(b).or(i),
-            (true, false) => b,
-            (false, true) => i,
-            (false, false) => None,
-        };
-        pick.unwrap_or(&self.reader)
+        self.book().face(s.bold, s.italic)
     }
 }
 
@@ -216,7 +295,7 @@ enum Screen<F> {
 
 /// What the quick menu's items are called, top to bottom, left to right:
 /// `screens.quick`'s focus and the taps it sends.
-const QUICK_ITEMS: [&str; 7] = ["brightness", "warmth", "font_size", "light", "refresh", "settings", "sleep"];
+const QUICK_ITEMS: [&str; 8] = ["brightness", "warmth", "font_size", "typeface", "light", "refresh", "settings", "sleep"];
 
 /// The reading screen underneath `screen`: itself, or the book a menu,
 /// contents, settings or sleep screen was opened over.
@@ -576,11 +655,16 @@ pub struct App<S: Storage> {
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
-        let settings = storage.read_cache(Settings::FILE).map(|d| Settings::decode(&d)).unwrap_or_default();
+        let mut settings = storage.read_cache(Settings::FILE).map(|d| Settings::decode(&d)).unwrap_or_default();
+        // A typeface whose files have gone from the card: the first.
+        if !fonts.has_typeface(settings.typeface) {
+            settings.typeface = 0;
+        }
+        fonts.set_typeface(settings.typeface);
         let books = library::scan(&mut storage);
         let layout = layout_fingerprint(&fonts, &page_box(&settings));
         // Book text is most of what's drawn: its glyphs get the fast memory.
-        for f in [Some(&fonts.reader), fonts.reader_bold.as_ref(), fonts.reader_italic.as_ref(), fonts.reader_bold_italic.as_ref()].into_iter().flatten() {
+        for f in fonts.books.iter().flatten().flat_map(BookFaces::all) {
             f.prefer_fast_memory();
         }
         let fonts = Rc::new(fonts);
@@ -1141,7 +1225,7 @@ impl<S: Storage> App<S> {
                     Action::Next => self.focus_setting((sel + 1) % n),
                     Action::Prev => self.focus_setting((sel + n - 1) % n),
                     Action::Select => {
-                        self.settings.cycle(Setting::LISTED[sel]);
+                        self.cycle_setting(Setting::LISTED[sel]);
                         self.settings_changed()
                     }
                     Action::Tap { x, y } => {
@@ -1159,7 +1243,7 @@ impl<S: Storage> App<S> {
                             let (key, step) = action.strip_prefix("set:")?.split_once(':')?;
                             let s = Setting::from_key(key)?;
                             let i = Setting::LISTED.iter().position(|&x| x == s)?;
-                            let changed = self.settings.step(s, step.parse().ok()?);
+                            let changed = self.step_setting(s, step.parse().ok()?);
                             if let Screen::Settings { selected, .. } = &mut self.screen {
                                 *selected = i;
                             }
@@ -1392,14 +1476,14 @@ impl<S: Storage> App<S> {
     /// level steps up, round to the first after the last.
     fn quick_choose(&mut self, item: &str, arg: Option<&str>) -> Option<RefreshMode> {
         let mode = match item {
-            "brightness" | "warmth" | "font_size" => {
+            "brightness" | "warmth" | "font_size" | "typeface" => {
                 let s = Setting::from_key(item)?;
                 let n = s.options().len();
                 let before = self.settings;
                 match arg {
-                    None => self.settings.cycle(s),
+                    None => self.cycle_setting(s),
                     Some(a) if a.starts_with(['+', '-']) => {
-                        self.settings.step(s, a.parse().ok()?);
+                        self.step_setting(s, a.parse().ok()?);
                     }
                     Some(a) => {
                         let step: usize = a.parse().ok()?;
@@ -1407,12 +1491,13 @@ impl<S: Storage> App<S> {
                     }
                 }
                 // Changing the light turns it on.
-                if s != Setting::FontSize {
+                if matches!(s, Setting::Brightness | Setting::Warmth) {
                     self.settings.light = true;
                 }
                 if self.settings == before {
                     return None;
                 }
+                self.fonts.set_typeface(self.settings.typeface);
                 if s.changes_layout() {
                     self.quick_relayout();
                 }
@@ -1826,7 +1911,44 @@ impl<S: Storage> App<S> {
     /// the screen is left.
     fn settings_changed(&mut self) -> RefreshMode {
         self.policy.full_every = self.settings.full_every;
+        self.fonts.set_typeface(self.settings.typeface);
         RefreshMode::Fast
+    }
+
+    /// Whether `t` can be chosen: any option of any setting but a typeface
+    /// whose files aren't on the card.
+    fn usable(&self, s: Setting, value: u16) -> bool {
+        s != Setting::Typeface || self.fonts.has_typeface(value)
+    }
+
+    /// Move `s` by `step` options like [`Settings::step`], past options that
+    /// can't be chosen. Returns whether it changed.
+    fn step_setting(&mut self, s: Setting, step: i32) -> bool {
+        let before = self.settings;
+        while self.settings.step(s, step) {
+            if self.usable(s, self.settings.get(s)) {
+                return true;
+            }
+        }
+        self.settings = before;
+        false
+    }
+
+    /// Move `s` to its next option that can be chosen, round to the first.
+    fn cycle_setting(&mut self, s: Setting) {
+        for _ in 0..s.options().len() {
+            self.settings.cycle(s);
+            if self.usable(s, self.settings.get(s)) {
+                break;
+            }
+        }
+    }
+
+    /// Whether `s` is at the first option that can be chosen, and at the last.
+    fn at_ends(&self, s: Setting) -> (bool, bool) {
+        let (at, options) = (self.settings.index(s), s.options());
+        let usable = |i: &usize| self.usable(s, options[*i].0);
+        (!(0..at).any(|i| usable(&i)), !(at + 1..options.len()).any(|i| usable(&i)))
     }
 
     /// Back to the library, saving the settings. If the page changed shape,
@@ -1969,7 +2091,7 @@ impl<S: Storage> App<S> {
         let bytes = self.storage.read(&file)?;
         self.set_recent(i);
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        let font = &self.fonts.reader;
+        let font = &self.fonts.book().regular;
         let pb = page_box(&self.settings);
         let layout = Layout { width: pb.width, indent: pb.px as i32 * 3 / 2, space: font.measure(" ", pb.px) };
         let lines = layout.wrap(&body, |s| font.measure(s, pb.px));
@@ -2173,12 +2295,12 @@ impl<S: Storage> App<S> {
         let mut list = Table::new();
         let page = settings_page(selected);
         for (i, &s) in Setting::LISTED.iter().enumerate().filter(|&(i, _)| settings_page(i) == page) {
-            let at = self.settings.index(s);
+            let (first, last) = self.at_ends(s);
             let mut t = Table::new();
             t.set("key", s.key())
                 .set("value", self.settings.label(s))
-                .set("first", at == 0)
-                .set("last", at + 1 == s.options().len())
+                .set("first", first)
+                .set("last", last)
                 .set("selected", i == selected);
             list.push(t);
         }
@@ -2254,17 +2376,17 @@ impl<S: Storage> App<S> {
     }
 
     /// The quick menu: the light's brightness and warmth (as a step of
-    /// their options, from 1), whether it's on, the font size, and the
-    /// item with the focus.
+    /// their options, from 1), whether it's on, the font size and typeface,
+    /// and the item with the focus.
     fn quick_state(&self, focus: usize) -> Table {
         let level = |s: Setting| {
             let mut t = Table::new();
-            let at = self.settings.index(s);
+            let (at, (first, last)) = (self.settings.index(s), self.at_ends(s));
             t.set("value", self.settings.label(s))
                 .set("step", at as Integer + 1)
                 .set("steps", s.options().len() as Integer)
-                .set("first", at == 0)
-                .set("last", at + 1 == s.options().len());
+                .set("first", first)
+                .set("last", last);
             t
         };
         let mut t = Table::new();
@@ -2274,6 +2396,7 @@ impl<S: Storage> App<S> {
             .set("brightness", level(Setting::Brightness))
             .set("warmth", level(Setting::Warmth))
             .set("font_size", level(Setting::FontSize))
+            .set("typeface", level(Setting::Typeface))
             .set("reading", reading_book(&self.screen).is_some());
         t
     }
@@ -2375,7 +2498,7 @@ impl<S: Storage> App<S> {
     fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
         let pb = page_box(&self.settings);
         let rows = text_rows(&pb);
-        let font = &self.fonts.reader;
+        let font = &self.fonts.book().regular;
         let style = font.style(pb.px);
         let (ascent, _, _) = font.vertical_metrics(pb.px);
         let space = font.measure(" ", pb.px);
@@ -2535,7 +2658,7 @@ mod tests {
 
     fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
-        Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None }
+        Fonts::new(f(), f(), BookFaces::regular(f()))
     }
 
     /// Glyph memory after boot, the library, and pages of a real book, against
@@ -2559,9 +2682,10 @@ mod tests {
         let mut a = App::new(mem(books), fonts);
         let report = |a: &App<Mem>, when: &str| {
             let f = &*a.fonts;
+            let book = f.book();
             let faces = [
-                ("ui", Some(&f.ui)), ("ui-bold", Some(&f.ui_bold)), ("reader", Some(&f.reader)), ("reader-bold", f.reader_bold.as_ref()),
-                ("reader-italic", f.reader_italic.as_ref()), ("reader-bold-italic", f.reader_bold_italic.as_ref()),
+                ("ui", Some(&f.ui)), ("ui-bold", Some(&f.ui_bold)), ("reader", Some(&book.regular)), ("reader-bold", book.bold.as_ref()),
+                ("reader-italic", book.italic.as_ref()), ("reader-bold-italic", book.bold_italic.as_ref()),
                 ("mono", f.mono.as_ref()), ("mono-bold", f.mono_bold.as_ref()), ("icons", f.icons.as_ref()),
             ];
             let (mut n, mut bytes, mut metrics, mut detail) = (0, 0, 0, String::new());
@@ -2856,6 +2980,50 @@ mod tests {
         assert_eq!(restart(a).settings.font_px, old.font_px + 2, "saved");
     }
 
+    /// [`fonts`] plus a second typeface (the tiny bitmap sample, so its
+    /// widths differ).
+    fn two_typefaces() -> Fonts {
+        let mut f = fonts();
+        f.books.push(Some(BookFaces::regular(Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap())));
+        f
+    }
+
+    #[test]
+    fn typeface_from_quick_menu_and_settings() {
+        // With one typeface on the card there's nothing to step to.
+        let mut a = app();
+        a.handle(PULL);
+        let tree = a.current_tree().unwrap();
+        assert!(find_tap(&tree, "typeface:+1").is_none() && find_tap(&tree, "typeface:-1").is_none());
+        a.handle(Event::Home);
+        // With two: Literata, then Atkinson, laid out again in place.
+        let mut a = App::new(a.storage, two_typefaces());
+        open_book(&mut a, 1); // b.txt
+        a.handle(PULL);
+        let layout = a.layout;
+        quick_tap(&mut a, "typeface:+1");
+        assert_eq!((a.settings.typeface, a.settings.label(Setting::Typeface)), (1, "Atkinson"));
+        assert!(core::ptr::eq(a.fonts.book(), a.fonts.books[1].as_ref().unwrap()), "book text in it");
+        assert_ne!(a.layout, layout, "pages counted again");
+        assert!(find_tap(&a.current_tree().unwrap(), "typeface:+1").is_none(), "the last one");
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Reader { .. }));
+        // Kept; and when its files are gone, the first again.
+        let s = a.storage;
+        let a = App::new(Mem(s.0, s.1, s.2), two_typefaces());
+        assert_eq!(a.settings.typeface, 1, "saved");
+        let mut a = restart(a);
+        assert_eq!(a.settings.typeface, 0, "not on the card");
+        assert!(core::ptr::eq(a.fonts.book(), a.fonts.books[0].as_ref().unwrap()));
+        // In Settings, Power on it cycles past typefaces that aren't there.
+        a.handle(PULL);
+        quick_tap(&mut a, "settings");
+        let i = Setting::LISTED.iter().position(|&s| s == Setting::Typeface).unwrap();
+        a.focus_setting(i);
+        a.handle(Event::Power);
+        assert_eq!(a.settings.typeface, 0);
+    }
+
     #[test]
     fn quick_menu_buttons() {
         let mut a = app();
@@ -2908,7 +3076,11 @@ mod tests {
         assert_eq!(a.handle(Event::Tap { x: at.0, y: at.1 }), Some(RefreshMode::Full));
         assert!(matches!(a.screen, Screen::Settings { selected: 0, .. }));
         a.render(&mut Framebuffer::new());
-        // Buttons: Power steps the focused setting (font size); Next moves on.
+        // Buttons: Power steps the focused setting; Next moves on. The first
+        // is the typeface, with only one here: Power leaves it.
+        a.handle(Event::Power);
+        assert_eq!(a.settings.typeface, 0, "no other typeface on the card");
+        a.handle(Event::Next);
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Fast));
         assert_eq!(a.settings.font_px, 26);
         for _ in 0..4 {
@@ -2921,7 +3093,7 @@ mod tests {
         let at = find_tap(&tree, "set:line_spacing:+1").unwrap();
         a.handle(Event::Tap { x: at.0, y: at.1 });
         assert_eq!(a.settings.label(Setting::LineSpacing), "Relaxed");
-        assert!(matches!(a.screen, Screen::Settings { selected: 2, .. }), "the tapped one gets the focus");
+        assert!(matches!(a.screen, Screen::Settings { selected: 3, .. }), "the tapped one gets the focus");
         let layout = a.layout;
         a.handle(Event::Home);
         assert!(matches!(a.screen, Screen::Library { anchor: 1 }), "back where it was");
@@ -3276,7 +3448,7 @@ mod tests {
         assert_eq!(a2, RefreshMode::Full);
         // Prev from the first setting wraps round to the last control.
         a.handle(Event::Prev);
-        assert!(matches!(a.screen, Screen::Settings { selected: 12, .. }));
+        assert!(matches!(a.screen, Screen::Settings { selected: 13, .. }));
         let tree = a.current_tree().unwrap();
         assert!(find_tap(&tree, "set:long_press:+1").is_some(), "the controls page");
         assert!(find_tap(&tree, "set:font_size:+1").is_none(), "not the text page");
@@ -3286,7 +3458,7 @@ mod tests {
         assert!(matches!(a.screen, Screen::Settings { selected: 0, .. }));
         assert_eq!(tap(&mut a, "section:text"), None, "already there");
         tap(&mut a, "section:controls");
-        assert!(matches!(a.screen, Screen::Settings { selected: 6, .. }));
+        assert!(matches!(a.screen, Screen::Settings { selected: 7, .. }));
         // Power steps the focused one: Prev and Next swapped.
         a.handle(Event::Power);
         assert!(a.settings.swap_buttons);
@@ -3343,6 +3515,7 @@ mod tests {
         }
         a.handle(Event::Power);
         assert!(matches!(a.screen, Screen::Settings { .. }));
+        a.handle(Event::Next); // past the typeface
         a.handle(Event::Power); // font size up
         a.handle(Event::Hold(Button::Home));
         assert!(matches!(a.screen, Screen::Library { .. }));

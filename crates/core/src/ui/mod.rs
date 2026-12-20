@@ -515,10 +515,11 @@ impl Fonts {
         match id {
             FontId::Ui => &self.ui,
             FontId::UiBold => &self.ui_bold,
-            FontId::Reader => &self.reader,
-            FontId::ReaderBold => self.reader_bold.as_ref().unwrap_or(&self.reader),
-            FontId::ReaderItalic => self.reader_italic.as_ref().unwrap_or(&self.reader),
-            FontId::Mono => self.mono.as_ref().unwrap_or(&self.reader),
+            // Book text: the typeface chosen in the settings.
+            FontId::Reader => &self.book().regular,
+            FontId::ReaderBold => self.book().bold.as_ref().unwrap_or(&self.book().regular),
+            FontId::ReaderItalic => self.book().italic.as_ref().unwrap_or(&self.book().regular),
+            FontId::Mono => self.mono.as_ref().unwrap_or(&self.book().regular),
         }
     }
 }
@@ -877,7 +878,7 @@ mod tests {
 
     fn fonts() -> Rc<Fonts> {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
-        Rc::new(Fonts { ui: f(), ui_bold: f(), reader: f(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None })
+        Rc::new(Fonts::new(f(), f(), crate::app::BookFaces::regular(f())))
     }
 
     /// Lays out what `screens.t(s)` returns for a script, on a 480x800 screen.

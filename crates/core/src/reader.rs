@@ -1590,25 +1590,14 @@ pub(crate) mod speed {
 
     pub fn sd_fonts() -> Option<Fonts> {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard/fonts");
-        let rd = |n: &str| Font::from_bytes(&std::fs::read(format!("{dir}/{n}.ifnt")).ok()?).ok();
-        Some(Fonts {
-            ui: rd("ui-regular")?,
-            ui_bold: rd("ui-bold")?,
-            reader: rd("reader")?,
-            reader_bold: rd("reader-bold"),
-            reader_italic: rd("reader-italic"),
-            reader_bold_italic: rd("reader-bold-italic"),
-            mono: rd("mono"),
-            mono_bold: rd("mono-bold"),
-            icons: rd("icons"),
-        })
+        Fonts::load(|n| Ok(std::fs::read(format!("{dir}/{n}.ifnt")).ok().and_then(|b| Font::from_bytes(&b).ok()))).ok()
     }
 
     /// The tests' face in every style, for the tests that don't need the
     /// card's fonts.
     pub fn test_fonts() -> Fonts {
         let face = || Font::from_bytes(crate::font::tests::TEST_FONT).unwrap();
-        Fonts { ui: face(), ui_bold: face(), reader: face(), reader_bold: None, reader_italic: None, reader_bold_italic: None, mono: None, mono_bold: None, icons: None }
+        Fonts::new(face(), face(), crate::app::BookFaces::regular(face()))
     }
 
     /// The books in sdcard/, or in `INKFALL_BOOKS` (a folder) if it's set.

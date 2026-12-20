@@ -6,7 +6,7 @@
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
 --   "section:<text|controls>", "item:<menu item>",
 --   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>";
---   the quick menu: "<brightness|warmth|font_size>:<+1|-1|step>", "light",
+--   the quick menu: "<brightness|warmth|font_size|typeface>:<+1|-1|step>", "light",
 --   "refresh", "settings", "sleep", "close".
 
 local SIDE = 24          -- left and right margin
@@ -297,6 +297,7 @@ end
 -- Settings -------------------------------------------------------------------
 
 local SETTING_NAMES = {
+  typeface = "Typeface",
   font_size = "Font size",
   margins = "Margins",
   line_spacing = "Line spacing",
@@ -330,14 +331,15 @@ local function stepper(glyph, key, step, at_end)
   }
 end
 
--- One setting: its name, then − value +. The focused one is framed.
+-- One setting: its name, then − value +. The focused one is framed. A
+-- typeface's name is set in it.
 local function setting_row(st)
-  return row{ height = 76, pad = { 4, 12 },
+  return row{ height = 68, pad = { 4, 12 },
     row{ grow = 1, border = st.selected and 3 or 0, radius = 12, pad = { 0, 12 },
          align = "center", gap = 10,
       text{ SETTING_NAMES[st.key] or st.key, size = 24, grow = 1 },
       stepper("–", st.key, "-1", st.first),
-      text{ st.value, font = "ui_bold", size = 22, width = 150, align = "center" },
+      text{ st.value, font = st.key == "typeface" and "reader" or "ui_bold", size = 22, width = 150, align = "center" },
       stepper("+", st.key, "+1", st.last),
     },
   }
@@ -685,11 +687,11 @@ local function quick_button(s, key, glyph, label, on)
 end
 
 -- Pulled down from the top over the screen (a swipe down from the top
--- edge): brightness, warmth, the font size, and buttons for the light, a
+-- edge): brightness, warmth, the font size and typeface, and buttons for the light, a
 -- full refresh, all settings and sleep. The screen below shows through
 -- under it; a tap there, a swipe up or Home puts it away.
 function screens.quick(s)
-  local fs = s.font_size
+  local fs, tf = s.font_size, s.typeface
   local sheet = column{ fill = "paper", pad = { 0, 0, 0, 0 },
     row{ height = 52, pad = { 0, SIDE }, align = "center",
       text{ "Quick settings", font = "ui_bold", size = 26 },
@@ -706,6 +708,17 @@ function screens.quick(s)
         quick_step(text{ "A", size = 18 }, "font_size:-1", fs.first),
         text{ fs.value, font = "ui_bold", size = 22, width = 44, align = "center" },
         quick_step(text{ "A", font = "ui_bold", size = 28 }, "font_size:+1", fs.last),
+      },
+    },
+    -- The typeface's name, set in it.
+    row{ pad = { 2, 12 },
+      row{ grow = 1, height = 60, border = s.focus == "typeface" and 3 or 0, radius = 12,
+           pad = { 0, 10, 0, 14 }, align = "center", gap = 10,
+        text{ "Aa", font = "reader", size = 18, width = 24, align = "center" },
+        text{ "Typeface", size = 22, grow = 1 },
+        quick_step(text{ "‹", font = "ui_bold", size = 28 }, "typeface:-1", tf.first),
+        text{ tf.value, font = "reader", size = 22, width = 112, align = "center" },
+        quick_step(text{ "›", font = "ui_bold", size = 28 }, "typeface:+1", tf.last),
       },
     },
     row{ pad = { 8, SIDE, 0, SIDE }, gap = 12,

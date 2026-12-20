@@ -76,32 +76,14 @@ impl Storage for DirStorage {
 /// and `fonts/reader`, each as a hinted bitmap font (`.ifnt`, from
 /// `inkfall-fontgen`) or, failing that, a `.ttf`/`.otf` outline font.
 pub fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
-    let load = |name: &str| {
-        let dir = sd.join("fonts");
-        let path = ["ifnt", "ttf", "otf"]
-            .iter()
-            .map(|ext| dir.join(format!("{name}.{ext}")))
-            .find(|p| p.exists())
-            .ok_or_else(|| format!("no {name}.ifnt, .ttf or .otf in {}", dir.display()))?;
+    let dir = sd.join("fonts");
+    Fonts::load(|name| {
+        let Some(path) = ["ifnt", "ttf", "otf"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|p| p.exists()) else {
+            return Ok(None);
+        };
         // Bitmap fonts keep the file open and read each size on first use.
         let file = fs::File::open(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        Font::open(HostFile(file)).map_err(|e| format!("parsing {}: {e}", path.display()))
-    };
-    let optional = |name: &str| match load(name) {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.starts_with("no ") => Ok(None),
-        Err(e) => Err(e),
-    };
-    Ok(Fonts {
-        ui: load("ui-regular")?,
-        ui_bold: load("ui-bold")?,
-        reader: load("reader")?,
-        reader_bold: optional("reader-bold")?,
-        reader_italic: optional("reader-italic")?,
-        reader_bold_italic: optional("reader-bold-italic")?,
-        mono: optional("mono")?,
-        mono_bold: optional("mono-bold")?,
-        icons: optional("icons")?,
+        Font::open(HostFile(file)).map(Some).map_err(|e| format!("parsing {}: {e}", path.display()))
     })
 }
 

@@ -1,4 +1,4 @@
-//! Reader settings: font size, margins, line spacing, what the footer
+//! Reader settings: typeface, font size, margins, line spacing, what the footer
 //! shows, how often the panel does a full refresh, the frontlight, and the
 //! controls (what buttons, taps and swipes do: see [`crate::controls`]). Saved on the card (`.inkfall/settings`) as
 //! `key=value` lines, so a newer or older file still reads: unknown keys
@@ -11,6 +11,8 @@ use crate::typeset::NORMAL_LEADING;
 /// One setting the Settings screen lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
+    /// The book text's typeface: an option of [`crate::app::TYPEFACES`].
+    Typeface,
     FontSize,
     Margins,
     LineSpacing,
@@ -41,7 +43,8 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 16] = [
+    pub const ALL: [Setting; 17] = [
+        Setting::Typeface,
         Setting::FontSize,
         Setting::Margins,
         Setting::LineSpacing,
@@ -60,13 +63,14 @@ impl Setting {
         Setting::LongPress,
     ];
     /// The Settings screen's first page; the light is in the quick menu.
-    pub const TEXT: [Setting; 6] = [Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
+    pub const TEXT: [Setting; 7] = [Setting::Typeface, Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
     /// Its second page.
     pub const CONTROLS: [Setting; 7] =
         [Setting::SwapButtons, Setting::PowerKey, Setting::HomeKey, Setting::HomeHold, Setting::TapZones, Setting::Swipes, Setting::LongPress];
     /// Everything the Settings screen lists, page after page: what its
     /// focus counts in.
-    pub const LISTED: [Setting; 13] = [
+    pub const LISTED: [Setting; 14] = [
+        Setting::Typeface,
         Setting::FontSize,
         Setting::Margins,
         Setting::LineSpacing,
@@ -85,6 +89,7 @@ impl Setting {
     /// The name the UI scripts and the settings file use.
     pub fn key(self) -> &'static str {
         match self {
+            Setting::Typeface => "typeface",
             Setting::FontSize => "font_size",
             Setting::Margins => "margins",
             Setting::LineSpacing => "line_spacing",
@@ -111,6 +116,8 @@ impl Setting {
     /// The values it can take, in order, with how the screen shows them.
     pub fn options(self) -> &'static [(u16, &'static str)] {
         match self {
+            // The book typefaces, in the order of `app::TYPEFACES`.
+            Setting::Typeface => &[(0, "Literata"), (1, "Atkinson")],
             // The sizes the reading fonts are rendered at (make-fonts.sh).
             Setting::FontSize => &[(16, "16"), (18, "18"), (20, "20"), (22, "22"), (24, "24"), (26, "26"), (28, "28"), (32, "32"), (40, "40")],
             // Left and right margin, in pixels.
@@ -147,7 +154,7 @@ impl Setting {
     /// Whether it changes where pages break (and so the page counts). The
     /// footer does only when it's turned off or back on.
     pub fn changes_layout(self) -> bool {
-        matches!(self, Setting::FontSize | Setting::Margins | Setting::LineSpacing | Setting::Footer)
+        matches!(self, Setting::Typeface | Setting::FontSize | Setting::Margins | Setting::LineSpacing | Setting::Footer)
     }
 }
 
@@ -228,6 +235,8 @@ impl Footer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// The book text's typeface: an option of [`Setting::Typeface`].
+    pub typeface: u16,
     /// Reading font size in pixels.
     pub font_px: u16,
     /// Left and right page margin in pixels.
@@ -262,6 +271,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            typeface: 0,
             font_px: 24,
             margin: 28,
             leading: NORMAL_LEADING,
@@ -297,6 +307,7 @@ impl Settings {
 
     pub fn get(&self, s: Setting) -> u16 {
         match s {
+            Setting::Typeface => self.typeface,
             Setting::FontSize => self.font_px,
             Setting::Margins => self.margin,
             Setting::LineSpacing => self.leading,
@@ -320,6 +331,7 @@ impl Settings {
     pub fn set(&mut self, s: Setting, v: u16) {
         let v = nearest(s, v);
         match s {
+            Setting::Typeface => self.typeface = v,
             Setting::FontSize => self.font_px = v,
             Setting::Margins => self.margin = v,
             Setting::LineSpacing => self.leading = v,
@@ -507,5 +519,16 @@ mod tests {
         assert_eq!((s.label(Setting::Images), s.image_depth()), ("Black & white", crate::image::Depth::Bw));
         assert_eq!(Settings::decode(&s.encode()), s);
         assert!(!Setting::Images.changes_layout(), "same size either way");
+    }
+
+    #[test]
+    fn typeface_saves_and_older_files_get_the_default() {
+        let mut s = Settings::default();
+        assert_eq!(s.label(Setting::Typeface), "Literata");
+        s.cycle(Setting::Typeface);
+        assert_eq!((s.typeface, s.label(Setting::Typeface)), (1, "Atkinson"));
+        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(b"inkfall-settings 1\nfont_size=20\n").typeface, 0, "from before it was a setting");
+        assert!(Setting::Typeface.changes_layout());
     }
 }
