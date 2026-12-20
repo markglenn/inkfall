@@ -1,0 +1,19 @@
+FreeType 2.15.0
+Source:  https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
+SHA-256: 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+BLAKE2b: b49bbcf6eae90159b8c3f315a8175d23a0c6a8f8574361aaff1b05d19984b31c
+         000c1d637ba128e6f2f09d984d583f36cc7dd84e196152214f6fc8bed20e810d
+         (matches Arch Linux's freetype2 2.15.0 package recipe, whose source
+         is checked against Werner Lemberg's signature)
+
+The same version as the PC's FreeType, so the device's fonts can come out
+byte for byte the same as scripts/add-font.sh's.
+
+Copied, unmodified: include/, LICENSE.TXT, docs/FTL.TXT, docs/GPLv2.TXT
+(FreeType is FTL OR GPL-2.0-or-later; Inkfall uses it under the FTL), and
+src/ for the modules used: base, autofit, truetype, cff, sfnt, smooth,
+raster, psaux, pshinter, psnames (make/Jam files and ftver.rc left out).
+
+All configuration lives outside this directory: ../../csrc/inkfall_ftoption.h
+and ../../csrc/inkfall_ftmodule.h, chosen in ../../build.rs. Keep this tree
+pristine so an upgrade is: replace include/ and src/, update this file.

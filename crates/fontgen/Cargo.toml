@@ -2,8 +2,18 @@
 name = "inkfall-fontgen"
 version = "0.1.0"
 edition.workspace = true
-description = "Pre-render hinted bitmap fonts (.ifnt) for Inkfall: inkfall-fontconv over the system's FreeType"
+description = "Pre-render hinted bitmap fonts (.ifnt) for Inkfall: inkfall-fontconv over the device's FreeType (or the system's)"
 
 [dependencies]
 inkfall-core = { path = "../core" }
-inkfall-fontconv = { path = "../fontconv", features = ["system"] }
+inkfall-fontconv = { path = "../fontconv" }
+
+[features]
+# Which FreeType converts: one, as both export the same C symbols.
+# `vendored`: the one built from source that the device runs (the default),
+# so fonts made here are byte for byte what the device would make.
+# `system`: the system's (with HarfBuzz), to compare against:
+#   cargo build --release -p inkfall-fontgen --no-default-features --features system --target-dir target/system-ft
+default = ["vendored"]
+vendored = ["inkfall-fontconv/vendored"]
+system = ["inkfall-fontconv/system"]

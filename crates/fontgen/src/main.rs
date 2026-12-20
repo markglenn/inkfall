@@ -1,6 +1,9 @@
 //! Convert a TrueType/OpenType font into an Inkfall bitmap font (`.ifnt`):
 //! the command line around `inkfall-fontconv`, which does the converting
-//! (the device will run the same code), over the system's FreeType.
+//! (the device runs the same code), over the FreeType built from source that
+//! the device runs (`freetype-nostd`), so the files are the same, byte for
+//! byte. Built with `--no-default-features --features system`, it uses the
+//! system's FreeType instead, to compare against.
 //!
 //! FreeType renders every glyph with hinting in true black-and-white mode, so
 //! stems snap to whole pixels and every "i" has the same stem. With `--bpp 2`
@@ -33,10 +36,22 @@
 //!
 //! `--chars` takes exactly the listed codepoints (hex), for icon fonts.
 
+
 use std::process::ExitCode;
 
 use inkfall_core::bitfont::BitmapFont;
-use inkfall_fontconv::{Hint, Options, Progress, Render, charset, system::SystemFace};
+use inkfall_fontconv::{FreeType, Hint, Options, Progress, Render, charset};
+
+#[cfg(all(feature = "system", feature = "vendored"))]
+compile_error!("features `system` and `vendored` both export FreeType's symbols: pick one");
+#[cfg(not(any(feature = "system", feature = "vendored")))]
+compile_error!("needs a FreeType: feature `vendored` (the default) or `system`");
+
+/// The FreeType that converts.
+#[cfg(feature = "vendored")]
+type Face = inkfall_fontconv::vendored::VendoredFace;
+#[cfg(feature = "system")]
+type Face = inkfall_fontconv::system::SystemFace;
 
 struct Args {
     input: String,
@@ -135,8 +150,18 @@ fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     let data = std::fs::read(&args.input).map_err(|e| format!("reading {}: {e}", args.input))?;
-    let mut face = SystemFace::open(data.clone()).map_err(|e| format!("loading {}: {e}", args.input))?;
-    let font = inkfall_fontconv::convert(&mut face, &data, &args.opts, |p| match p {
+    let loading = |e| format!("loading {}: {e}", args.input);
+    let font = convert(&mut Face::open(data.clone()).map_err(loading)?, &data, &args.opts)?;
+    let bytes = font.encode();
+    BitmapFont::parse(&bytes).map_err(|e| format!("self-check failed: {e}"))?;
+    std::fs::write(&args.output, &bytes).map_err(|e| format!("writing {}: {e}", args.output))?;
+    eprintln!("wrote {} ({} KB)", args.output, bytes.len().div_ceil(1024));
+    Ok(())
+}
+
+/// Convert, telling what's made as it goes.
+fn convert(face: &mut impl FreeType, data: &[u8], opts: &Options) -> Result<BitmapFont, String> {
+    inkfall_fontconv::convert(face, data, opts, |p| match p {
         Progress::Axis { tag, value } => eprintln!("axis {}: {value}", String::from_utf8_lossy(&tag).trim()),
         Progress::Ligatures(ligatures) => {
             let shown: Vec<String> = ligatures
@@ -154,17 +179,13 @@ fn run(args: &Args) -> Result<(), String> {
             s.descent,
             s.line_height
         ),
-    })?;
-    let bytes = font.encode();
-    BitmapFont::parse(&bytes).map_err(|e| format!("self-check failed: {e}"))?;
-    std::fs::write(&args.output, &bytes).map_err(|e| format!("writing {}: {e}", args.output))?;
-    eprintln!("wrote {} ({} KB)", args.output, bytes.len().div_ceil(1024));
-    Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use inkfall_fontconv::{Job, Options, Render, system::SystemFace};
+    use super::Face;
+    use inkfall_fontconv::{Job, Options, Render};
 
     /// Step by step, the job makes what `convert` makes, in small steps,
     /// with progress that only grows and ends at the total.
@@ -173,10 +194,10 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fonts-src/AtkinsonHyperlegible-Regular.ttf");
         let data = std::fs::read(path).unwrap();
         let opts = Options { render: Render::Aa, sizes: vec![16, 24], ..Options::default() };
-        let mut face = SystemFace::open(data.clone()).unwrap();
+        let mut face = Face::open(data.clone()).unwrap();
         let whole = inkfall_fontconv::convert(&mut face, &data, &opts, |_| {}).unwrap();
 
-        let mut face = SystemFace::open(data.clone()).unwrap();
+        let mut face = Face::open(data.clone()).unwrap();
         let mut job = Job::new(opts).unwrap();
         let (mut last, mut steps, mut slowest) = (0, 0, std::time::Duration::ZERO);
         let font = loop {

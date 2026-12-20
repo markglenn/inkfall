@@ -44,6 +44,9 @@ static_cell      = "2.1.1"
 inkfall-core = { path = "../crates/core", optional = true }
 # 32-bit Lua numbers: the S3's FPU is single precision.
 lua-nostd    = { path = "../crates/lua", features = ["lua32"], optional = true }
+# Typefaces dropped on the card as TTF/OTF, converted in the background with
+# FreeType built from source (C, like Lua; it allocates through newlib).
+inkfall-fontconv = { path = "../crates/fontconv", features = ["vendored"], optional = true }
 
 
 [features]
@@ -51,7 +54,7 @@ default = ["console-auto"]
 # On the device: log to USB-Serial-JTAG when a host is attached, else UART0.
 console-auto = ["esp-println/auto"]
 # In QEMU: log straight to UART0, which QEMU shows on stdout.
-qemu = ["esp-println/uart", "dep:inkfall-core", "dep:lua-nostd"]
+qemu = ["esp-println/uart", "dep:inkfall-core", "dep:lua-nostd", "dep:inkfall-fontconv"]
 
 # See the workspace's Cargo.toml: zune-jpeg with boxed Huffman tables.
 [patch.crates-io]

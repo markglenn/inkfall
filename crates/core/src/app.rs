@@ -946,7 +946,7 @@ impl<S: Storage> App<S> {
     }
 
     /// The typeface being converted and how far it is (percent), if any.
-    fn font_progress(&self) -> Option<(&str, u8)> {
+    pub fn font_progress(&self) -> Option<(&str, u8)> {
         let job = self.font_job.as_ref()?;
         let (done, total) = if job.started { self.converter.as_ref()?.progress() } else { (0, 1) };
         let part = done.min(total) as f32 / total.max(1) as f32;

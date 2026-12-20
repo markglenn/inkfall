@@ -50,6 +50,8 @@ pub async fn run() -> ! {
     let t = Instant::now();
     let mut app = App::new(Card::new(), fonts);
     app.set_battery(80);
+    // Typefaces on the card as TTF/OTF, converted in the background.
+    app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
     info!("qemu: app ready in {} ms (screens' Lua state {} KB)", t.elapsed().as_millis(), app.ui_memory() / 1024);
     heap_stats();
 
@@ -61,7 +63,20 @@ pub async fn run() -> ! {
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new();
+    let mut converting: Option<(String, Instant)> = None;
     loop {
+        // Log each typeface's conversion: start, and time taken.
+        let now = app.font_progress().map(|(name, _)| String::from(name));
+        if now.as_deref() != converting.as_ref().map(|(n, _)| n.as_str()) {
+            if let Some((name, t)) = converting.take() {
+                info!("qemu: typeface {name} converted in {} ms", t.elapsed().as_millis());
+                heap_stats();
+            }
+            if let Some(name) = now {
+                info!("qemu: converting typeface {name}");
+                converting = Some((name, Instant::now()));
+            }
+        }
         if let Some(ev) = keys.poll() {
             app.set_time(Instant::now().as_millis());
             let t = Instant::now();

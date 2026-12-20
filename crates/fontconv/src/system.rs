@@ -1,6 +1,6 @@
 //! [`FreeType`] over the system's FreeType (freetype-rs), for the PC tool
 //! and the simulator; and a [`Converter`] the simulator's app runs in the
-//! background. Feature `system`.
+//! background ([`SystemConverter`]). Feature `system`.
 
 use std::{
     format,
@@ -10,9 +10,8 @@ use std::{
 };
 
 use freetype::{Library, RenderMode, face::LoadFlag, ffi};
-use inkfall_core::convert::Converter;
 
-use crate::{FreeType, GlyphRef, Job, Metrics, Options, Slot};
+use crate::{FreeType, GlyphRef, Metrics, Slot};
 
 /// A face in the system's FreeType (freetype-rs), with its own library.
 pub struct SystemFace {
@@ -116,33 +115,12 @@ fn set_axes(lib: &Library, face: &mut freetype::Face, axes: &[([u8; 4], f32)]) -
     result
 }
 
-/// Converts typeface files for the app with the system's FreeType, as
-/// `scripts/add-font.sh` does ([`Options::card`]).
-#[derive(Default)]
-pub struct SystemConverter {
-    job: Option<(Job, SystemFace, Rc<Vec<u8>>)>,
-}
+/// Converts typeface files for the app with the system's FreeType.
+pub type SystemConverter = crate::FaceConverter<SystemFace>;
 
-impl Converter for SystemConverter {
-    fn start(&mut self, data: Vec<u8>, axes: &[([u8; 4], f32)]) -> Result<(), String> {
-        self.job = None;
-        let data = Rc::new(data);
-        let face = SystemFace::open(data.clone())?;
-        self.job = Some((Job::new(Options::card(axes.to_vec()))?, face, data));
-        Ok(())
-    }
-
-    fn step(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let (job, face, data) = self.job.as_mut().ok_or("nothing to convert")?;
-        let font = job.step(face, data, |_| {})?;
-        if font.is_some() {
-            self.job = None;
-        }
-        Ok(font.map(|f| f.encode()))
-    }
-
-    fn progress(&self) -> (u64, u64) {
-        self.job.as_ref().map_or((0, 1), |(job, ..)| job.progress())
+impl crate::OpenFace for SystemFace {
+    fn open(data: Rc<Vec<u8>>) -> Result<Self, String> {
+        SystemFace::open(data)
     }
 }
 

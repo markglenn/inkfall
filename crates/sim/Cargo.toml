@@ -8,6 +8,6 @@ default-run = "inkfall-sim"
 [dependencies]
 inkfall-core = { path = "../core" }
 inkfall-epub = { path = "../epub" }
-inkfall-fontconv = { path = "../fontconv", features = ["system"] }
+inkfall-fontconv = { path = "../fontconv", features = ["vendored"] }
 embedded-graphics.workspace = true
 embedded-graphics-simulator = "0.8"

@@ -1,0 +1,13 @@
+[package]
+name = "freetype-nostd"
+version = "0.1.0"
+description = "FreeType for no_std + alloc targets: vendored C FreeType (TrueType, CFF, auto-hinter, renderers) with a small safe face API"
+edition.workspace = true
+# Our code: MIT OR Apache-2.0. The vendored FreeType in vendor/freetype is
+# FTL OR GPL-2.0-or-later, used under the FTL (see its LICENSE.TXT).
+license.workspace = true
+links = "freetype_nostd"
+# Generic on purpose: no Inkfall dependencies, so it can move out later.
+
+[build-dependencies]
+cc = "1"

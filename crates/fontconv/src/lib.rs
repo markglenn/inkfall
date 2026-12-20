@@ -38,6 +38,9 @@ extern crate std;
 
 #[cfg(feature = "system")]
 pub mod system;
+#[cfg(feature = "vendored")]
+pub mod vendored;
+pub mod gsub_styles;
 
 use alloc::{
     format,
@@ -741,5 +744,45 @@ mod tests {
         assert_eq!(kern_dx(-15, 0.5, Render::Mono), -8 * 64);
         assert_eq!(kern_dx(5, 0.1, Render::Aa), 32);
         assert_eq!(kern_dx(-5, 0.1, Render::Aa), -32);
+    }
+}
+
+/// A [`FreeType`] face that opens a font file's bytes, for [`FaceConverter`].
+pub trait OpenFace: FreeType + Sized {
+    fn open(data: alloc::rc::Rc<Vec<u8>>) -> Result<Self, String>;
+}
+
+/// Converts typeface files for the app, a [`Job`] step at a time, as
+/// `scripts/add-font.sh` does ([`Options::card`]), with FreeType `F`.
+pub struct FaceConverter<F> {
+    job: Option<(Job, F, alloc::rc::Rc<Vec<u8>>)>,
+}
+
+impl<F> Default for FaceConverter<F> {
+    fn default() -> Self {
+        Self { job: None }
+    }
+}
+
+impl<F: OpenFace> inkfall_core::convert::Converter for FaceConverter<F> {
+    fn start(&mut self, data: Vec<u8>, axes: &[([u8; 4], f32)]) -> Result<(), String> {
+        self.job = None;
+        let data = alloc::rc::Rc::new(data);
+        let face = F::open(data.clone())?;
+        self.job = Some((Job::new(Options::card(axes.to_vec()))?, face, data));
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let (job, face, data) = self.job.as_mut().ok_or("nothing to convert")?;
+        let font = job.step(face, data, |_| {})?;
+        if font.is_some() {
+            self.job = None;
+        }
+        Ok(font.map(|f| f.encode()))
+    }
+
+    fn progress(&self) -> (u64, u64) {
+        self.job.as_ref().map_or((0, 1), |(job, ..)| job.progress())
     }
 }

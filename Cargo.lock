@@ -196,6 +196,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "freetype-nostd"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "freetype-rs"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,6 +282,7 @@ dependencies = [
 name = "inkfall-fontconv"
 version = "0.1.0"
 dependencies = [
+ "freetype-nostd",
  "freetype-rs",
  "inkfall-core",
  "libm",

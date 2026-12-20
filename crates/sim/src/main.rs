@@ -259,8 +259,8 @@ fn main() -> ExitCode {
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
     // Typefaces dropped on the card as TTF/OTF: made in the background with
-    // the system's FreeType, as the device will with its own.
-    app.set_converter(Box::new(inkfall_fontconv::system::SystemConverter::default()));
+    // the FreeType the device runs, so the files come out the same.
+    app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
     app.set_battery(battery);
     eprintln!("library ready in {:?}", t.elapsed());
     // While developing, the screens come from the repo's file, not the copy
