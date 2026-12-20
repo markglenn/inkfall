@@ -16,6 +16,7 @@ use crate::reader::LinkTarget;
 use crate::{
     cache,
     controls::{self, Action, Context, centre_column},
+    count::{CountRequest, CountService, Counted, Counter, ToWorker, Typeset},
     convert::{self, Converter},
     dict,
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
@@ -261,6 +262,11 @@ impl Fonts {
         &self.books.get(self.typeface.get()).unwrap_or(&self.books[0]).faces
     }
 
+    /// The typeface book text is set in now (see [`set_typeface`](Self::set_typeface)).
+    pub fn current_typeface(&self) -> u16 {
+        self.typeface.get() as u16
+    }
+
     /// Whether typeface `t` (a value of [`Setting::Typeface`]) is on the card.
     pub fn has_typeface(&self, t: u16) -> bool {
         (t as usize) < self.books.len()
@@ -316,21 +322,6 @@ impl Faces for Fonts {
             _ => {}
         }
         self.book().face(s.bold, s.italic)
-    }
-}
-
-/// Fonts plus the hyphenator: everything book typesetting needs.
-struct Typeset<'a> {
-    fonts: &'a Fonts,
-    hyph: &'a Hyphenator,
-}
-
-impl Faces for Typeset<'_> {
-    fn face(&self, s: Style) -> &Font {
-        self.fonts.face(s)
-    }
-    fn hyphenator(&self) -> Option<&Hyphenator> {
-        Some(self.hyph)
     }
 }
 
@@ -606,12 +597,13 @@ fn settings_page(i: usize) -> usize {
 /// every cached page count.
 const LAYOUT_VERSION: u64 = 10;
 
-/// The background job building a book's page counts, one document per tick.
-struct Job<F> {
-    book: usize,
-    stamp: Option<u64>,
-    epub: inkfall_epub::Book<F>,
-    counts: PageCounts,
+/// Where page counting runs (see [`crate::count`]), and the book it's on.
+enum Counting<F> {
+    /// Here, in idle time: the book (by index) and how far it got.
+    Here(Option<(usize, alloc::boxed::Box<Counter<F>>)>),
+    /// On another thread or core: the book asked for (request id, index),
+    /// and whether it was told to pause.
+    Away { service: alloc::boxed::Box<dyn CountService>, asked: Option<(u32, usize)>, paused: bool },
 }
 
 /// Where a reader left a book.
@@ -813,7 +805,9 @@ pub struct App<S: Storage> {
     pages: BTreeMap<String, PageCounts>,
     /// Books still needing page counts, next first; and the one in progress.
     queue: VecDeque<usize>,
-    job: Option<Job<S::File>>,
+    counting: Counting<S::File>,
+    /// The last count request's id.
+    count_id: u32,
     /// Fingerprint of everything that decides page breaks.
     layout: u64,
     /// The screen `draw_ahead` drew: (book, document, page).
@@ -915,7 +909,8 @@ impl<S: Storage> App<S> {
             turned_at: None,
             pages,
             queue,
-            job: None,
+            counting: Counting::Here(None),
+            count_id: 0,
             layout,
             ahead: None,
             tab: Tab::Library,
@@ -1048,7 +1043,7 @@ impl<S: Storage> App<S> {
     /// Is background work (page counting, converting typefaces) still pending?
     pub fn busy(&self) -> bool {
         (self.converter.is_some() && (self.font_job.is_some() || !self.font_queue.is_empty()))
-            || ((self.job.is_some() || !self.queue.is_empty()) && !holding_ahead(&self.screen))
+            || (self.counting_pending() && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.partial())
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
@@ -1087,10 +1082,19 @@ impl<S: Storage> App<S> {
         matches!(&self.screen, Screen::Epub { book, reader } if ahead == Some((*book, reader.key().0, reader.key().1)))
     }
 
-    /// Do one small piece of background work: lay out one document of the
-    /// book being counted. Call when idle. Returns a refresh if what's on
-    /// screen changed (page numbers became exact).
+    /// Do a piece of background work, all of one step of it (a document
+    /// laid out, a book's document counted): [`tick_within`](Self::tick_within)
+    /// with no time limit.
     pub fn tick(&mut self) -> Option<RefreshMode> {
+        self.tick_within(&mut || false)
+    }
+
+    /// Do background work until `out_of_time` says stop, asked between
+    /// small pieces (a few dozen elements of a document parsed, a block
+    /// typeset), so an event never waits long behind it. Call when idle,
+    /// again while [`busy`](Self::busy). Returns a refresh if what's on
+    /// screen changed (page numbers became exact).
+    pub fn tick_within(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<RefreshMode> {
         // Save where the reader is first: one small write.
         if !self.unsaved.is_empty() {
             self.save_progress();
@@ -1101,14 +1105,14 @@ impl<S: Storage> App<S> {
         if let Screen::Epub { reader, .. } = underneath(&mut self.screen)
             && reader.partial()
         {
-            reader.complete(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
+            reader.work(&Typeset { fonts: &self.fonts, hyph: &self.hyph }, out_of_time);
             return None;
         }
         // Then reading: lay out the next document before it's needed.
         if let Screen::Epub { reader, .. } = &mut self.screen
             && reader.wants_look_ahead()
         {
-            reader.look_ahead(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
+            reader.work(&Typeset { fonts: &self.fonts, hyph: &self.hyph }, out_of_time);
             return None;
         }
         // Then a typeface being converted: someone is waiting for it.
@@ -1118,65 +1122,174 @@ impl<S: Storage> App<S> {
         if holding_ahead(&self.screen) {
             return None; // counting resumes in the next chapter
         }
-        if self.job.is_none() {
+        self.count_step(out_of_time)
+    }
+
+    /// Count pages elsewhere from now on (another thread or core: see
+    /// [`crate::count::Worker`]), through `service`. A book being counted
+    /// here starts over there. Call [`collect`](Self::collect) often (the
+    /// runner's idle does) to take its results.
+    pub fn set_count_service(&mut self, service: alloc::boxed::Box<dyn CountService>) {
+        self.requeue_count();
+        self.counting = Counting::Away { service, asked: None, paused: false };
+    }
+
+    /// Is counting waiting on work here: a book to count, or to hand on?
+    fn counting_pending(&self) -> bool {
+        match &self.counting {
+            Counting::Here(job) => job.is_some() || !self.queue.is_empty(),
+            Counting::Away { asked, .. } => asked.is_none() && !self.queue.is_empty(),
+        }
+    }
+
+    /// The book being counted, if any.
+    fn counting_book(&self) -> Option<usize> {
+        match &self.counting {
+            Counting::Here(job) => job.as_ref().map(|(i, _)| *i),
+            Counting::Away { asked, .. } => asked.map(|(_, i)| i),
+        }
+    }
+
+    /// Stop counting the book in progress (the page shape changed).
+    fn cancel_count(&mut self) {
+        match &mut self.counting {
+            Counting::Here(job) => *job = None,
+            Counting::Away { service, asked, .. } => {
+                if asked.take().is_some() {
+                    service.send(ToWorker::Cancel);
+                }
+            }
+        }
+    }
+
+    /// Stop counting the book in progress, to count it again later (first).
+    fn requeue_count(&mut self) {
+        if let Some(i) = self.counting_book() {
+            self.cancel_count();
+            self.queue.push_front(i);
+        }
+    }
+
+    /// A request to count book `i` with the page shape now.
+    fn count_request(&mut self, i: usize) -> CountRequest {
+        self.count_id = self.count_id.wrapping_add(1);
+        let typeface = self.fonts.typeface_name(self.fonts.current_typeface()).into();
+        CountRequest { id: self.count_id, file: self.books[i].file.clone(), layout: self.layout, pbox: page_box(&self.settings), typeface }
+    }
+
+    /// Counting's share of [`tick_within`](Self::tick_within): here, count
+    /// until `out_of_time`; away, ask for the next book.
+    fn count_step(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<RefreshMode> {
+        if self.counting_book().is_none() {
             let i = self.queue.pop_front()?;
-            let file = &self.books[i].file;
-            if self.pages.contains_key(file) {
+            if self.pages.contains_key(&self.books[i].file) {
                 return None;
             }
-            let stamp = self.storage.stamp(file);
-            let epub = self.storage.open(file).and_then(|f| inkfall_epub::Book::open(f).ok())?;
-            self.job = Some(Job { book: i, stamp, epub, counts: PageCounts::default() });
+            let req = self.count_request(i);
+            match &mut self.counting {
+                Counting::Here(job) => match Counter::start(&mut self.storage, req) {
+                    Ok(c) => *job = Some((i, alloc::boxed::Box::new(c))),
+                    Err(_) => return None, // can't be opened: left uncounted
+                },
+                Counting::Away { service, asked, .. } => {
+                    *asked = Some((req.id, i));
+                    service.send(ToWorker::Count(req));
+                    return None;
+                }
+            }
         }
-        let job = self.job.as_mut()?;
-        let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
-        if !job.counts.done(&job.epub) {
-            job.counts.add_document(&mut job.epub, &ts, page_box(&self.settings));
+        let Counting::Here(job) = &mut self.counting else { return None };
+        let (_, counter) = job.as_mut()?;
+        if !counter.step(&Typeset { fonts: &self.fonts, hyph: &self.hyph }, out_of_time) {
             return None;
         }
-        let mut job = self.job.take()?;
-        let file = self.books[job.book].file.clone();
-        if let Some(st) = job.stamp {
-            self.storage.write_cache(&cache::key(&file, "pages"), &cache::write_pages(st, self.layout, &job.counts));
-            self.storage.write_cache(&cache::key(&file, "starts"), &cache::write_starts(st, self.layout, &job.counts.starts));
+        let (i, counter) = job.take()?;
+        self.counted(i, (*counter).finish())
+    }
+
+    /// Take what counting elsewhere has finished, and tell it to pause while
+    /// the heap is short. Returns a refresh if what's on screen changed.
+    /// Nothing to do when counting runs here.
+    pub fn collect(&mut self) -> Option<RefreshMode> {
+        let hold = holding_ahead(&self.screen);
+        let Counting::Away { service, asked, paused } = &mut self.counting else { return None };
+        if hold != *paused {
+            *paused = hold;
+            service.send(ToWorker::Pause(hold));
+        }
+        while let Some(c) = service.poll() {
+            // Results of requests since withdrawn are dropped.
+            if let Some((id, i)) = *asked
+                && c.id == id
+            {
+                *asked = None;
+                return self.counted(i, c);
+            }
+        }
+        None
+    }
+
+    /// Book `i` counted: its counts cached, kept, and given to the reader
+    /// if it's open. Returns a refresh if what's on screen changed.
+    fn counted(&mut self, i: usize, c: Counted) -> Option<RefreshMode> {
+        if c.layout != self.layout || c.file != self.books[i].file {
+            return None;
+        }
+        let mut counts = c.counts?;
+        let file = c.file;
+        if let Some(st) = c.stamp {
+            self.storage.write_cache(&cache::key(&file, "pages"), &cache::write_pages(st, self.layout, &counts));
+            self.storage.write_cache(&cache::key(&file, "starts"), &cache::write_starts(st, self.layout, &counts.starts));
         }
         // Only the reader keeps where pages start (and only if it's this book).
-        let starts = core::mem::take(&mut job.counts.starts);
+        let starts = core::mem::take(&mut counts.starts);
         // The reader gets them even under its menu; screens showing page
         // numbers redraw.
         let shown = match &self.screen {
-            Screen::Detail { book, .. } => *book == job.book,
+            Screen::Detail { book, .. } => *book == i,
             Screen::Epub { .. } | Screen::Menu { .. } | Screen::Contents { .. } | Screen::GoTo { .. } | Screen::Quick { .. } => {
-                reading_book(&self.screen) == Some(job.book)
+                reading_book(&self.screen) == Some(i)
             }
             _ => false,
         };
         if let Screen::Epub { book, reader } = underneath(&mut self.screen)
-            && *book == job.book
+            && *book == i
         {
-            reader.set_page_counts(PageCounts { starts, ..job.counts.clone() });
+            reader.set_page_counts(PageCounts { starts, ..counts.clone() });
             self.ahead = None; // its footer had no page numbers
         }
         // Go to page was choosing a percent: now it's a page.
         if let Screen::GoTo { value, reading, .. } = &mut self.screen
             && let Screen::Epub { book, reader } = &**reading
-            && *book == job.book
+            && *book == i
             && let Some((_, total)) = reader.page_number()
         {
             *value = (total * (*value).min(100) / 100).clamp(1, total);
         }
-        self.pages.insert(file, job.counts);
+        self.pages.insert(file, counts);
         shown.then(|| self.policy.decide(RefreshMode::Fast))
+    }
+
+    /// Take up the page shape the settings make now, if it changed: page
+    /// counts are looked up again (cached ones from an earlier visit to the
+    /// same shape are kept), the rest recounted. Returns whether it changed.
+    fn use_layout(&mut self) -> bool {
+        let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
+        if layout == self.layout {
+            return false;
+        }
+        self.layout = layout;
+        self.cancel_count();
+        (self.pages, self.queue) = load_page_counts(&mut self.storage, &self.books, layout);
+        true
     }
 
     /// Count this book's pages next (the reader is looking at it).
     fn prioritize(&mut self, i: usize) {
-        if self.pages.contains_key(&self.books[i].file) || self.job.as_ref().is_some_and(|j| j.book == i) {
+        if self.pages.contains_key(&self.books[i].file) || self.counting_book() == Some(i) {
             return;
         }
-        if let Some(j) = self.job.take() {
-            self.queue.push_front(j.book);
-        }
+        self.requeue_count();
         self.queue.retain(|&b| b != i);
         self.queue.push_front(i);
     }
@@ -1914,13 +2027,9 @@ impl<S: Storage> App<S> {
             return;
         }
         let old = *laid;
-        let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
-        if layout == self.layout {
+        if !self.use_layout() {
             return;
         }
-        self.layout = layout;
-        self.job = None;
-        (self.pages, self.queue) = load_page_counts(&mut self.storage, &self.books, layout);
         self.ahead = None;
         let Screen::Quick { focus, opened, mut back, .. } = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 }) else { unreachable!() };
         // Plain text keeps its place by the byte its page starts with;
@@ -2357,13 +2466,7 @@ impl<S: Storage> App<S> {
             self.save_settings();
             self.ahead = None; // drawn with the old settings
         }
-        let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
-        let changed = layout != self.layout;
-        if changed {
-            self.layout = layout;
-            self.job = None;
-            (self.pages, self.queue) = load_page_counts(&mut self.storage, &self.books, layout);
-        }
+        let changed = self.use_layout();
         if from_book {
             // Back to the book, laid out again at the same place if the
             // page changed shape.
@@ -3017,7 +3120,7 @@ fn percent(page: usize, pages: usize) -> usize {
 /// version, and the face each text style uses. Bitmap faces by the layout
 /// hash in their header (measuring would load every size of every face);
 /// outline faces by the widths and heights they give a sample.
-fn layout_fingerprint(fonts: &Fonts, b: &PageBox) -> u64 {
+pub(crate) fn layout_fingerprint(fonts: &Fonts, b: &PageBox) -> u64 {
     let mut h = cache::Hash::default().u64(LAYOUT_VERSION);
     for v in [b.width, b.height, b.px as i32] {
         h = h.u64(v as u64);
@@ -4498,7 +4601,7 @@ mod tests {
             assert!(a.busy());
             a.tick();
         }
-        assert!(a.job.is_some() || !a.queue.is_empty(), "counting not done yet");
+        assert!(a.counting_book().is_some() || !a.queue.is_empty(), "counting not done yet");
         assert!(!a.busy(), "counting waits: nothing to do now");
         assert_eq!(a.tick(), None);
         assert!(!a.pages.contains_key("c.epub"));
@@ -4685,5 +4788,203 @@ mod tests {
         let out = ellipsize("A very long title that will not fit", &s, 120);
         assert!(out.ends_with('…') && s.measure(&out) <= 120, "{out}");
         assert_eq!(ellipsize("Short", &s, 120), "Short");
+    }
+
+    /// A card the counting worker reads (its own, as on another core).
+    #[derive(Clone)]
+    struct Card(Vec<(String, Vec<u8>)>);
+    impl Card {
+        fn with(books: &[(String, Vec<u8>)]) -> Self {
+            Card(books.to_vec())
+        }
+    }
+    impl Storage for Card {
+        type File = Vec<u8>;
+        fn list_books(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())
+        }
+        fn open(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.read(name)
+        }
+        fn list_dir(&mut self, dir: &str) -> Vec<String> {
+            let mut names: Vec<String> = self.0.iter().map(|(n, _)| n.clone()).collect();
+            names.sort();
+            crate::dict::tests::list_in(names.iter(), dir)
+        }
+        fn stamp(&mut self, name: &str) -> Option<u64> {
+            self.read(name).map(|b| cache::Hash::default().bytes(&b).0)
+        }
+    }
+
+    /// A worker answered at once, in the test's thread: every message is
+    /// handled, and a poll counts until a book is done.
+    struct Inline {
+        worker: crate::count::Worker<Card>,
+        sent: alloc::rc::Rc<RefCell<Vec<ToWorker>>>,
+    }
+    impl CountService for Inline {
+        fn send(&mut self, msg: ToWorker) {
+            self.sent.borrow_mut().push(msg.clone());
+            self.worker.handle(msg);
+        }
+        fn poll(&mut self) -> Option<Counted> {
+            while self.worker.busy() {
+                if let Some(c) = self.worker.step(&mut || false) {
+                    return Some(c);
+                }
+            }
+            None
+        }
+    }
+
+    /// Counting handed to a worker gives the same counts as counting here,
+    /// cached the same, and the open book's reader gets them.
+    #[test]
+    fn a_worker_counts_what_counting_here_does() {
+        let books = vec![("a.txt".to_owned(), b"x".to_vec()), ("m.epub".to_owned(), long_book()), ("n.epub".to_owned(), epub_with_chapters())];
+        let mut here = App::new(stamped(books.clone()), fonts());
+        while here.busy() {
+            here.tick();
+        }
+        let mut away = App::new(stamped(books.clone()), fonts());
+        let sent = alloc::rc::Rc::new(RefCell::new(Vec::new()));
+        away.set_count_service(alloc::boxed::Box::new(Inline { worker: crate::count::Worker::with_fonts(Card::with(&books), fonts()), sent: sent.clone() }));
+        open_book(&mut away, 1);
+        away.handle(Event::Power); // reading m.epub, before counts exist
+        let mut rounds = 0;
+        while away.busy() || away.counting_book().is_some() {
+            away.tick();
+            away.collect();
+            rounds += 1;
+            assert!(rounds < 100, "counting never ends");
+        }
+        assert_eq!(away.pages, here.pages);
+        assert!(!away.pages.is_empty());
+        for f in ["m.epub", "n.epub"] {
+            for kind in ["pages", "starts"] {
+                let key = cache::key(f, kind);
+                assert_eq!(away.storage.1.borrow().get(&key), here.storage.1.borrow().get(&key), "{key}");
+            }
+        }
+        let Screen::Epub { reader, .. } = &away.screen else { panic!("not reading") };
+        assert_eq!(reader.page_number().map(|p| p.1), Some(here.pages["m.epub"].total()));
+        // The book open was asked for first.
+        let first = sent.borrow().iter().find_map(|m| if let ToWorker::Count(r) = m { Some(r.file.clone()) } else { None });
+        assert_eq!(first.as_deref(), Some("m.epub"));
+    }
+
+    /// A result for a page shape since changed is dropped, and the books
+    /// are asked for again with the new one.
+    #[test]
+    fn a_workers_stale_counts_are_dropped() {
+        /// Holds results until told to let them go.
+        struct Late {
+            inner: Inline,
+            held: Vec<Counted>,
+            release: alloc::rc::Rc<Cell<bool>>,
+        }
+        impl CountService for Late {
+            fn send(&mut self, msg: ToWorker) {
+                // Counted before being told to cancel, as a worker on
+                // another core may have.
+                if let Some(c) = self.inner.poll() {
+                    self.held.push(c);
+                }
+                self.inner.send(msg);
+            }
+            fn poll(&mut self) -> Option<Counted> {
+                if let Some(c) = self.inner.poll() {
+                    self.held.push(c);
+                }
+                if self.release.get() && !self.held.is_empty() { Some(self.held.remove(0)) } else { None }
+            }
+        }
+        let books = vec![("m.epub".to_owned(), long_book())];
+        let mut a = App::new(stamped(books.clone()), fonts());
+        let release = alloc::rc::Rc::new(Cell::new(false));
+        let sent = alloc::rc::Rc::new(RefCell::new(Vec::new()));
+        let inner = Inline { worker: crate::count::Worker::with_fonts(Card::with(&books), fonts()), sent: sent.clone() };
+        a.set_count_service(alloc::boxed::Box::new(Late { inner, held: Vec::new(), release: release.clone() }));
+        a.tick(); // asked for m.epub
+        assert_eq!(a.counting_book(), Some(0));
+        a.collect(); // counted, held back
+        // The page shape changes: the request is withdrawn, then made again.
+        a.settings.step(Setting::FontSize, 1);
+        assert!(a.use_layout());
+        assert!(sent.borrow().contains(&ToWorker::Cancel));
+        release.set(true);
+        let mut rounds = 0;
+        while a.busy() || a.counting_book().is_some() {
+            a.tick();
+            a.collect();
+            rounds += 1;
+            assert!(rounds < 100, "counting never ends");
+        }
+        let fresh = {
+            let mut b = App::new(stamped(books), fonts());
+            b.settings = a.settings;
+            assert!(b.use_layout());
+            while b.busy() {
+                b.tick();
+            }
+            b.pages["m.epub"].clone()
+        };
+        assert_eq!(a.pages["m.epub"], fresh, "counted with the new page shape");
+    }
+
+    /// The worker needs nothing of the app's: started on a thread of its
+    /// own, as the simulator does (and the device will, on its other core).
+    #[test]
+    fn a_worker_runs_on_another_thread() {
+        let books = vec![("m.epub".to_owned(), long_book())];
+        let app = App::new(stamped(books.clone()), fonts());
+        let card = Card::with(&books);
+        let (to, inbox) = std::sync::mpsc::channel::<ToWorker>();
+        let (outbox, from) = std::sync::mpsc::channel::<Counted>();
+        let t = std::thread::spawn(move || {
+            let mut w = crate::count::Worker::with_fonts(card, fonts());
+            w.handle(inbox.recv().unwrap());
+            while w.busy() {
+                if let Some(c) = w.step(&mut || false) {
+                    outbox.send(c).unwrap();
+                }
+            }
+        });
+        let mut app = app;
+        to.send(ToWorker::Count(app.count_request(0))).unwrap();
+        let c = from.recv().unwrap();
+        t.join().unwrap();
+        let mut here = App::new(stamped(books), fonts());
+        while here.busy() {
+            here.tick();
+        }
+        let mut counts = c.counts.expect("counted");
+        assert_eq!(counts.starts.len(), counts.total(), "every page's start");
+        counts.starts.clear(); // the app keeps them for the open book only
+        assert_eq!(counts, here.pages["m.epub"]);
+    }
+
+    /// Background work in the smallest slices (always out of time) ends
+    /// where whole ticks do, in many more of them.
+    #[test]
+    fn ticks_in_slices_match_whole_ticks() {
+        let books = vec![("m.epub".to_owned(), long_book()), ("n.epub".to_owned(), epub_with_chapters())];
+        let mut whole = App::new(stamped(books.clone()), fonts());
+        let mut ticks = 0;
+        while whole.busy() {
+            whole.tick();
+            ticks += 1;
+        }
+        let mut sliced = App::new(stamped(books), fonts());
+        let mut slices = 0;
+        while sliced.busy() {
+            sliced.tick_within(&mut || true);
+            slices += 1;
+        }
+        assert_eq!(sliced.pages, whole.pages);
+        assert!(slices > ticks * 4, "{slices} slices, {ticks} ticks");
     }
 }

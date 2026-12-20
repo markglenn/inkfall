@@ -8,13 +8,13 @@ use embedded_graphics::{
     prelude::*,
     text::{Baseline, Text},
 };
-use inkfall_epub::{Book, Chapter, Source, content::Kind};
+use inkfall_epub::{Book, Chapter, ChapterParse, Source, content::Kind};
 
 use crate::{
     display::Framebuffer,
     display::DARK,
     image::{Bitmap, Depth, Gray},
-    typeset::{Faces, Geometry, Layout, Piece, TLine, paginate, span_px, typeset_blocks, typeset_lines, typeset_with_images},
+    typeset::{Faces, Geometry, Layout, Piece, TLine, Typesetter, paginate, span_px, typeset_blocks, typeset_with_images},
 };
 #[cfg(test)]
 use crate::typeset::typeset;
@@ -54,7 +54,7 @@ pub struct PageHint {
 }
 
 /// Page geometry for book text.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageBox {
     pub left: i32,
     pub top: i32,
@@ -176,6 +176,17 @@ pub struct EpubReader<F> {
     hyphenate: bool,
     /// Page counts for the whole book, once the layout cache has them.
     counts: Option<PageCounts>,
+    /// Background layout under way (see [`work`](EpubReader::work)).
+    job: Option<(Purpose, DocJob)>,
+}
+
+/// What background layout is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The rest of the partial document showing.
+    Complete,
+    /// The next document with something to show after `from`, ahead.
+    Ahead { from: usize },
 }
 
 /// A table-of-contents entry: its document, fragment and nesting depth.
@@ -236,17 +247,37 @@ impl PageCounts {
 
     /// Count the next document.
     pub fn add_document<F: Source>(&mut self, book: &mut Book<F>, faces: &impl Faces, pbox: PageBox) {
+        self.count_document(&mut None, book, faces, pbox, &mut || false);
+    }
+
+    /// Count the next document a piece at a time, until done or
+    /// `out_of_time`: `job` keeps how far it got (start with `None`). True
+    /// when it's counted.
+    pub fn count_document<F: Source>(&mut self, job: &mut Option<DocJob>, book: &mut Book<F>, faces: &impl Faces, pbox: PageBox, out_of_time: &mut dyn FnMut() -> bool) -> bool {
         let spine = self.docs.len();
+        let hyphenate = hyphenates(book);
+        // Only the lines count: no pieces (most of a layout) are made.
+        let j = match job {
+            Some(j) if j.spine() == spine => j,
+            _ => job.insert(DocJob::new(book, spine, true)),
+        };
+        if !j.step(book, faces, pbox, hyphenate, out_of_time) {
+            return false;
+        }
+        let (ch, Layout { lines, .. }) = job.take().expect("just stepped").finish();
+        self.add_counted(book, spine, &ch, &lines, pbox);
+        true
+    }
+
+    /// Record document `spine`, laid out as `lines`.
+    fn add_counted<F: Source>(&mut self, book: &Book<F>, spine: usize, ch: &Chapter, lines: &[TLine], pbox: PageBox) {
         let entries = toc_entries(book);
         self.entries.resize(entries.len(), 0);
-        let ch = book.chapter(spine).unwrap_or_default();
-        // Only the lines count: no pieces (most of a layout) are made.
-        let lines = lay_out_lines(book, &ch, faces, pbox, hyphenates(book));
         if lines.is_empty() {
             self.docs.push(0);
             return;
         }
-        let pages = paginate(&lines, pbox.height);
+        let pages = paginate(lines, pbox.height);
         self.docs.push(pages.len() as u32);
         let (mut block, mut first) = (usize::MAX, 0);
         let mut p = pages.iter().peekable();
@@ -260,7 +291,7 @@ impl PageCounts {
         }
         for (i, e) in entries.iter().enumerate() {
             if e.spine == Some(spine) {
-                self.entries[i] = start_page(&lines, &pages, chapter_block(&ch, e.frag.as_deref())) as u32;
+                self.entries[i] = start_page(lines, &pages, chapter_block(ch, e.frag.as_deref())) as u32;
             }
         }
     }
@@ -299,6 +330,85 @@ pub fn hyphenates<F>(book: &Book<F>) -> bool {
     book.package.language.as_deref().is_none_or(|l| l.to_ascii_lowercase().starts_with("en"))
 }
 
+
+/// One document being laid out a piece at a time, as background work: the
+/// XHTML parsed a few dozen elements at a time, then typeset a few blocks
+/// at a time, so no piece holds up a slow machine for long. Gives exactly
+/// what laying it out at once does (the same parser and typesetter,
+/// stopped and resumed).
+pub struct DocJob {
+    spine: usize,
+    lines_only: bool,
+    stage: Stage,
+}
+
+enum Stage {
+    Parse(alloc::boxed::Box<ChapterParse>),
+    /// Typesetting, with the size each image is shown at, by path (`None`
+    /// until found, a piece of work of its own).
+    Set(alloc::boxed::Box<Typesetter>, Option<BTreeMap<String, (u32, u32)>>),
+    /// Between stages (never seen outside `step`).
+    Moving,
+}
+
+impl DocJob {
+    /// Lay out document `spine` of `book`: its lines alone (for counting
+    /// pages) if `lines_only`. Reads and decompresses the document here.
+    pub fn new<F: Source>(book: &mut Book<F>, spine: usize, lines_only: bool) -> Self {
+        let stage = match book.start_chapter(spine) {
+            Ok(p) => Stage::Parse(alloc::boxed::Box::new(p)),
+            Err(_) => Stage::Set(alloc::boxed::Box::new(Typesetter::new(Chapter::default(), lines_only)), None),
+        };
+        Self { spine, lines_only, stage }
+    }
+
+    /// Lay out document `spine`, already parsed.
+    fn of_chapter(spine: usize, chapter: Chapter, lines_only: bool) -> Self {
+        Self { spine, lines_only, stage: Stage::Set(alloc::boxed::Box::new(Typesetter::new(chapter, lines_only)), None) }
+    }
+
+    pub fn spine(&self) -> usize {
+        self.spine
+    }
+
+    /// Work on it until done or `out_of_time` (asked between pieces). True
+    /// when done: then [`finish`](Self::finish) it.
+    pub fn step<F: Source>(&mut self, book: &mut Book<F>, faces: &impl Faces, pbox: PageBox, hyphenate: bool, out_of_time: &mut dyn FnMut() -> bool) -> bool {
+        loop {
+            match &mut self.stage {
+                Stage::Parse(p) => {
+                    if !p.step(out_of_time) {
+                        return false;
+                    }
+                    let Stage::Parse(p) = core::mem::replace(&mut self.stage, Stage::Moving) else { unreachable!() };
+                    self.stage = Stage::Set(alloc::boxed::Box::new(Typesetter::new(p.finish(), self.lines_only)), None);
+                }
+                Stage::Set(t, sizes @ None) => *sizes = Some(owned_sizes(book, t.chapter(), pbox)),
+                Stage::Set(t, Some(sizes)) => {
+                    let g = Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading };
+                    return t.step(faces, &g, |p| sizes.get(p).copied(), out_of_time);
+                }
+                Stage::Moving => unreachable!(),
+            }
+            if out_of_time() {
+                return false;
+            }
+        }
+    }
+
+    /// The document and its layout (after [`step`](Self::step) said done).
+    pub fn finish(self) -> (Chapter, Layout) {
+        match self.stage {
+            Stage::Set(t, _) => (*t).finish(),
+            _ => (Chapter::default(), Layout::default()),
+        }
+    }
+}
+
+/// [`image_sizes`], keyed by owned paths (kept while the chapter is set).
+fn owned_sizes<F: Source>(book: &mut Book<F>, ch: &Chapter, pbox: PageBox) -> BTreeMap<String, (u32, u32)> {
+    image_sizes(book, ch, pbox).into_iter().map(|(p, s)| (String::from(p), s)).collect()
+}
 
 /// The offset under which a block image is kept in [`Doc::images`]
 /// (inline ones go by their place in the text).
@@ -340,12 +450,6 @@ fn text_start(lines: &[TLine], pieces: &[Piece], ch: &Chapter, i: usize, first: 
 fn page_holding(doc: &Doc, at: Position) -> usize {
     let known = doc.known.start..doc.known.end.min(doc.pages.len());
     known.clone().rev().find(|&p| doc.page_start(p).is_none_or(|s| s <= (at.block, at.offset))).unwrap_or(known.start)
-}
-
-/// [`lay_out`]'s lines alone (for counting pages).
-fn lay_out_lines<F: Source>(book: &mut Book<F>, ch: &Chapter, faces: &impl Faces, pbox: PageBox, hyphenate: bool) -> Vec<TLine> {
-    let sizes = image_sizes(book, ch, pbox);
-    typeset_lines(ch, faces, &Geometry { width: pbox.width, px: pbox.px, hyphenate, leading: pbox.leading }, |p| sizes.get(p).copied())
 }
 
 /// The size each of a chapter's images is shown at, by path.
@@ -568,7 +672,7 @@ impl<F: Source> EpubReader<F> {
         let top = entries.iter().enumerate().filter(|(_, e)| e.depth == 0).map(|(i, _)| i).collect();
         let hyphenate = hyphenates(&book);
         let empty = Doc::empty();
-        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None };
+        let mut r = Self { book, doc: empty, page: 0, ahead: None, looked_ahead: false, sizes, entries, top, pbox, hyphenate, counts: None, job: None };
         let spine = at.spine.min(r.book.spine_len().saturating_sub(1));
         // The hint must be for the page starting at `at`.
         if let Some(h) = hint.filter(|h| h.spine == spine && h.start.0 == at.block) {
@@ -944,7 +1048,13 @@ impl<F: Source> EpubReader<F> {
 
     /// Lay out document `spine`, already parsed.
     fn layout_chapter(&mut self, spine: usize, chapter: Chapter, faces: &impl Faces) -> Doc {
-        let Layout { lines, pieces, .. } = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
+        let lay = lay_out(&mut self.book, &chapter, faces, self.pbox, self.hyphenate);
+        self.doc_of(spine, chapter, lay)
+    }
+
+    /// Document `spine`, laid out whole as `lay`, paginated.
+    fn doc_of(&self, spine: usize, chapter: Chapter, lay: Layout) -> Doc {
+        let Layout { lines, pieces, .. } = lay;
         let mut pages = paginate(&lines, self.pbox.height);
         pages.shrink_to_fit();
         let known = 0..pages.len();
@@ -1040,6 +1150,7 @@ impl<F: Source> EpubReader<F> {
         self.doc = Doc::empty();
         self.ahead = None;
         self.looked_ahead = false;
+        self.job = None;
         let chapter = self.book.chapter(spine).unwrap_or_default();
         let Some(doc) = self.layout_pages(spine, chapter, known.clone(), pages, places, faces) else { return false };
         self.doc = doc;
@@ -1056,6 +1167,11 @@ impl<F: Source> EpubReader<F> {
     /// chapter already parsed). Nothing to do otherwise.
     pub fn complete(&mut self, faces: &impl Faces) {
         if !self.doc.partial {
+            return;
+        }
+        // Begun in the background: finish that.
+        if matches!(&self.job, Some((Purpose::Complete, j)) if j.spine() == self.doc.spine) {
+            self.complete_within(faces, &mut || false);
             return;
         }
         let Doc { spine, chapter, images, .. } = core::mem::replace(&mut self.doc, Doc::empty());
@@ -1123,13 +1239,28 @@ impl<F: Source> EpubReader<F> {
     /// Make `spine` the current document (using the one laid out ahead if it
     /// is that one), at its first page.
     fn load(&mut self, spine: usize, faces: &impl Faces) {
+        let job = self.job.take();
         self.doc = match self.ahead.take() {
             Some(d) if d.spine == spine => d,
             _ => {
                 // Let the old one go first: two chapters at once is what
                 // runs the heap short.
                 self.doc = Doc::empty();
-                self.layout(spine, faces)
+                match job {
+                    // Begun in the background: finish that.
+                    Some((Purpose::Ahead { .. }, mut j)) if j.spine() == spine => {
+                        j.step(&mut self.book, faces, self.pbox, self.hyphenate, &mut || false);
+                        let (chapter, lay) = j.finish();
+                        self.doc_of(spine, chapter, lay)
+                    }
+                    // Further on: still wanted if the documents up to it
+                    // have nothing to show (the next turn finishes it).
+                    Some(j @ (Purpose::Ahead { .. }, _)) if j.1.spine() > spine => {
+                        self.job = Some(j);
+                        self.layout(spine, faces)
+                    }
+                    _ => self.layout(spine, faces),
+                }
             }
         };
         self.looked_ahead = false;
@@ -1152,12 +1283,82 @@ impl<F: Source> EpubReader<F> {
     /// call when idle and [`wants_look_ahead`](Self::wants_look_ahead).
     pub fn look_ahead(&mut self, faces: &impl Faces) {
         self.complete(faces);
-        self.looked_ahead = true;
-        for s in self.doc.spine + 1..self.book.spine_len() {
-            let d = self.layout(s, faces);
+        self.look_ahead_within(faces, &mut || false);
+    }
+
+    /// Is there background layout to do (see [`work`](Self::work))?
+    pub fn has_work(&self) -> bool {
+        self.doc.partial || self.wants_look_ahead()
+    }
+
+    /// Background layout, until done or `out_of_time` (asked between small
+    /// pieces: a few dozen elements parsed, a block typeset): the rest of
+    /// the document a partial page is in, then the next document, ahead.
+    /// What's begun is kept for the next call, or finished by whatever
+    /// needs it sooner (a page turn, a jump).
+    pub fn work(&mut self, faces: &impl Faces, out_of_time: &mut dyn FnMut() -> bool) {
+        if self.doc.partial {
+            self.complete_within(faces, out_of_time);
+        } else if self.wants_look_ahead() {
+            self.look_ahead_within(faces, out_of_time);
+        }
+    }
+
+    /// [`complete`](Self::complete), a piece at a time. The partial page
+    /// keeps showing meanwhile, so the job works on a copy of its chapter.
+    fn complete_within(&mut self, faces: &impl Faces, out_of_time: &mut dyn FnMut() -> bool) {
+        let spine = self.doc.spine;
+        let mut job = match self.job.take() {
+            Some((Purpose::Complete, j)) if j.spine() == spine => j,
+            _ => DocJob::of_chapter(spine, self.doc.chapter.clone(), false),
+        };
+        if !job.step(&mut self.book, faces, self.pbox, self.hyphenate, out_of_time) {
+            self.job = Some((Purpose::Complete, job));
+            return;
+        }
+        let (chapter, lay) = job.finish();
+        let images = core::mem::take(&mut self.doc.images);
+        // Let the partial one go first.
+        self.doc = Doc::empty();
+        let mut doc = self.doc_of(spine, chapter, lay);
+        doc.images = images;
+        self.doc = doc;
+        self.page = self.page.min(self.doc.pages.len().saturating_sub(1));
+        self.prepare_images();
+    }
+
+    /// Lay out the next document with something to show, a piece at a time.
+    fn look_ahead_within(&mut self, faces: &impl Faces, out_of_time: &mut dyn FnMut() -> bool) {
+        let from = self.doc.spine;
+        let mut job = match self.job.take() {
+            Some((Purpose::Ahead { from: f }, j)) if f == from => j,
+            _ if from + 1 >= self.book.spine_len() => {
+                self.looked_ahead = true;
+                return;
+            }
+            _ => DocJob::new(&mut self.book, from + 1, false),
+        };
+        loop {
+            if !job.step(&mut self.book, faces, self.pbox, self.hyphenate, out_of_time) {
+                self.job = Some((Purpose::Ahead { from }, job));
+                return;
+            }
+            let s = job.spine();
+            let (chapter, lay) = job.finish();
+            let d = self.doc_of(s, chapter, lay);
             if !d.lines.is_empty() {
                 self.ahead = Some(d);
+                self.looked_ahead = true;
                 self.prepare_images();
+                return;
+            }
+            if s + 1 >= self.book.spine_len() {
+                self.looked_ahead = true;
+                return;
+            }
+            job = DocJob::new(&mut self.book, s + 1, false);
+            if out_of_time() {
+                self.job = Some((Purpose::Ahead { from }, job));
                 return;
             }
         }
@@ -2123,3 +2324,141 @@ pub(crate) mod speed {
     const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw, darkness: 0 };
 }
 
+
+#[cfg(test)]
+mod background {
+    use super::speed::*;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw, darkness: 0 };
+
+    struct H(crate::app::Fonts, crate::hyphen::Hyphenator);
+    impl Faces for H {
+        fn face(&self, s: inkfall_epub::content::Style) -> &crate::font::Font {
+            self.0.face(s)
+        }
+        fn hyphenator(&self) -> Option<&crate::hyphen::Hyphenator> {
+            Some(&self.1)
+        }
+    }
+
+    /// Every document of `bytes` laid out by a [`DocJob`] in the smallest
+    /// pieces (always out of time) matches laying it out at once; returns
+    /// the longest piece.
+    fn job_matches_whole(name: &str, bytes: Vec<u8>, f: &impl Faces) -> (Duration, String) {
+        let mut book = Book::open(bytes).unwrap();
+        let hy = hyphenates(&book);
+        let mut worst = (Duration::ZERO, String::new());
+        for spine in 0..book.spine_len() {
+            for lines_only in [false, true] {
+                let t = Instant::now();
+                let mut job = DocJob::new(&mut book, spine, lines_only);
+                let mut piece = t.elapsed();
+                let mut pieces = 1;
+                loop {
+                    let t = Instant::now();
+                    let done = job.step(&mut book, f, PBOX, hy, &mut || true);
+                    piece = piece.max(t.elapsed());
+                    if done {
+                        break;
+                    }
+                    pieces += 1;
+                }
+                if piece > worst.0 {
+                    worst = (piece, format!("document {spine}, {pieces} pieces"));
+                }
+                let (ch, lay) = job.finish();
+                let whole = book.chapter(spine).unwrap_or_default();
+                assert!(ch == whole, "{name} document {spine}: chapter differs");
+                let g = Geometry { width: PBOX.width, px: PBOX.px, hyphenate: hy, leading: PBOX.leading };
+                let sizes = image_sizes(&mut book, &whole, PBOX);
+                let (lines, pieces) = if lines_only {
+                    (crate::typeset::typeset_lines(&whole, f, &g, |p| sizes.get(p).copied()), Vec::new())
+                } else {
+                    let l = typeset_with_images(&whole, f, &g, |p| sizes.get(p).copied());
+                    (l.lines, l.pieces)
+                };
+                assert!(lay.lines == lines && lay.pieces == pieces, "{name} document {spine} (lines only: {lines_only}): layout differs");
+            }
+        }
+        worst
+    }
+
+    /// On the card's books (skipped without its fonts).
+    #[test]
+    fn jobs_in_pieces_match_whole_layouts() {
+        let Some(fonts) = sd_fonts() else { return };
+        let f = H(fonts, crate::hyphen::Hyphenator::english());
+        job_matches_whole("long_book", crate::testbooks::long_book(), &f);
+    }
+
+    /// Every book (`INKFALL_BOOKS` for the stress set), and the longest
+    /// piece of background layout in each:
+    /// `INKFALL_BOOKS=$PWD/testbooks cargo test --release -p inkfall-core -- --ignored background_pieces --nocapture`
+    #[test]
+    #[ignore]
+    fn background_pieces() {
+        let Some(fonts) = sd_fonts() else { return };
+        let f = H(fonts, crate::hyphen::Hyphenator::english());
+        let mut all = Duration::ZERO;
+        for path in sd_books() {
+            let (worst, at) = job_matches_whole(&path.display().to_string(), std::fs::read(&path).unwrap(), &f);
+            all = all.max(worst);
+            eprintln!("{:70} longest piece {worst:>8.2?} ({at})", path.file_name().unwrap().to_string_lossy());
+        }
+        eprintln!("longest piece in all: {all:.2?}");
+    }
+
+    /// A reader's background work in the smallest pieces lands where doing
+    /// it at once does: the partial page completed, the next document ahead.
+    #[test]
+    fn reader_work_in_pieces_matches() {
+        let f = super::speed::test_fonts();
+        let bytes = crate::testbooks::long_book();
+        let open = || Book::open(bytes.clone()).unwrap();
+        let counts = PageCounts::build(&mut open(), &f, PBOX);
+        let mid = counts.before(2) + 3;
+        let mut a = EpubReader::open(open(), Position::default(), &f, PBOX);
+        a.set_page_counts(counts.clone());
+        a.go_to_page(mid, &f);
+        let mut b = EpubReader::open(open(), Position::default(), &f, PBOX);
+        b.set_page_counts(counts);
+        b.go_to_page(mid, &f);
+        assert!(a.partial() && b.partial());
+        a.complete(&f);
+        let mut steps = 0;
+        while b.partial() {
+            b.work(&f, &mut || true);
+            steps += 1;
+        }
+        assert!(steps > 1, "done in pieces");
+        assert_eq!((a.position(), a.page_number(), a.doc.pages.clone()), (b.position(), b.page_number(), b.doc.pages.clone()));
+        // Near the document's end: the next one, ahead.
+        while !a.wants_look_ahead() {
+            a.next(&f);
+            b.next(&f);
+        }
+        a.look_ahead(&f);
+        while b.wants_look_ahead() {
+            b.work(&f, &mut || true);
+        }
+        assert_eq!(a.ahead.as_ref().map(|d| (d.spine, d.pages.clone())), b.ahead.as_ref().map(|d| (d.spine, d.pages.clone())));
+        // A turn halfway through looking ahead finishes that job.
+        let mut c = EpubReader::open(open(), a.position(), &f, PBOX);
+        while !c.wants_look_ahead() {
+            c.next(&f);
+        }
+        c.work(&f, &mut || true);
+        assert!(c.job.is_some(), "begun, not done");
+        while c.page + 1 < c.doc.pages.len() {
+            c.next(&f);
+        }
+        assert!(c.next(&f));
+        a.next(&f);
+        while a.page != 0 {
+            a.next(&f);
+        }
+        assert_eq!((c.position(), c.doc.pages.clone()), (a.position(), a.doc.pages.clone()));
+    }
+}

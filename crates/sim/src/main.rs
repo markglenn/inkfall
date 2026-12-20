@@ -53,8 +53,14 @@ use inkfall_core::{
     settings::Frontlight,
 };
 
+mod counting;
 mod host;
 mod qemu;
+
+/// Background work right after a turn stops after this long (about a
+/// fast refresh on the panel), so input never waits much longer.
+const AFTER_TURN_MS: u64 = 300;
+use counting::ThreadCounting;
 use host::{DirStorage, load_fonts};
 
 /// Simulated panel: copies the framebuffer to a simulator display and keeps
@@ -269,7 +275,13 @@ fn main() -> ExitCode {
     inkfall_core::lua::set_output(|_, bytes| eprint!("[lua] {}", String::from_utf8_lossy(bytes)));
     let clock = Instant::now();
     let t = Instant::now();
-    let mut app = App::new(DirStorage(sd), fonts);
+    let mut app = App::new(DirStorage(sd.clone()), fonts);
+    // In a window, pages are counted on a thread of their own, as the
+    // device counts on its second core. Headless, here, between steps, so
+    // screenshots don't depend on timing.
+    if !headless {
+        app.set_count_service(Box::new(ThreadCounting::spawn(sd)));
+    }
     // Typefaces dropped on the card as TTF/OTF: made in the background with
     // the FreeType the device runs, so the files come out the same.
     app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
@@ -312,7 +324,8 @@ fn main() -> ExitCode {
             let _ = panel.present(frames.shown(), mode);
             panel.set_light(app.frontlight());
             let t = Instant::now();
-            let ahead = frames.after_present(app);
+            // Within a fast refresh's time, as on the device.
+            let ahead = frames.after_present(app, || t.elapsed() >= Duration::from_millis(AFTER_TURN_MS));
             eprintln!("{ev:?} -> {mode:?} refresh ({how} in {shown:?}; next page {} in {:?})", if ahead { "drawn" } else { "not drawn" }, t.elapsed());
         }
     };

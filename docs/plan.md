@@ -726,10 +726,57 @@ about 0.5-1.4 s on the device.
   every one of 77,343 pages laid out alone and matching (48 minutes in
   release).
 
-#### 11c. Counting on core 1
+#### 11c. Counting on core 1 (split done; core 1 itself waits for step 8)
 Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, now
 competing with page turns on core 0. Moving it to core 1 is the plan in
 "Concurrency on the device" (step 8); 11a and 11b shrink what it must do.
+- Done (2026-12-20): counting is its own job, `inkfall_core::count`. A
+  `Counter` counts one book a document at a time; a `Worker` owns everything
+  counting needs (its own `Storage`, `Fonts` loaded from it, a
+  `Hyphenator`) and talks to the app only in messages (`ToWorker::Count`,
+  `Cancel`, `Pause` in; `Counted` out, with the request id, layout and file
+  stamp). The app either counts here, in idle time, with its own fonts (QEMU,
+  headless sim, tests), or hands books to a `CountService`
+  (`App::set_count_service`) and takes results in `App::collect`, which the
+  runner's idle calls. Stale results (a request withdrawn, a page shape
+  changed) are dropped; the worker is told to pause while the reader holds
+  two big chapters (`holding_ahead`), as counting here waits. The app still
+  writes the caches: one owner of the card.
+- The simulator's window counts on a thread of its own (`crates/sim/src/
+  counting.rs`); its caches match counting in-process byte for byte (the 5
+  sdcard books). Tests: `a_worker_counts_what_counting_here_does`,
+  `a_workers_stale_counts_are_dropped`, `a_worker_runs_on_another_thread`.
+- Left for step 8: start core 1 (embassy on the app core) running a
+  `Worker`, with a `Storage` that asks core 0's card task over a channel
+  (the shape of `link::RemoteCard`), and wake core 0's loop when a result
+  comes (an embassy `Signal`, not polling). QEMU still counts in-process.
+
+#### 11e. Background work in small pieces (done)
+Every piece of background work was a whole document: parsed, its images
+sized, typeset, paginated in one go. The slowest were 19-25 ms here (SE
+Gibbon, both Ulysses, KJV: typesetting 70-80% of it, parsing the rest),
+about 0.5-1.2 s on the device, with input waiting behind them.
+- Now resumable: `ChapterParse` (epub crate; `Book::start_chapter`) parses
+  64 XML events between checks; `Typesetter` sets a block between checks;
+  `DocJob` runs both, sizing images between them. `App::tick_within(out_of_time)`
+  passes the runner's deadline down, so idle work stops within a piece:
+  counting (`PageCounts::count_document`), completing a page opened alone and
+  looking ahead (`EpubReader::work`; a turn or jump that needs the document
+  sooner finishes the job begun instead of starting over).
+  `Frames::after_present` takes a deadline too (the sim and QEMU: 300 ms,
+  about a fast refresh); it ran an unbounded tick after every turn.
+  `App::tick()` is `tick_within` with no limit (a document per call, as
+  before).
+- Same output by construction (the one-shot functions run the same code to
+  the end) and checked: `background_pieces` steps every document of the 27
+  stress books in the smallest pieces and compares chapter, lines and
+  pieces with laying them out at once. Longest piece: 3.3 ms here (one
+  72 KB block in Leaves of Grass), from 25 ms; most books under 1 ms.
+  Opening a book for counting is under 1 ms.
+- Still single pieces: decoding a page's images after a document is laid
+  out ahead (`prepare_images`), and reading a TTF whole to convert it.
+  Image decoding in a page turn's handler (the page after next) is
+  foreground work: measure on the device.
 
 #### 11d. Smaller wins
 - Firmware size (low priority: 740 KB of code in 16 MB of flash). The

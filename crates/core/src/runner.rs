@@ -17,7 +17,7 @@
 //!     if let Some(mode) = frames.idle(&mut app, out_of_time) { present(frames.shown(), mode) }
 //! }
 //! show(ev): app.set_time(now); if let Some(mode) = app.handle(ev) {
-//!     frames.update(&mut app); present(frames.shown(), mode); frames.after_present(&mut app)
+//!     frames.update(&mut app); present(frames.shown(), mode); frames.after_present(&mut app, out_of_time)
 //! }
 //! ```
 
@@ -200,11 +200,13 @@ impl Frames {
     }
 
     /// Once the refresh has started (or, without a panel to overlap, has
-    /// finished): background work the turn may need (laying out the next
-    /// document near the end of this one), then the next page drawn ahead.
-    /// Returns whether it was drawn.
-    pub fn after_present<S: Storage>(&mut self, app: &mut App<S>) -> bool {
-        app.tick();
+    /// finished): background work the turn may need (saving the place,
+    /// laying out the next document near the end of this one) until
+    /// `out_of_time` (on the device, about when the refresh ends: input
+    /// waits meanwhile), then the next page drawn ahead. Returns whether it
+    /// was drawn.
+    pub fn after_present<S: Storage>(&mut self, app: &mut App<S>, mut out_of_time: impl FnMut() -> bool) -> bool {
+        app.tick_within(&mut out_of_time);
         app.draw_ahead(&mut self.spare)
     }
 
@@ -214,12 +216,17 @@ impl Frames {
     /// in [`Self::shown`]). When `app.busy()` is still true afterwards, call
     /// again soon, after checking for input; else wait for input.
     pub fn idle<S: Storage>(&mut self, app: &mut App<S>, mut out_of_time: impl FnMut() -> bool) -> Option<RefreshMode> {
+        // Page counts from another core or thread, if it counts there.
+        if let Some(mode) = app.collect() {
+            app.render(&mut self.shown);
+            return Some(mode);
+        }
         if !app.busy() {
             app.draw_ahead(&mut self.spare);
             return None;
         }
         while app.busy() && !out_of_time() {
-            if let Some(mode) = app.tick() {
+            if let Some(mode) = app.tick_within(&mut out_of_time) {
                 app.render(&mut self.shown);
                 return Some(mode);
             }

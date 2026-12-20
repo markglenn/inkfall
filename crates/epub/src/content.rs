@@ -231,25 +231,101 @@ impl Chapter {
     pub fn parse_styled(xhtml: &str, dir: &str, sheet: &Stylesheet) -> Self {
         let mut p = Parser { sheet: alloc::borrow::Cow::Borrowed(sheet), ..Parser::default() };
         for ev in Reader::new(xhtml) {
-            match ev {
-                Event::Start { name, attrs } => {
-                    if p.skip == 0
-                        && let Some(id) = xml::attr(&attrs, "id")
-                    {
-                        let note = xml::attr(&attrs, "type").is_some_and(|t| t.split_whitespace().any(|t| matches!(t, "footnote" | "endnote" | "rearnote" | "note")))
-                            || xml::attr(&attrs, "role").is_some_and(|r| matches!(r, "doc-footnote" | "doc-endnote"));
-                        p.pending_anchor = Some(p.out.anchors.len());
-                        p.out.anchors.push((String::from(id), p.out.blocks.len()));
-                        p.out.anchor_info.push(AnchorInfo { end: p.out.blocks.len() + 1, note });
-                    }
-                    p.start(lower(name), &attrs, dir);
+            p.feed(ev, dir);
+        }
+        p.finish()
+    }
+}
+
+/// How many XML events [`ChapterParse::step`] reads between asking whether
+/// its time is up: a few microseconds' worth.
+const EVENTS_PER_CHECK: usize = 64;
+
+/// A chapter being parsed a piece at a time, so a long one doesn't hold up
+/// a slow machine (background layout). Gives exactly what
+/// [`Chapter::parse_styled`] does: the same parser, fed the same events.
+pub struct ChapterParse {
+    /// Borrows `xhtml` and `sheet`, as `'static`: declared before them, so
+    /// it's dropped first. `None` once finished.
+    state: Option<(Reader<'static>, Parser<'static, 'static>)>,
+    /// Never changed or dropped while `state` borrows it (a `String` that
+    /// moves keeps its bytes where they are).
+    #[allow(dead_code)]
+    xhtml: String,
+    dir: String,
+    /// Likewise: `Rc` contents never move.
+    #[allow(dead_code)]
+    sheet: Rc<Stylesheet>,
+}
+
+impl ChapterParse {
+    pub fn new(xhtml: String, dir: String, sheet: Rc<Stylesheet>) -> Self {
+        // SAFETY: both point into heap memory owned by the value returned
+        // (the string's bytes, the `Rc`'s contents), which neither moves
+        // nor is freed before `state` is dropped (see the field order), and
+        // nothing borrowed leaves this type: `finish` returns an owned
+        // `Chapter`.
+        let text: &'static str = unsafe { &*(xhtml.as_str() as *const str) };
+        let sh: &'static Stylesheet = unsafe { &*(&*sheet as *const Stylesheet) };
+        let parser = Parser { sheet: alloc::borrow::Cow::Borrowed(sh), ..Parser::default() };
+        Self { state: Some((Reader::new(text), parser)), xhtml, dir, sheet }
+    }
+
+    /// Parse until done or `out_of_time` (asked every few dozen events).
+    /// True when the whole document has been read.
+    pub fn step(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> bool {
+        let Some((reader, parser)) = self.state.as_mut() else { return true };
+        loop {
+            for _ in 0..EVENTS_PER_CHECK {
+                match reader.next() {
+                    Some(ev) => parser.feed(ev, &self.dir),
+                    None => return true,
                 }
-                Event::End { name } => p.end(&lower(name)),
-                Event::Text(t) if p.in_style => p.style_text.push_str(t),
-                Event::Text(t) if p.skip == 0 => p.text(&xml::unescape_cow(t)),
-                Event::Text(_) => {}
+            }
+            if out_of_time() {
+                return false;
             }
         }
+    }
+
+    /// The chapter, parsing whatever is left first.
+    pub fn finish(mut self) -> Chapter {
+        let Some((mut reader, mut parser)) = self.state.take() else { return Chapter::default() };
+        for ev in reader.by_ref() {
+            parser.feed(ev, &self.dir);
+        }
+        drop(reader);
+        parser.finish()
+    }
+}
+
+impl<'x> Parser<'_, 'x> {
+    /// One XML event.
+    fn feed(&mut self, ev: Event<'x>, dir: &str) {
+        let p = self;
+        match ev {
+            Event::Start { name, attrs } => {
+                if p.skip == 0
+                    && let Some(id) = xml::attr(&attrs, "id")
+                {
+                    let note = xml::attr(&attrs, "type").is_some_and(|t| t.split_whitespace().any(|t| matches!(t, "footnote" | "endnote" | "rearnote" | "note")))
+                        || xml::attr(&attrs, "role").is_some_and(|r| matches!(r, "doc-footnote" | "doc-endnote"));
+                    p.pending_anchor = Some(p.out.anchors.len());
+                    p.out.anchors.push((String::from(id), p.out.blocks.len()));
+                    p.out.anchor_info.push(AnchorInfo { end: p.out.blocks.len() + 1, note });
+                }
+                p.start(lower(name), &attrs, dir);
+            }
+            Event::End { name } => p.end(&lower(name)),
+            Event::Text(t) if p.in_style => p.style_text.push_str(t),
+            Event::Text(t) if p.skip == 0 => p.text(&xml::unescape_cow(t)),
+            Event::Text(_) => {}
+        }
+    }
+
+    /// The chapter, after the last event.
+    fn finish(mut self) -> Chapter {
+        let p = &mut self;
         p.flush();
         // Anchors past the last block (e.g. on an empty trailing div) point at it.
         let last = p.out.blocks.len().saturating_sub(1);
@@ -258,7 +334,7 @@ impl Chapter {
             info.end = info.end.clamp(a.1 + 1, last + 1);
         }
         // No spare capacity: the chapter is kept while it's read.
-        let mut out = p.out;
+        let mut out = core::mem::take(&mut p.out);
         out.blocks.shrink_to_fit();
         out.anchors.shrink_to_fit();
         out.anchor_info.shrink_to_fit();

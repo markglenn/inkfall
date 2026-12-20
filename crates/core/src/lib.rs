@@ -9,6 +9,7 @@ pub mod app;
 pub mod bitfont;
 pub mod cache;
 pub mod controls;
+pub mod count;
 pub mod convert;
 pub mod dict;
 pub mod display;

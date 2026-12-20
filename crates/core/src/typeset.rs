@@ -337,18 +337,102 @@ fn typeset_into(
     at_start: bool,
     lines_only: bool,
 ) -> Layout {
-    let blocks = blocks.start.min(ch.blocks.len())..blocks.end.min(ch.blocks.len());
-    // Room for a little more than books need (a line per ~30 bytes of text
-    // at the default size, a piece per ~5): growing by doubling would peak
-    // at twice that, and then some, while it copies.
-    let text: usize = ch.blocks[blocks.clone()].iter().map(|b| b.text.len()).sum();
-    let lines = text / 24 + blocks.len();
-    let pieces = if lines_only { 0 } else { text / 4 + blocks.len() };
-    let mut lay = Layout { lines: Vec::with_capacity(lines), pieces: Vec::with_capacity(pieces), lines_only };
-    let mut scratch = Scratch::default();
-    let cache = &mut scratch;
-    let mut prev: Option<&Kind> = blocks.start.checked_sub(1).map(|i| &ch.blocks[i].kind);
-    for (bi, b) in ch.blocks.iter().enumerate().take(blocks.end).skip(blocks.start) {
+    let mut run = Underway::new(ch, blocks, at_start, lines_only);
+    set_blocks(ch, &mut run, &mut Scratch::default(), faces, g, &image_size, &mut || false);
+    run.lay.shrink();
+    run.lay
+}
+
+/// How far typesetting a run of blocks has got: the lines so far, and the
+/// blocks left.
+struct Underway {
+    lay: Layout,
+    next: usize,
+    end: usize,
+    /// Nothing before the run has a line (it starts the first page).
+    at_start: bool,
+}
+
+impl Underway {
+    fn new(ch: &Chapter, blocks: Range<usize>, at_start: bool, lines_only: bool) -> Self {
+        let blocks = blocks.start.min(ch.blocks.len())..blocks.end.min(ch.blocks.len());
+        // Room for a little more than books need (a line per ~30 bytes of text
+        // at the default size, a piece per ~5): growing by doubling would peak
+        // at twice that, and then some, while it copies.
+        let text: usize = ch.blocks[blocks.clone()].iter().map(|b| b.text.len()).sum();
+        let lines = text / 24 + blocks.len();
+        let pieces = if lines_only { 0 } else { text / 4 + blocks.len() };
+        let lay = Layout { lines: Vec::with_capacity(lines), pieces: Vec::with_capacity(pieces), lines_only };
+        Self { lay, next: blocks.start, end: blocks.end, at_start }
+    }
+}
+
+/// A whole chapter being typeset a few blocks at a time, so a long one
+/// doesn't hold up a slow machine (background layout). Gives exactly what
+/// [`typeset_with_images`] (or [`typeset_lines`]) does: the same code,
+/// stopped and resumed between blocks.
+pub struct Typesetter {
+    /// Its hyphenation memo borrows words of `chapter`'s text: declared
+    /// first, so it's dropped first.
+    scratch: Scratch<'static>,
+    /// Never changed while `scratch` borrows from it (its blocks' text
+    /// stays where it is when the chapter moves).
+    chapter: Chapter,
+    run: Underway,
+}
+
+impl Typesetter {
+    /// Typeset `chapter`: its lines alone if `lines_only` (as page counting needs).
+    pub fn new(chapter: Chapter, lines_only: bool) -> Self {
+        let run = Underway::new(&chapter, 0..chapter.blocks.len(), true, lines_only);
+        Self { scratch: Scratch::default(), chapter, run }
+    }
+
+    pub fn chapter(&self) -> &Chapter {
+        &self.chapter
+    }
+
+    /// Set blocks until done or `out_of_time` (asked after each block).
+    /// True when every block is set.
+    pub fn step(&mut self, faces: &impl Faces, g: &Geometry, image_size: impl Fn(&str) -> Option<(u32, u32)>, out_of_time: &mut dyn FnMut() -> bool) -> bool {
+        // SAFETY: `scratch` keeps only slices of the blocks' text, which
+        // live on the heap as long as `chapter` does and never change; it
+        // is dropped (or cleared, in `finish`) before `chapter` is.
+        let ch: &'static Chapter = unsafe { &*(&self.chapter as *const Chapter) };
+        set_blocks(ch, &mut self.run, &mut self.scratch, faces, g, &image_size, out_of_time)
+    }
+
+    pub fn done(&self) -> bool {
+        self.run.next >= self.run.end
+    }
+
+    /// The chapter and its layout (call when [`done`](Self::done)).
+    pub fn finish(self) -> (Chapter, Layout) {
+        let Self { scratch, chapter, mut run } = self;
+        drop(scratch);
+        run.lay.shrink();
+        (chapter, run.lay)
+    }
+}
+
+/// Set the blocks left in `run`, asking `out_of_time` after each. True
+/// when none is left.
+fn set_blocks<'t>(
+    ch: &'t Chapter,
+    run: &mut Underway,
+    cache: &mut Scratch<'t>,
+    faces: &impl Faces,
+    g: &Geometry,
+    image_size: &impl Fn(&str) -> Option<(u32, u32)>,
+    out_of_time: &mut dyn FnMut() -> bool,
+) -> bool {
+    let image_size = |p: &str| image_size(p);
+    let at_start = run.at_start;
+    while run.next < run.end {
+        let bi = run.next;
+        let b = &ch.blocks[bi];
+        let prev: Option<&Kind> = bi.checked_sub(1).map(|i| &ch.blocks[i].kind);
+        let lay = &mut run.lay;
         let body = g.px;
         let em = body as i32;
         let first = at_start && lay.lines.is_empty();
@@ -378,7 +462,7 @@ fn typeset_into(
                 });
                 let indent = indent_of(0);
                 let left = left.max(-indent);
-                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
+                set_block(lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, r.align.unwrap_or(Align::Center));
                 if let Some(l) = lay.lines.get_mut(start) {
                     // A heading in parts ("Chapter 1" / its title) stays together.
                     let after_heading = matches!(prev, Some(Kind::Heading(_)));
@@ -411,7 +495,7 @@ fn typeset_into(
                     i => i,
                 };
                 let left = left.max(-indent);
-                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, align);
+                set_block(lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, px, g.width - left - right, indent, left, align);
                 let default_gap = match () {
                     _ if b.css.marker.is_some() => em / 4,
                     _ if unstyled => em / 2,
@@ -423,12 +507,12 @@ fn typeset_into(
                 }
             }
             Kind::Pre => {
-                set_block(&mut lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
+                set_block(lay, cache, bi, b, block_images(ch, bi), &image_size, faces, g, r.px.unwrap_or(body), g.width - left - right, 0, left, Align::Left);
                 if let Some(l) = lay.lines.get_mut(start) {
                     l.gap_before = if first { 0 } else { r.gap.unwrap_or(0) };
                 }
             }
-            Kind::Break => fixed_line(&mut lay, bi, Fixed::SceneBreak, Style::default(), faces, g, body, leading(body, g.leading) / 2),
+            Kind::Break => fixed_line(lay, bi, Fixed::SceneBreak, Style::default(), faces, g, body, leading(body, g.leading) / 2),
             Kind::Image(path) => match image_size(path) {
                 Some((w, h)) => {
                     let w = (w as i32).min(g.width);
@@ -448,7 +532,7 @@ fn typeset_into(
                         image: Some((((g.width - w) / 2) as i16, w as u16)),
                     });
                 }
-                None => fixed_line(&mut lay, bi, Fixed::Illustration, Style { italic: true, ..Style::default() }, faces, g, body, leading(body, g.leading) / 2),
+                None => fixed_line(lay, bi, Fixed::Illustration, Style { italic: true, ..Style::default() }, faces, g, body, leading(body, g.leading) / 2),
             },
         }
         if b.css.break_before
@@ -502,10 +586,12 @@ fn typeset_into(
                 l.frame = Some(LineFrame { x0: x0 as i16, x1: x1 as i16, top, bottom, pad: pad as i16 });
             }
         }
-        prev = Some(&b.kind);
+        run.next = bi + 1;
+        if run.next < run.end && out_of_time() {
+            return false;
+        }
     }
-    lay.shrink();
-    lay
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

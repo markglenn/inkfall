@@ -99,7 +99,7 @@ pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
             let drawn = t.elapsed().as_millis();
             port.borrow_mut().send_frame(frames.shown(), mode, app.frontlight());
             let t = Instant::now();
-            let ahead = frames.after_present(&mut app);
+            let ahead = frames.after_present(&mut app, || t.elapsed() >= Duration::from_millis(300));
             info!(
                 "{ev:?} -> {mode:?}: handled {handled} ms, {how} {drawn} ms; next page {} in {} ms",
                 if ahead { "drawn" } else { "not drawn" },

@@ -14,9 +14,9 @@ mod toc;
 pub mod xml;
 mod zip;
 
-use alloc::{string::String, vec::Vec};
+use alloc::{rc::Rc, string::String, vec::Vec};
 
-pub use content::{Chapter, compose_accents};
+pub use content::{Chapter, ChapterParse, compose_accents};
 pub use opf::Package;
 pub use toc::TocEntry;
 pub use zip::Zip;
@@ -71,7 +71,7 @@ pub struct Book<S> {
     sheets: Vec<(String, css::Stylesheet)>,
     /// Combined stylesheets by the list of links a document has (usually
     /// the same list for every chapter), so they're combined once.
-    combined: Vec<(Vec<String>, css::Stylesheet)>,
+    combined: Vec<(Vec<String>, Rc<css::Stylesheet>)>,
 }
 
 impl<S: Source> Book<S> {
@@ -97,9 +97,16 @@ impl<S: Source> Book<S> {
 
     /// Parse the `i`th document in reading order.
     pub fn chapter(&mut self, i: usize) -> Result<Chapter, Error> {
+        Ok(self.start_chapter(i)?.finish())
+    }
+
+    /// Start parsing the `i`th document in reading order, to go on a piece
+    /// at a time ([`ChapterParse::step`]): the document is read and
+    /// decompressed, and its stylesheets parsed (once per book), here.
+    pub fn start_chapter(&mut self, i: usize) -> Result<ChapterParse, Error> {
         let path = self.package.spine.get(i).ok_or(Error::Corrupt("spine index out of range"))?.clone();
         let bytes = self.zip.read(&path)?;
-        let xhtml = String::from_utf8_lossy(&bytes);
+        let xhtml = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let dir = path::dir_of(&path);
         let links = content::stylesheet_links(&xhtml, dir);
         let i = match self.combined.iter().position(|(l, _)| *l == links) {
@@ -116,11 +123,12 @@ impl<S: Source> Book<S> {
                         sheet.extend(s);
                     }
                 }
-                self.combined.push((links, sheet));
+                self.combined.push((links, Rc::new(sheet)));
                 self.combined.len() - 1
             }
         };
-        Ok(Chapter::parse_styled(&xhtml, dir, &self.combined[i].1))
+        let dir = String::from(dir);
+        Ok(ChapterParse::new(xhtml, dir, self.combined[i].1.clone()))
     }
 
     /// Uncompressed size of each spine document: a cheap stand-in for how much
