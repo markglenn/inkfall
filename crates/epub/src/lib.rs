@@ -16,7 +16,7 @@ mod zip;
 
 use alloc::{string::String, vec::Vec};
 
-pub use content::Chapter;
+pub use content::{Chapter, compose_accents};
 pub use opf::Package;
 pub use toc::TocEntry;
 pub use zip::Zip;

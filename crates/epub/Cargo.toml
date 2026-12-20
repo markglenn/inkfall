@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+unicode-normalization = { version = "0.1.26", default-features = false }
 xmlparser = { version = "0.13", default-features = false }
 
 [dev-dependencies]

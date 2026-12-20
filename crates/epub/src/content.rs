@@ -661,6 +661,16 @@ impl<'x> Parser<'_, 'x> {
     }
 
     fn push_styled(&mut self, c: char, style: Style) {
+        // A combining accent after a letter it composes with: the letter
+        // becomes the precomposed one, in the letter's span. The fonts can't
+        // place loose marks, and text stored decomposed (NFD: Vietnamese,
+        // many headings) would show them detached. One mark at a time, so
+        // stacked marks compose in turn (e + dot below + circumflex = ệ).
+        if let Some(composed) = compose_onto(&self.text, c) {
+            self.text.pop();
+            self.text.push(composed);
+            return;
+        }
         self.block_pre |= self.top().pre && c != '\n';
         if self.spans.last().is_none_or(|s| s.style != style) {
             // A style change right where the previous span began replaces it.
@@ -801,6 +811,34 @@ impl<'x> Parser<'_, 'x> {
     }
 }
 
+
+/// `text` with decomposed accents composed (see [`Chapter::parse`]): for
+/// plain-text books. Text without combining marks comes back as it is.
+pub fn compose_accents(text: String) -> String {
+    if !text.chars().any(unicode_normalization::char::is_combining_mark) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match compose_onto(&out, c) {
+            Some(composed) => {
+                out.pop();
+                out.push(composed);
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// The character `mark` and the last character of `text` compose into, if
+/// `mark` is a combining mark and they do (canonical composition, as NFC).
+fn compose_onto(text: &str, mark: char) -> Option<char> {
+    if !unicode_normalization::char::is_combining_mark(mark) {
+        return None;
+    }
+    unicode_normalization::char::compose(text.chars().next_back()?, mark)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +846,23 @@ mod tests {
 
     fn runs(b: &Block) -> Vec<(&str, bool, bool)> {
         b.runs().map(|(t, s)| (t, s.bold, s.italic)).collect()
+    }
+
+    #[test]
+    fn decomposed_accents_compose() {
+        // "Café" with a loose acute; Vietnamese "Việt" with dot below then
+        // circumflex; a mark nothing composes with stays; small caps too;
+        // and an accent in a span of its own joins the letter's span.
+        let c = Chapter::parse(
+            "<html><body><p>Cafe\u{301} Vie\u{323}\u{302}t q\u{301}</p>\
+             <p style=\"font-variant: small-caps\">e\u{301}te\u{301}</p>\
+             <p>Cafe<b>\u{301}</b>!</p></body></html>",
+            "OEBPS",
+        );
+        assert_eq!(c.blocks[0].text, "Café Việt q\u{301}");
+        assert_eq!(c.blocks[1].text, "ÉTÉ");
+        assert_eq!(runs(&c.blocks[2]), [("Café!", false, false)]);        assert_eq!(compose_accents("Vie\u{323}\u{302}t".into()), "Việt");
+        assert_eq!(compose_accents("plain".into()), "plain");
     }
 
     #[test]
