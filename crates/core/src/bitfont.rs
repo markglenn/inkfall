@@ -1,11 +1,11 @@
 //! Pre-rendered bitmap fonts (`.ifnt`), made on the PC by `inkfall-fontgen`
-//! with FreeType's hinting, so every stem lands on whole pixels. Drawing is a
-//! copy of 1-bit glyph images: crisper and cheaper than rasterizing outlines.
+//! with FreeType. Drawing is a copy of 2-bit glyph images: crisper and
+//! cheaper than rasterizing outlines.
 //!
 //! Format (little-endian), one file holds several sizes of one face:
 //!
 //! ```text
-//! "IFNT" u16 version(=4) u16 size_count u64 layout_hash
+//! "IFNT" u16 version(=5) u16 size_count u64 layout_hash
 //! u32 ligature_count
 //! ligature_count x { u32 pair (left_cp << 16 | right_cp)  u32 ligature_cp }  (sorted by pair)
 //! per size:
@@ -15,10 +15,12 @@
 //!   kern_count  x { u32 left_cp  u32 right_cp  i16 dx }      (sorted by (left, right))
 //!   bitmap_bytes   (each glyph: rows of ceil(w*bpp/8) bytes, MSB first)
 //! ```
+//! Advances and kerning `dx` are in 64ths of a pixel (version 5; earlier
+//! versions had whole pixels, and read as 64ths), so text adds them up
+//! exactly and rounds only where each glyph is drawn: no rounding error
+//! piling up across a word.
 //! Pixels are ink levels: 1 bpp is 0 or 1 (= level 3); 2 bpp is 0 (paper) to 3
-//! (black). In 2-bpp fonts, levels 2-3 are exactly the hinted black-and-white
-//! rendering, and levels 1-2 only soften its edges, so a fast 1-bit refresh
-//! (which shows levels 2-3 as black) still gets crisp text.
+//! (black). A fast 1-bit refresh shows levels 2-3 as black.
 //! Glyphs are sorted by codepoint. `top` is the distance from the baseline up to
 //! the glyph's first row; `left` is the offset from the pen position.
 //!
@@ -27,7 +29,7 @@
 //! the text, left to right and repeatedly, so "ffi" is ("f" + "f") + "i" ->
 //! "ﬀ" + "i" -> "ﬃ". Only ligatures with a codepoint of their own can be
 //! listed; `inkfall-fontgen` finds them by shaping letter pairs and triples.
-//! Version 3 files (no ligature table) still read.
+//! Version 3 files (no ligature table) and version 4 still read.
 //!
 //! `layout_hash` covers everything that decides where text breaks (sizes,
 //! vertical metrics, advances, kerning), so layout caches can be checked
@@ -49,7 +51,13 @@ use crate::cache::Hash;
 use inkfall_epub::Source;
 
 pub const MAGIC: &[u8; 4] = b"IFNT";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
+
+/// What a file's advances and kerning are multiplied by to make 64ths of a
+/// pixel: 1 from version 5, 64 before (whole pixels).
+fn unit(version: u16) -> i16 {
+    if version >= 5 { 1 } else { 64 }
+}
 /// Magic, version, size count, layout hash.
 const FILE_HEADER: usize = 16;
 /// Pair, ligature.
@@ -73,6 +81,7 @@ fn stride_of(width: u16, bpp: u8) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
     pub codepoint: u32,
+    /// In 64ths of a pixel.
     pub advance: i16,
     pub left: i16,
     pub top: i16,
@@ -110,7 +119,7 @@ pub struct Size {
     pub bpp: u8,
     /// Sorted by codepoint.
     pub glyphs: Vec<Glyph>,
-    /// Sorted by (left, right).
+    /// Sorted by (left, right); `dx` in 64ths of a pixel.
     pub kerning: Vec<(u32, u32, i16)>,
 }
 
@@ -174,12 +183,13 @@ impl BitmapFont {
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
         let mut r = Reader { data, pos: 0 };
         let (count, _, version) = file_header(&mut r)?;
+        let unit = unit(version);
         let ligatures = if version >= 4 { ligature_table(&mut r)? } else { Vec::new() };
         let mut sizes = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let h = SizeHead::read(&mut r)?;
-            let heads = glyph_heads(&mut r, h.glyphs)?;
-            let kerning = kern_pairs(&mut r, h.kerns)?;
+            let heads = glyph_heads(&mut r, h.glyphs, unit)?;
+            let kerning = kern_pairs(&mut r, h.kerns, unit)?;
             let bitmap = r.take(h.bitmap_bytes)?;
             let mut glyphs = Vec::with_capacity(heads.len());
             for g in heads {
@@ -291,11 +301,13 @@ impl Metrics {
         self.index(c).or_else(|| self.index('?'))
     }
 
+    /// Advance of glyph `i`, in 64ths of a pixel.
     pub fn advance(&self, i: usize) -> i16 {
         self.advances[i]
     }
 
-    /// Kerning between glyphs `a` and `b` (indexes from [`index`](Self::index)).
+    /// Kerning between glyphs `a` and `b` (indexes from [`index`](Self::index)),
+    /// in 64ths of a pixel.
     pub fn kern_at(&self, a: usize, b: usize) -> i16 {
         let key = ((a as u32) << 16) | b as u32;
         self.kern_pairs.binary_search(&key).map_or(0, |i| self.kern_dx[i])
@@ -525,7 +537,7 @@ fn file_header(r: &mut Reader) -> Result<(u16, u64, u16), &'static str> {
         return Err("not an .ifnt file");
     }
     let version = r.u16()?;
-    if !matches!(version, 3 | VERSION) {
+    if !matches!(version, 3 | 4 | VERSION) {
         return Err("unsupported .ifnt version (rebuild fonts with make-fonts.sh)");
     }
     Ok((r.u16()?, r.u64()?, version))
@@ -548,20 +560,21 @@ fn ligature_table(r: &mut Reader) -> Result<Vec<(u32, u32, u32)>, &'static str> 
     Ok(out)
 }
 
-fn glyph_heads(r: &mut Reader, n: usize) -> Result<Vec<GlyphHead>, &'static str> {
+/// `unit`: see [`unit`].
+fn glyph_heads(r: &mut Reader, n: usize, unit: i16) -> Result<Vec<GlyphHead>, &'static str> {
     let mut heads = Vec::with_capacity(n);
     for _ in 0..n {
-        let (codepoint, advance, left, top) = (r.u32()?, r.i16()?, r.i16()?, r.i16()?);
+        let (codepoint, advance, left, top) = (r.u32()?, r.i16()?.saturating_mul(unit), r.i16()?, r.i16()?);
         let (width, height, offset) = (r.u16()?, r.u16()?, r.u32()?);
         heads.push(GlyphHead { codepoint, advance, left, top, width, height, offset });
     }
     Ok(heads)
 }
 
-fn kern_pairs(r: &mut Reader, n: usize) -> Result<Vec<(u32, u32, i16)>, &'static str> {
+fn kern_pairs(r: &mut Reader, n: usize, unit: i16) -> Result<Vec<(u32, u32, i16)>, &'static str> {
     let mut pairs = Vec::with_capacity(n);
     for _ in 0..n {
-        pairs.push((r.u32()?, r.u32()?, r.i16()?));
+        pairs.push((r.u32()?, r.u32()?, r.i16()?.saturating_mul(unit)));
     }
     Ok(pairs)
 }
@@ -594,6 +607,8 @@ struct Slot {
 pub struct LazyFont {
     src: RefCell<Box<dyn Source>>,
     layout_hash: u64,
+    /// See [`unit`].
+    unit: i16,
     /// (left, right, ligature) codepoints; a few entries.
     ligatures: Vec<(u32, u32, u32)>,
     /// Sorted by px.
@@ -635,7 +650,7 @@ impl LazyFont {
             return Err("font has no sizes");
         }
         slots.sort_by_key(|s| s.head.px);
-        Ok(Self { src: RefCell::new(src), layout_hash, ligatures, slots, fast: Cell::new(false) })
+        Ok(Self { src: RefCell::new(src), layout_hash, unit: unit(version), ligatures, slots, fast: Cell::new(false) })
     }
 
     /// See [`BitmapFont::layout_hash`].
@@ -703,7 +718,7 @@ impl LazyFont {
         let mut data = vec![0u8; h.tables_len()];
         read(&mut **self.src.borrow_mut(), slot.offset + SIZE_HEADER as u64, &mut data)?;
         let mut r = Reader { data: &data, pos: 0 };
-        let heads = glyph_heads(&mut r, h.glyphs)?;
+        let heads = glyph_heads(&mut r, h.glyphs, self.unit)?;
         if !heads.windows(2).all(|w| w[0].codepoint < w[1].codepoint) {
             return Err("glyphs not sorted");
         }
@@ -720,7 +735,7 @@ impl LazyFont {
         // so the pairs stay sorted. Pairs naming a missing glyph never apply.
         let (mut pairs, mut dxs) = (Vec::with_capacity(h.kerns), Vec::with_capacity(h.kerns));
         for _ in 0..h.kerns {
-            let (a, b, dx) = (r.u32()?, r.u32()?, r.i16()?);
+            let (a, b, dx) = (r.u32()?, r.u32()?, r.i16()?.saturating_mul(self.unit));
             let (Ok(a), Ok(b)) = (m.codepoints.binary_search(&a), m.codepoints.binary_search(&b)) else { continue };
             pairs.push(((a as u32) << 16) | b as u32);
             dxs.push(dx);
@@ -752,7 +767,7 @@ impl LazyFont {
         let mut data = vec![0u8; h.glyphs * GLYPH_HEAD];
         read(&mut **src, slot.offset + SIZE_HEADER as u64, &mut data)?;
         let mut heads = Vec::with_capacity(h.glyphs);
-        for g in glyph_heads(&mut Reader { data: &data, pos: 0 }, h.glyphs)? {
+        for g in glyph_heads(&mut Reader { data: &data, pos: 0 }, h.glyphs, self.unit)? {
             if g.offset as usize + stride_of(g.width, h.bpp) * g.height as usize > h.bitmap_bytes {
                 return Err("glyph bitmap out of range");
             }
@@ -822,7 +837,8 @@ pub(crate) mod tests {
     use super::*;
     use alloc::vec;
 
-    /// A tiny two-size font: 'A' is a filled box, 'V' a column; "AV" kerns by -1.
+    /// A tiny two-size font: 'A' is a filled box, 'V' a column; "AV" kerns by
+    /// -1 px. Advances in whole pixels (as 64ths).
     pub(crate) fn sample() -> BitmapFont {
         let size = |px: u16| Size {
             px,
@@ -831,10 +847,10 @@ pub(crate) mod tests {
             line_height: px as i16 * 5 / 4,
             bpp: 1,
             glyphs: vec![
-                Glyph { codepoint: ' ' as u32, advance: px as i16 / 4, left: 0, top: 0, width: 0, height: 0, bpp: 1, bits: vec![] },
-                Glyph { codepoint: 'A' as u32, advance: 10, left: 1, top: 8, width: 8, height: 8, bpp: 1, bits: vec![0xFF; 8] },
-                Glyph { codepoint: 'V' as u32, advance: 6, left: 0, top: 8, width: 3, height: 8, bpp: 1, bits: vec![0xE0; 8] },
-                Glyph { codepoint: '?' as u32, advance: 7, left: 0, top: 8, width: 1, height: 1, bpp: 1, bits: vec![0x80] },
+                Glyph { codepoint: ' ' as u32, advance: px as i16 / 4 * 64, left: 0, top: 0, width: 0, height: 0, bpp: 1, bits: vec![] },
+                Glyph { codepoint: 'A' as u32, advance: 640, left: 1, top: 8, width: 8, height: 8, bpp: 1, bits: vec![0xFF; 8] },
+                Glyph { codepoint: 'V' as u32, advance: 384, left: 0, top: 8, width: 3, height: 8, bpp: 1, bits: vec![0xE0; 8] },
+                Glyph { codepoint: '?' as u32, advance: 448, left: 0, top: 8, width: 1, height: 1, bpp: 1, bits: vec![0x80] },
             ]
             .into_iter()
             .fold(Vec::new(), |mut v: Vec<Glyph>, g| {
@@ -842,7 +858,7 @@ pub(crate) mod tests {
                 v.sort_by_key(|g| g.codepoint);
                 v
             }),
-            kerning: vec![('A' as u32, 'V' as u32, -1)],
+            kerning: vec![('A' as u32, 'V' as u32, -64)],
         };
         BitmapFont { sizes: vec![size(16), size(24)], ligatures: vec![] }
     }
@@ -855,7 +871,7 @@ pub(crate) mod tests {
         assert_eq!(parsed.size(23).px, 24);
         assert_eq!(parsed.size(20).px, 16, "ties go smaller");
         let s = parsed.size(24);
-        assert_eq!(s.kern('A', 'V'), -1);
+        assert_eq!(s.kern('A', 'V'), -64);
         assert_eq!(s.kern('V', 'A'), 0);
         assert!(s.glyph('A').unwrap().ink(7, 7));
         assert!(!s.glyph('V').unwrap().ink(3, 0));
@@ -884,7 +900,7 @@ pub(crate) mod tests {
         let mut f = sample();
         for s in &mut f.sizes {
             for (c, adv) in [('f', 4), ('i', 3), ('l', 3), ('\u{FB00}', 7), ('\u{FB01}', 6), ('\u{FB03}', 9)] {
-                s.glyphs.push(Glyph { codepoint: c as u32, advance: adv, left: 0, top: 8, width: 1, height: 1, bpp: 1, bits: vec![0x80] });
+                s.glyphs.push(Glyph { codepoint: c as u32, advance: adv * 64, left: 0, top: 8, width: 1, height: 1, bpp: 1, bits: vec![0x80] });
             }
             s.glyphs.sort_by_key(|g| g.codepoint);
         }
@@ -914,15 +930,23 @@ pub(crate) mod tests {
 
     #[test]
     fn version_3_files_read_without_ligatures() {
-        // A v3 file is a v4 file without the ligature count.
+        // A v3 file is a v4 file without the ligature count, and both have
+        // whole pixels where v5 has 64ths.
         let f = sample();
-        let mut bytes = f.encode();
+        let mut whole = f.clone();
+        for s in &mut whole.sizes {
+            s.glyphs.iter_mut().for_each(|g| g.advance /= 64);
+            s.kerning.iter_mut().for_each(|k| k.2 /= 64);
+        }
+        let mut bytes = whole.encode();
+        bytes[4..6].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(BitmapFont::parse(&bytes).unwrap(), f, "v4 reads as 64ths");
         bytes[4..6].copy_from_slice(&3u16.to_le_bytes());
         bytes.drain(FILE_HEADER..FILE_HEADER + 4);
         assert_eq!(BitmapFont::parse(&bytes).unwrap(), f);
         let lazy = LazyFont::open(bytes).unwrap();
-        assert_eq!(lazy.metrics(24).kern('A', 'V'), -1);
-        assert_eq!(lazy.layout_hash(), f.layout_hash());
+        assert_eq!(lazy.metrics(24).kern('A', 'V'), -64);
+        assert_eq!(lazy.layout_hash(), whole.layout_hash(), "as the file says");
     }
 
     #[test]
@@ -942,8 +966,8 @@ pub(crate) mod tests {
         // Measuring reads metrics, not images.
         let m = lazy.metrics(23);
         assert_eq!((m.px, m.ascent), (24, 24));
-        assert_eq!(m.advance(m.index('A').unwrap()), 10);
-        assert_eq!(m.kern('A', 'V'), -1);
+        assert_eq!(m.advance(m.index('A').unwrap()), 640);
+        assert_eq!(m.kern('A', 'V'), -64);
         assert_eq!(m.lookup('~'), m.index('?'), "unknown chars draw as ?");
         assert_eq!(lazy.loaded(), (0, 0));
         assert!(lazy.metrics_bytes() > 0);
@@ -975,7 +999,7 @@ pub(crate) mod tests {
         assert!(held.glyph(0).is_some());
         assert_eq!(b.images(16).bytes(), per);
         // Metrics are never trimmed.
-        assert_eq!(b.metrics(24).kern('A', 'V'), -1);
+        assert_eq!(b.metrics(24).kern('A', 'V'), -64);
     }
 
     #[test]

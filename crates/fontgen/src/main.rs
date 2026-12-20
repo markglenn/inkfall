@@ -262,7 +262,9 @@ fn run(args: &Args) -> Result<(), String> {
                 load(&face, c, aa).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
                 let slot = face.glyph();
                 let mut raster = Raster::coverage(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), args.levels);
-                let advance = ((slot.advance().x + 32) >> 6) as i16;
+                // Unhinted, in 64ths of a pixel (16.16 from FreeType): text
+                // adds these up exactly, so spacing stays even.
+                let advance = ((slot.linear_hori_advance() + 512) >> 10) as i16;
                 let (w, h, bits) = raster.pack(args.bpp);
                 glyphs.push(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: args.bpp, bits });
                 continue;
@@ -270,7 +272,8 @@ fn run(args: &Args) -> Result<(), String> {
             load(&face, c, mono).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
             let slot = face.glyph();
             let m = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), true);
-            let (advance, mut raster) = (((slot.advance().x + 32) >> 6) as i16, m.clone());
+            // The hinted advance: whole pixels, in 64ths.
+            let (advance, mut raster) = ((((slot.advance().x + 32) >> 6) << 6) as i16, m.clone());
             if args.bpp == 2 {
                 load(&face, c, gray).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
                 let slot = face.glyph();
@@ -294,7 +297,7 @@ fn run(args: &Args) -> Result<(), String> {
         let scale = px as f32 / upem;
         let mut kerning: Vec<(u32, u32, i16)> = kern_units
             .iter()
-            .map(|&(a, b, units)| (a as u32, b as u32, (units as f32 * scale).round() as i16))
+            .map(|&(a, b, units)| (a as u32, b as u32, kern_dx(units, scale, args.render)))
             .filter(|k| k.2 != 0)
             .collect();
         kerning.sort_unstable();
@@ -533,6 +536,13 @@ impl Raster {
         (self.width, self.height) = (w, h);
         (w, h, bits)
     }
+}
+
+/// Kerning of `units` (font units) at `scale` pixels per unit, in 64ths of
+/// a pixel: exact for `--render aa`, whole pixels for mono.
+fn kern_dx(units: i32, scale: f32, render: Render) -> i16 {
+    let px = units as f32 * scale;
+    (if render == Render::Aa { px * 64.0 } else { px.round() * 64.0 }).round() as i16
 }
 
 /// The ink level of coverage `a`: how many of `cutoffs` it reaches.

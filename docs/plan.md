@@ -979,6 +979,9 @@ Memory for the BLE stack in internal SRAM is the open question.
   into levels at a quarter, half and three quarters (as CrossInk). Fast 1-bit
   refreshes show levels 2-3, the pixels at least half covered. The old hinted
   black-and-white rendering (`--render mono`) bent shapes onto the pixel grid.
+- **Advances in 64ths of a pixel** (`.ifnt` v5, FreeType's unhinted advances
+  and exact kerning): text adds them up exactly and rounds only each glyph's
+  position, so spacing stays even. v3/v4 files read as whole pixels.
 - **Layout:** whole-paragraph line breaking (TeX-like, squared slack plus
   hyphen penalty), 1 em maximum word gap, Liang hyphenation for English.
 - **Scripting is Lua 5.5** through `crates/lua` (`lua-nostd`): the C

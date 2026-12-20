@@ -162,10 +162,13 @@ impl Font {
     }
 }
 
-/// Walk `text` with integer (hinted) advances, ligatures and kerning,
-/// calling `f(glyph index, pen_x)` for each glyph drawn (a character the font lacks
-/// draws as `?`, else nothing). Returns the total advance.
+/// Walk `text` with its advances, ligatures and kerning, calling
+/// `f(glyph index, pen_x)` for each glyph drawn (a character the font lacks
+/// draws as `?`, else nothing). Returns the total advance. The pen moves in
+/// 64ths of a pixel and is rounded only for each glyph's position, so
+/// rounding never piles up along the text.
 fn bitmap_run(m: &bitfont::Metrics, text: &str, mut f: impl FnMut(usize, i32)) -> i32 {
+    let px = |pen: i32| (pen + 32) >> 6;
     let mut pen = 0;
     // The previous character's own glyph: kerning is between real glyphs,
     // never a `?` stand-in.
@@ -183,12 +186,12 @@ fn bitmap_run(m: &bitfont::Metrics, text: &str, mut f: impl FnMut(usize, i32)) -
             pen += m.kern_at(p, i) as i32;
         }
         if let Some(i) = own.or_else(|| m.lookup(c)) {
-            f(i, pen);
+            f(i, px(pen));
             pen += m.advance(i) as i32;
         }
         prev = own;
     }
-    pen
+    px(pen)
 }
 
 fn round(v: f32) -> i32 {
@@ -377,6 +380,23 @@ pub(crate) mod tests {
         let at = |c| m.lookup(c).unwrap();
         // "a" and "x" aren't in the font (drawn as ?); "ffi" chains to ﬃ.
         assert_eq!(drawn, [(at('?'), 0), (at('\u{FB03}'), 7), (at('?'), 16)]);
+    }
+
+    #[test]
+    fn fractional_advances_add_up_before_rounding() {
+        // 'V' 6.5 px and kerning -0.25 px: three in a row are at 0, 6.25
+        // and 12.5, drawn at 0, 6 and 13 (no error piling up), 19 wide.
+        let mut sample = crate::bitfont::tests::sample();
+        for s in &mut sample.sizes {
+            s.glyphs.iter_mut().filter(|g| g.codepoint == 'V' as u32).for_each(|g| g.advance = 416);
+            s.kerning = alloc::vec![('V' as u32, 'V' as u32, -16)];
+        }
+        let font = Font::from_bytes(&sample.encode()).unwrap();
+        let m = font.bitmap().unwrap().metrics(24);
+        let mut pens = Vec::new();
+        assert_eq!(bitmap_run(m, "VVV", |_, pen| pens.push(pen)), 19);
+        assert_eq!(pens, [0, 6, 13]);
+        assert_eq!(font.measure("VVV", 24), 19);
     }
 
     #[test]
