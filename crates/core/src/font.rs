@@ -101,7 +101,7 @@ impl Font {
 
     /// Style for drawing this font at `px` pixels per em.
     pub fn style(&self, px: u16) -> FontStyle<'_> {
-        FontStyle { font: self, px, color: crate::display::INK }
+        FontStyle { font: self, px, color: crate::display::INK, darkness: 0 }
     }
 
     /// Number of cached glyphs (for diagnostics / memory budgeting).
@@ -194,6 +194,18 @@ fn bitmap_run(m: &bitfont::Metrics, text: &str, mut f: impl FnMut(usize, i32)) -
     px(pen)
 }
 
+/// A glyph's ink `level` (0..=3) drawn at text darkness `darkness`
+/// (0 Normal, 1 Dark, 2 Darker): Dark takes the lightest gray up a level,
+/// Darker every in-between gray. Paper stays paper and solid ink stays solid,
+/// so a glyph never grows and the layout doesn't change, as in CrossInk.
+pub const fn darken(level: u8, darkness: u8) -> u8 {
+    match (level, darkness) {
+        (1, 1) => 2,
+        (1 | 2, d) if d >= 2 => level + 1,
+        _ => level,
+    }
+}
+
 fn round(v: f32) -> i32 {
     // `f32::round` needs std; this is enough for pixel positions.
     if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
@@ -206,11 +218,18 @@ pub struct FontStyle<'a> {
     /// Text color. Partly covered pixels blend toward the opposite of it, which
     /// is the paper for black text and the ink for white text.
     pub color: Gray2,
+    /// Text darkness (see [`darken`]): 0 for UI text, the setting for book text.
+    pub darkness: u8,
 }
 
 impl FontStyle<'_> {
     pub fn with_color(mut self, color: Gray2) -> Self {
         self.color = color;
+        self
+    }
+
+    pub fn with_darkness(mut self, darkness: u8) -> Self {
+        self.darkness = darkness;
         self
     }
 
@@ -230,6 +249,7 @@ impl FontStyle<'_> {
         // Ink level each glyph level becomes in this color (white text on a
         // black button inverts them).
         let eff = [0u8, 3 - self.shade(1).luma(), 3 - self.shade(2).luma(), 3 - self.shade(3).luma()];
+        let eff = [0, eff[darken(1, self.darkness) as usize], eff[darken(2, self.darkness) as usize], eff[3]];
         let images = b.images(self.px);
         let width = bitmap_run(b.metrics(self.px), text, |i, pen| {
             let Some(g) = images.glyph(i) else { return };
@@ -262,6 +282,12 @@ impl FontStyle<'_> {
             }
         });
         position.x + width
+    }
+
+    /// Color for a pixel at glyph level `level` (1..=3) of this text, after
+    /// the darkness.
+    fn dark_shade(&self, level: u8) -> Gray2 {
+        self.shade(darken(level, self.darkness))
     }
 
     /// Color for a pixel at ink `level` (1..=3) of this text.
@@ -300,7 +326,7 @@ impl TextRenderer for FontStyle<'_> {
                 let pixels = (0..g.height as usize).flat_map(move |y| {
                     (0..g.width as usize).filter_map(move |x| {
                         let level = g.level(x, y);
-                        (level > 0).then(|| Pixel(Point::new(left + x as i32, top + y as i32), self.shade(level)))
+                        (level > 0).then(|| Pixel(Point::new(left + x as i32, top + y as i32), self.dark_shade(level)))
                     })
                 });
                 result = target.draw_iter(pixels);
@@ -322,7 +348,7 @@ impl TextRenderer for FontStyle<'_> {
                 let pixels = g.coverage.iter().enumerate().filter_map(|(i, &a)| {
                     let level = ((a as u32 * 3 + 127) / 255) as u8;
                     let (x, y) = ((i % g.width) as i32, (i / g.width) as i32);
-                    (level > 0).then(|| Pixel(Point::new(left + x, top + y), self.shade(level)))
+                    (level > 0).then(|| Pixel(Point::new(left + x, top + y), self.dark_shade(level)))
                 });
                 target.draw_iter(pixels).map(|_| g.advance)
             })?;
@@ -419,6 +445,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn darkness_darkens_only_the_soft_edges() {
+        let row = |d| [0, 1, 2, 3].map(|l| darken(l, d));
+        assert_eq!(row(0), [0, 1, 2, 3]);
+        assert_eq!(row(1), [0, 2, 2, 3], "Dark: the lightest gray up a level");
+        assert_eq!(row(2), [0, 2, 3, 3], "Darker: every in-between gray");
+    }
+
+    #[test]
     fn bitmap_fonts_measure_kern_and_draw() {
         let f = Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap();
         // A=10, V=6, kern -1; unknown chars fall back to '?' (7).
@@ -429,14 +463,14 @@ pub(crate) mod tests {
         let end = Text::with_baseline("A", Point::new(10, 30), f.style(24), Baseline::Alphabetic).draw(&mut fb).unwrap();
         // The fast path agrees, in black and in white-on-black, at every baseline.
         for (color, bg) in [(crate::display::INK, crate::display::PAPER), (crate::display::PAPER, crate::display::INK)] {
-            for baseline in [Baseline::Top, Baseline::Middle, Baseline::Bottom, Baseline::Alphabetic] {
+            for (baseline, darkness) in [Baseline::Top, Baseline::Middle, Baseline::Bottom, Baseline::Alphabetic].into_iter().flat_map(|b| (0..3).map(move |d| (b, d))) {
                 let (mut a, mut b) = (Framebuffer::new(), Framebuffer::new());
                 a.clear(bg).unwrap();
                 b.clear(bg).unwrap();
-                let st = f.style(24).with_color(color);
+                let st = f.style(24).with_color(color).with_darkness(darkness);
                 let x = st.draw_fast(&mut a, "Wave, jig & quiz!", Point::new(-3, 30), baseline);
                 let p = Text::with_baseline("Wave, jig & quiz!", Point::new(-3, 30), st, baseline).draw(&mut b).unwrap();
-                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{baseline:?}");
+                assert!(a.as_bytes() == b.as_bytes() && a.gray_plane() == b.gray_plane(), "{baseline:?} darkness {darkness}");
                 assert_eq!(x, p.x);
             }
         }

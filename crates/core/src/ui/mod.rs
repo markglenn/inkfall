@@ -144,6 +144,8 @@ pub struct Text {
     /// Wrapped lines' spacing in percent of `size`, instead of the font's
     /// own line height.
     pub leading: Option<u16>,
+    /// Text darkness (see [`crate::font::darken`]): 0, 1 or 2.
+    pub darkness: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +217,7 @@ impl Node {
             max_lines: MaxLines::All,
             align: TextAlign::Start,
             leading: None,
+            darkness: 0,
         }))
     }
 
@@ -345,7 +348,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
     path.push(kind_name(&kind));
 
     let extra: &[&str] = match kind {
-        Kind::Text(_) => &["font", "size", "color", "wrap", "max_lines", "leading"],
+        Kind::Text(_) => &["font", "size", "color", "wrap", "max_lines", "leading", "darkness"],
         Kind::Icon { .. } => &["size", "filled", "invert"],
         Kind::Battery { .. } => &["size", "invert"],
         Kind::Cover { .. } => &["book", "size", "label"],
@@ -461,6 +464,7 @@ fn text_from(t: &Table) -> Result<Text, String> {
         max_lines,
         align,
         leading: opt_int(t, "leading")?.map(|l| l.clamp(50, 400) as u16),
+        darkness: opt_int(t, "darkness")?.unwrap_or(0).clamp(0, 2) as u8,
     })
 }
 
@@ -526,7 +530,7 @@ impl Fonts {
 
 impl Text {
     fn style<'f>(&self, fonts: &'f Fonts) -> FontStyle<'f> {
-        fonts.by_id(self.font).style(self.size).with_color(self.color)
+        fonts.by_id(self.font).style(self.size).with_color(self.color).with_darkness(self.darkness)
     }
 
     fn line_height(&self, fonts: &Fonts) -> i32 {

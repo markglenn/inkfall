@@ -298,6 +298,7 @@ end
 
 local SETTING_NAMES = {
   typeface = "Typeface",
+  text_darkness = "Text darkness",
   font_size = "Font size",
   margins = "Margins",
   line_spacing = "Line spacing",
@@ -334,7 +335,7 @@ end
 -- One setting: its name, then − value +. The focused one is framed. A
 -- typeface's name is set in it.
 local function setting_row(st)
-  return row{ height = 68, pad = { 4, 12 },
+  return row{ height = 60, pad = { 4, 12 },
     row{ grow = 1, border = st.selected and 3 or 0, radius = 12, pad = { 0, 12 },
          align = "center", gap = 10,
       text{ SETTING_NAMES[st.key] or st.key, size = 24, grow = 1 },
@@ -357,14 +358,14 @@ function screens.settings(s)
     tabs[#tabs + 1] = filter(t, s.section, "section:")
   end
   -- The text page ends with a sample set as the book would be: the
-  -- reading font, its size, margins and line spacing (wrapped, not
-  -- justified).
+  -- reading font, its size, darkness, margins and line spacing (wrapped,
+  -- not justified).
   local foot
   if s.section == "controls" then
     foot = text{ "Holding Power puts the reader to sleep.", size = 20,
                  wrap = true, pad = { 0, SIDE } }
   else
-    foot = text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing,
+    foot = text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing, darkness = s.text_darkness,
                  wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } }
   end
   return column{

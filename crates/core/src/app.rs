@@ -233,7 +233,7 @@ const FOOTER_H: i32 = 64;
 fn page_box(s: &Settings) -> PageBox {
     let margin = s.margin as i32;
     let bottom = if s.footer() == crate::settings::Footer::Off { READER_TOP } else { FOOTER_H };
-    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - bottom, px: s.font_px, leading: s.leading, images: s.image_depth() }
+    PageBox { left: margin, top: READER_TOP, width: WIDTH as i32 - 2 * margin, height: HEIGHT as i32 - READER_TOP - bottom, px: s.font_px, leading: s.leading, images: s.image_depth(), darkness: s.text_darkness as u8 }
 }
 
 /// Plain text's baseline-to-baseline distance (rounded: 35 at 24 px, 145%).
@@ -417,7 +417,7 @@ fn settings_page(i: usize) -> usize {
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
 /// every cached page count.
-const LAYOUT_VERSION: u64 = 9;
+const LAYOUT_VERSION: u64 = 10;
 
 /// The background job building a book's page counts, one document per tick.
 struct Job<F> {
@@ -1653,6 +1653,7 @@ impl<S: Storage> App<S> {
             (mut reading, _) => {
                 if let Screen::Epub { reader, .. } = &mut reading {
                     reader.set_image_depth(self.settings.image_depth());
+                    reader.set_text_darkness(self.settings.text_darkness as u8);
                 }
                 self.screen = reading;
             }
@@ -2090,7 +2091,7 @@ impl<S: Storage> App<S> {
         let file = self.books[i].file.clone();
         let bytes = self.storage.read(&file)?;
         self.set_recent(i);
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let body = inkfall_epub::compose_accents(String::from_utf8_lossy(&bytes).into_owned());
         let font = &self.fonts.book().regular;
         let pb = page_box(&self.settings);
         let layout = Layout { width: pb.width, indent: pb.px as i32 * 3 / 2, space: font.measure(" ", pb.px) };
@@ -2311,7 +2312,8 @@ impl<S: Storage> App<S> {
             .set("battery", self.battery.map(|b| b as Integer))
             .set("font_size", self.settings.font_px as Integer)
             .set("margin", self.settings.margin as Integer)
-            .set("line_spacing", self.settings.leading as Integer);
+            .set("line_spacing", self.settings.leading as Integer)
+            .set("text_darkness", self.settings.text_darkness as Integer);
         t
     }
 
@@ -2499,7 +2501,7 @@ impl<S: Storage> App<S> {
         let pb = page_box(&self.settings);
         let rows = text_rows(&pb);
         let font = &self.fonts.book().regular;
-        let style = font.style(pb.px);
+        let style = font.style(pb.px).with_darkness(pb.darkness);
         let (ascent, _, _) = font.vertical_metrics(pb.px);
         let space = font.measure(" ", pb.px);
         let indent = pb.px as i32 * 3 / 2;
@@ -3083,17 +3085,17 @@ mod tests {
         a.handle(Event::Next);
         assert_eq!(a.handle(Event::Power), Some(RefreshMode::Fast));
         assert_eq!(a.settings.font_px, 26);
-        for _ in 0..4 {
+        for _ in 0..5 {
             a.handle(Event::Next);
         }
         a.handle(Event::Power);
         assert_eq!((a.settings.full_every, a.policy.full_every), (20, 20), "refresh applies at once");
         // A tap on +: line spacing.
-        let tree = a.screen_tree("settings", a.settings_state(3, false)).unwrap();
+        let tree = a.screen_tree("settings", a.settings_state(4, false)).unwrap();
         let at = find_tap(&tree, "set:line_spacing:+1").unwrap();
         a.handle(Event::Tap { x: at.0, y: at.1 });
         assert_eq!(a.settings.label(Setting::LineSpacing), "Relaxed");
-        assert!(matches!(a.screen, Screen::Settings { selected: 3, .. }), "the tapped one gets the focus");
+        assert!(matches!(a.screen, Screen::Settings { selected: 4, .. }), "the tapped one gets the focus");
         let layout = a.layout;
         a.handle(Event::Home);
         assert!(matches!(a.screen, Screen::Library { anchor: 1 }), "back where it was");
@@ -3448,7 +3450,7 @@ mod tests {
         assert_eq!(a2, RefreshMode::Full);
         // Prev from the first setting wraps round to the last control.
         a.handle(Event::Prev);
-        assert!(matches!(a.screen, Screen::Settings { selected: 13, .. }));
+        assert!(matches!(a.screen, Screen::Settings { selected: 14, .. }));
         let tree = a.current_tree().unwrap();
         assert!(find_tap(&tree, "set:long_press:+1").is_some(), "the controls page");
         assert!(find_tap(&tree, "set:font_size:+1").is_none(), "not the text page");
@@ -3458,7 +3460,7 @@ mod tests {
         assert!(matches!(a.screen, Screen::Settings { selected: 0, .. }));
         assert_eq!(tap(&mut a, "section:text"), None, "already there");
         tap(&mut a, "section:controls");
-        assert!(matches!(a.screen, Screen::Settings { selected: 7, .. }));
+        assert!(matches!(a.screen, Screen::Settings { selected: 8, .. }));
         // Power steps the focused one: Prev and Next swapped.
         a.handle(Event::Power);
         assert!(a.settings.swap_buttons);

@@ -43,7 +43,11 @@ The simulator reads fonts from the card, as the device will:
 `.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`. **Typeface** (in Settings
 and quick settings) sets book text in Literata (the `reader` files) or
 Atkinson Hyperlegible (the `ui` files, no italics); the table is `TYPEFACES`
-in `crates/core/src/app.rs`.
+in `crates/core/src/app.rs`. **Text darkness** (Normal, Dark, Darker) draws
+book text's soft edges a gray level darker, as CrossInk does: glyphs get
+heavier but never wider, so pages break the same. Accents stored decomposed
+(a letter, then a combining mark) are composed as a book is read, so the
+precomposed glyph is drawn rather than a loose mark.
 
 **Bitmap fonts (`.ifnt`)** are what Inkfall uses. `inkfall-fontgen` renders a
 font with FreeType at fixed sizes (16-40 px), anti-aliased, each pixel's

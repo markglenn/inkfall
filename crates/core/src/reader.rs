@@ -65,6 +65,8 @@ pub struct PageBox {
     pub leading: u16,
     /// How images are drawn. Not part of the layout: pages break the same.
     pub images: Depth,
+    /// Text darkness (see [`crate::font::darken`]). Not part of the layout either.
+    pub darkness: u8,
 }
 
 /// One spine document, laid out.
@@ -958,6 +960,11 @@ impl<F: Source> EpubReader<F> {
         })
     }
 
+    /// Draw text at `darkness` from now on (see [`crate::font::darken`]).
+    pub fn set_text_darkness(&mut self, darkness: u8) {
+        self.pbox.darkness = darkness;
+    }
+
     /// Draw images in `depth` from now on: those decoded already are
     /// decoded again. Returns whether it changed.
     pub fn set_image_depth(&mut self, depth: Depth) -> bool {
@@ -1357,7 +1364,7 @@ fn render_page(fb: &mut Framebuffer, faces: &impl Faces, doc: &Doc, page: usize,
                 }
                 continue;
             }
-            let style = faces.face(p.style).style(span_px(l.px, p.style));
+            let style = faces.face(p.style).style(span_px(l.px, p.style)).with_darkness(pbox.darkness);
             let at = Point::new(pbox.left + p.x as i32, baseline);
             if fast {
                 style.draw_fast(fb, l.text(p, &doc.chapter), at, Baseline::Alphabetic);
@@ -1387,7 +1394,7 @@ mod tests {
         Book::open(crate::testbooks::long_book()).unwrap()
     }
 
-    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw };
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 700, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw, darkness: 0 };
 
     /// [`crate::testbooks::long_book`] has the cases the tests use it for,
     /// so changing it can't quietly drop one.
@@ -1978,6 +1985,6 @@ pub(crate) mod speed {
         std::eprintln!("all: whole {all_whole:.2?}, alone {all_alone:.2?}");
     }
 
-    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw };
+    const PBOX_SPEED: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw, darkness: 0 };
 }
 

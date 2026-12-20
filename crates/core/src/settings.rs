@@ -1,4 +1,4 @@
-//! Reader settings: typeface, font size, margins, line spacing, what the footer
+//! Reader settings: typeface, font size, text darkness, margins, line spacing, what the footer
 //! shows, how often the panel does a full refresh, the frontlight, and the
 //! controls (what buttons, taps and swipes do: see [`crate::controls`]). Saved on the card (`.inkfall/settings`) as
 //! `key=value` lines, so a newer or older file still reads: unknown keys
@@ -14,6 +14,9 @@ pub enum Setting {
     /// The book text's typeface: an option of [`crate::app::TYPEFACES`].
     Typeface,
     FontSize,
+    /// How dark book text's soft edges draw: an option of [`Setting::options`]
+    /// (Normal, Dark, Darker); see [`crate::font::darken`].
+    TextDarkness,
     Margins,
     LineSpacing,
     Footer,
@@ -43,9 +46,10 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 17] = [
+    pub const ALL: [Setting; 18] = [
         Setting::Typeface,
         Setting::FontSize,
+        Setting::TextDarkness,
         Setting::Margins,
         Setting::LineSpacing,
         Setting::Footer,
@@ -63,15 +67,16 @@ impl Setting {
         Setting::LongPress,
     ];
     /// The Settings screen's first page; the light is in the quick menu.
-    pub const TEXT: [Setting; 7] = [Setting::Typeface, Setting::FontSize, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
+    pub const TEXT: [Setting; 8] = [Setting::Typeface, Setting::FontSize, Setting::TextDarkness, Setting::Margins, Setting::LineSpacing, Setting::Footer, Setting::Refresh, Setting::Images];
     /// Its second page.
     pub const CONTROLS: [Setting; 7] =
         [Setting::SwapButtons, Setting::PowerKey, Setting::HomeKey, Setting::HomeHold, Setting::TapZones, Setting::Swipes, Setting::LongPress];
     /// Everything the Settings screen lists, page after page: what its
     /// focus counts in.
-    pub const LISTED: [Setting; 14] = [
+    pub const LISTED: [Setting; 15] = [
         Setting::Typeface,
         Setting::FontSize,
+        Setting::TextDarkness,
         Setting::Margins,
         Setting::LineSpacing,
         Setting::Footer,
@@ -91,6 +96,7 @@ impl Setting {
         match self {
             Setting::Typeface => "typeface",
             Setting::FontSize => "font_size",
+            Setting::TextDarkness => "text_darkness",
             Setting::Margins => "margins",
             Setting::LineSpacing => "line_spacing",
             Setting::Footer => "footer",
@@ -121,6 +127,9 @@ impl Setting {
             // The sizes the reading fonts are rendered at (make-fonts.sh).
             Setting::FontSize => &[(16, "16"), (18, "18"), (20, "20"), (22, "22"), (24, "24"), (26, "26"), (28, "28"), (32, "32"), (40, "40")],
             // Left and right margin, in pixels.
+            // Soft glyph edges drawn one gray level darker: the lightest
+            // only (Dark), or every in-between level (Darker).
+            Setting::TextDarkness => &[(0, "Normal"), (1, "Dark"), (2, "Darker")],
             Setting::Margins => &[(16, "Narrow"), (28, "Normal"), (44, "Wide")],
             // Baseline to baseline, in percent of the font size.
             Setting::LineSpacing => &[(125, "Tight"), (NORMAL_LEADING, "Normal"), (165, "Relaxed"), (185, "Loose")],
@@ -239,6 +248,8 @@ pub struct Settings {
     pub typeface: u16,
     /// Reading font size in pixels.
     pub font_px: u16,
+    /// How dark book text's soft edges draw: an option of [`Setting::TextDarkness`].
+    pub text_darkness: u16,
     /// Left and right page margin in pixels.
     pub margin: u16,
     /// Line spacing in percent of the font size.
@@ -273,6 +284,7 @@ impl Default for Settings {
         Self {
             typeface: 0,
             font_px: 24,
+            text_darkness: 0,
             margin: 28,
             leading: NORMAL_LEADING,
             footer: 0,
@@ -309,6 +321,7 @@ impl Settings {
         match s {
             Setting::Typeface => self.typeface,
             Setting::FontSize => self.font_px,
+            Setting::TextDarkness => self.text_darkness,
             Setting::Margins => self.margin,
             Setting::LineSpacing => self.leading,
             Setting::Footer => self.footer,
@@ -333,6 +346,7 @@ impl Settings {
         match s {
             Setting::Typeface => self.typeface = v,
             Setting::FontSize => self.font_px = v,
+            Setting::TextDarkness => self.text_darkness = v,
             Setting::Margins => self.margin = v,
             Setting::LineSpacing => self.leading = v,
             Setting::Footer => self.footer = v,
@@ -530,5 +544,19 @@ mod tests {
         assert_eq!(Settings::decode(&s.encode()), s);
         assert_eq!(Settings::decode(b"inkfall-settings 1\nfont_size=20\n").typeface, 0, "from before it was a setting");
         assert!(Setting::Typeface.changes_layout());
+    }
+
+    #[test]
+    fn text_darkness_saves_and_leaves_the_layout_alone() {
+        let mut s = Settings::default();
+        assert_eq!(s.label(Setting::TextDarkness), "Normal");
+        s.cycle(Setting::TextDarkness);
+        s.cycle(Setting::TextDarkness);
+        assert_eq!((s.text_darkness, s.label(Setting::TextDarkness)), (2, "Darker"));
+        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(b"inkfall-settings 1
+font_size=20
+").text_darkness, 0, "from before it was a setting");
+        assert!(!Setting::TextDarkness.changes_layout(), "only how glyphs shade: pages break the same");
     }
 }

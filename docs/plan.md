@@ -578,6 +578,16 @@ Waits for a real panel, since the waveforms can't be checked anywhere else.
   coverage rounded to the nearest gray, which is already right.
 - After a gray refresh, a fast refresh must not leave gray edges behind as
   ghosts: check whether the next fast refresh needs to clear them first.
+- **Text on every page, as CrossInk does:** CrossInk follows each text page
+  turn with a second, grayscale pass over the fast one (its `ReaderRefreshScope`
+  sets reader refresh for text pages), and on panels whose driver supports it
+  a "two-tone" text mode that keeps both in-between grays apart
+  (`setOverlayFullTone`). This is the biggest remaining difference in how
+  clean text looks on the panel: until it lands, our anti-aliased glyphs show
+  only their 1-bit plane on the device (levels 2-3), and Text darkness only
+  changes which pixels reach that plane. Check how long the second pass
+  takes per controller, and whether it should run after every turn or only
+  when the reader pauses on a page.
 - **Done when:** soft text edges and gray images are visible on the panel,
   and fast page turns stay crisp.
 
@@ -979,6 +989,15 @@ Memory for the BLE stack in internal SRAM is the open question.
   into levels at a quarter, half and three quarters (as CrossInk). Fast 1-bit
   refreshes show levels 2-3, the pixels at least half covered. The old hinted
   black-and-white rendering (`--render mono`) bent shapes onto the pixel grid.
+- **Text darkness** (Settings: Normal, Dark, Darker): at draw time, a glyph's
+  lightest gray goes up a level (Dark) or every in-between gray does
+  (Darker), as CrossInk's `textDarkness`. Ink never spreads past the glyph, so
+  it isn't part of the layout. `font::darken`, applied to book text only.
+- **Decomposed accents compose** as text enters a block (`content.rs`
+  `push_styled`; `compose_accents` for plain text): a combining mark that
+  canonically composes with the letter before it replaces the letter, one mark
+  at a time, so stacked Vietnamese marks compose too (`unicode-normalization`,
+  `no_std`). The fonts have no mark positioning, so loose marks drew detached.
 - **Advances in 64ths of a pixel** (`.ifnt` v5, FreeType's unhinted advances
   and exact kerning): text adds them up exactly and rounds only each glyph's
   position, so spacing stays even. v3/v4 files read as whole pixels.
