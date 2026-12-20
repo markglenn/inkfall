@@ -16,6 +16,7 @@ use crate::reader::LinkTarget;
 use crate::{
     cache,
     controls::{self, Action, Context, centre_column},
+    dict,
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::Font,
     hyphen::Hyphenator,
@@ -285,12 +286,54 @@ enum Screen<F> {
     Bookmarks { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
     /// A note, over the page its reference is on: its text, and where it is.
     Note { text: String, at: Position, reading: alloc::boxed::Box<Screen<F>> },
+    /// A word looked up, over the page it's on (shown inverted there:
+    /// `boxes`): `pages` of what the dictionaries say, `index` the one
+    /// showing. `top`: the sheet goes over the top of the page, as the word
+    /// is under where it would be.
+    Define { word: String, pages: Vec<DefPage>, index: usize, boxes: Vec<Rectangle>, top: bool, reading: alloc::boxed::Box<Screen<F>> },
     /// The quick menu, pulled down from the top over `back`: the light,
     /// the font size and a few buttons. `focus`: the item the buttons are
     /// on (see [`QUICK_ITEMS`]). `opened`: the settings when it opened (it
     /// saves them on closing if they changed); `laid`: the ones the book
     /// underneath, if any, is laid out with.
     Quick { focus: usize, opened: Settings, laid: Settings, back: alloc::boxed::Box<Screen<F>> },
+}
+
+/// A page of the dictionary sheet: part of an entry.
+struct DefPage {
+    dictionary: String,
+    word: String,
+    text: String,
+    /// It goes on from the page before, mid-paragraph.
+    continued: bool,
+}
+
+/// The most text on a page of the dictionary sheet, in characters.
+const DEF_CHARS: usize = 420;
+
+/// The dictionary sheet's pages: each entry in parts of up to [`DEF_CHARS`],
+/// split between paragraphs where it can, else between words.
+fn def_pages(entries: Vec<dict::Entry>) -> Vec<DefPage> {
+    let mut out = Vec::new();
+    for e in entries {
+        let mut rest = e.text.as_str();
+        let mut continued = false;
+        while !rest.is_empty() {
+            let cut = match rest.char_indices().nth(DEF_CHARS) {
+                None => rest.len(),
+                Some((limit, _)) => {
+                    let head = &rest[..limit];
+                    // A paragraph break past the first third, else a space.
+                    head.rfind('\n').filter(|&i| i > limit / 3).or_else(|| head.rfind(' ')).filter(|&i| i > 0).unwrap_or(limit)
+                }
+            };
+            out.push(DefPage { dictionary: e.dictionary.clone(), word: e.word.clone(), text: String::from(rest[..cut].trim()), continued });
+            // The next page goes on mid-paragraph unless this one ended one.
+            continued = !rest[cut..].starts_with('\n');
+            rest = rest[cut..].trim_start();
+        }
+    }
+    out
 }
 
 /// What the quick menu's items are called, top to bottom, left to right:
@@ -301,7 +344,7 @@ const QUICK_ITEMS: [&str; 8] = ["brightness", "warmth", "font_size", "typeface",
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
@@ -313,7 +356,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -327,7 +370,7 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
 fn holding_ahead<F: inkfall_epub::Source>(screen: &Screen<F>) -> bool {
     match screen {
         Screen::Epub { reader, .. } => reader.heavy_ahead(),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             holding_ahead(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => holding_ahead(reading),
@@ -651,6 +694,8 @@ pub struct App<S: Storage> {
     marks: Vec<Bookmark>,
     /// Where a followed link was (book, place), to go back to.
     link_back: Option<(usize, Position)>,
+    /// The dictionaries on the card, found at the first lookup.
+    dicts: Option<Vec<dict::Dictionary>>,
 }
 
 impl<S: Storage> App<S> {
@@ -715,6 +760,7 @@ impl<S: Storage> App<S> {
             detail_cover: None,
             marks: Vec::new(),
             link_back: None,
+            dicts: None,
         }
     }
 
@@ -868,6 +914,7 @@ impl<S: Storage> App<S> {
                 | Screen::GoTo { .. }
                 | Screen::Bookmarks { .. }
                 | Screen::Note { .. }
+                | Screen::Define { .. }
                 | Screen::Quick { .. }
         )
             .then(|| self.policy.decide(RefreshMode::Fast))
@@ -1021,6 +1068,10 @@ impl<S: Storage> App<S> {
             }
             _ => {}
         }
+        if let Action::LookUp { x, y } = action {
+            let mode = self.look_up(x, y)?;
+            return Some(self.policy.decide(mode));
+        }
         // A tap on a page: the corners, links and images first, then the
         // tap zones.
         let action = match (action, &self.screen) {
@@ -1141,6 +1192,30 @@ impl<S: Storage> App<S> {
                 // Anything else puts the note away.
                 _ => self.resume_fast(),
             },
+            Screen::Define { index, pages, .. } => {
+                let (i, n) = (*index, pages.len());
+                let step = match action {
+                    Action::Next => 1,
+                    Action::Prev => -1,
+                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                        "next" => 1,
+                        "prev" => -1,
+                        "close" => 0,
+                        _ => return None,
+                    },
+                    _ => 0,
+                };
+                match i as isize + step {
+                    j if step != 0 && (0..n as isize).contains(&j) => {
+                        if let Screen::Define { index, .. } = &mut self.screen {
+                            *index = j as usize;
+                        }
+                        RefreshMode::Fast
+                    }
+                    // Past either end, or anything else, puts it away.
+                    _ => self.resume_fast(),
+                }
+            }
             Screen::Bookmarks { selected, .. } => {
                 let (sel, n) = (*selected, self.marks.len());
                 if n == 0 {
@@ -1627,7 +1702,8 @@ impl<S: Storage> App<S> {
             | Screen::Contents { reading, .. }
             | Screen::GoTo { reading, .. }
             | Screen::Bookmarks { reading, .. }
-            | Screen::Note { reading, .. } => Some(*reading),
+            | Screen::Note { reading, .. }
+            | Screen::Define { reading, .. } => Some(*reading),
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
                 self.screen = other;
@@ -1782,6 +1858,22 @@ impl<S: Storage> App<S> {
         self.turned_at = self.now;
         self.note_progress();
         RefreshMode::Full
+    }
+
+    /// Look up the word under (`x`, `y`) on the page showing (the reader is
+    /// the screen) in the card's dictionaries, and show what they say over
+    /// the page. Nothing happens off the text.
+    fn look_up(&mut self, x: u16, y: u16) -> Option<RefreshMode> {
+        let Screen::Epub { reader, .. } = &self.screen else { return None };
+        let (picked, boxes) = reader.word_at(x as i32, y as i32, &Typeset { fonts: &self.fonts, hyph: &self.hyph })?;
+        let dicts = self.dicts.get_or_insert_with(|| dict::find(&mut self.storage));
+        let entries = dict::look_up(dicts, &mut self.storage, &picked);
+        let pages = def_pages(entries);
+        // The sheet covers about the bottom half: a word there gets it on top.
+        let top = boxes.iter().map(|b| b.top_left.y + b.size.height as i32).max().unwrap_or(0) > HEIGHT as i32 * 9 / 20;
+        let reading = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
+        self.screen = Screen::Define { word: picked.word, pages, index: 0, boxes, top, reading: alloc::boxed::Box::new(reading) };
+        Some(RefreshMode::Fast)
     }
 
     /// From a note to where it is in the book.
@@ -2136,6 +2228,15 @@ impl<S: Storage> App<S> {
                 }
                 self.draw_screen(fb, "note", self.note_state(text));
             }
+            Screen::Define { word, pages, index, boxes, top, reading } => {
+                if let Screen::Epub { book, reader } = &**reading {
+                    self.render_epub(fb, &self.books[*book], reader);
+                }
+                for b in boxes {
+                    fb.invert(*b);
+                }
+                self.draw_screen(fb, "define", self.define_state(word, pages, *index, *top));
+            }
             Screen::Quick { focus, back, .. } => {
                 self.draw(fb, back);
                 self.draw_screen(fb, "quick", self.quick_state(*focus));
@@ -2213,6 +2314,7 @@ impl<S: Storage> App<S> {
             Screen::GoTo { value, typing, reading } => self.screen_tree("go_to", self.goto_state(*value, *typing, reading)),
             Screen::Bookmarks { selected, reading } => self.screen_tree("bookmarks", self.bookmarks_state(*selected, reading)),
             Screen::Note { text, .. } => self.screen_tree("note", self.note_state(text)),
+            Screen::Define { word, pages, index, top, .. } => self.screen_tree("define", self.define_state(word, pages, *index, *top)),
             Screen::Quick { focus, .. } => self.screen_tree("quick", self.quick_state(*focus)),
             _ => return None,
         };
@@ -2406,6 +2508,23 @@ impl<S: Storage> App<S> {
     fn note_state(&self, text: &str) -> Table {
         let mut t = Table::new();
         t.set("text", text).set("length", text.chars().count() as Integer);
+        t
+    }
+
+    fn define_state(&self, word: &str, pages: &[DefPage], index: usize, top: bool) -> Table {
+        let mut t = Table::new();
+        t.set("word", word)
+            .set("top", top)
+            .set("dictionaries", self.dicts.as_ref().map_or(0, Vec::len) as Integer)
+            .set("page", index as Integer + 1)
+            .set("pages", pages.len() as Integer);
+        if let Some(p) = pages.get(index) {
+            t.set("headword", p.word.as_str())
+                .set("dictionary", p.dictionary.as_str())
+                .set("text", p.text.as_str())
+                .set("length", p.text.chars().count() as Integer)
+                .set("continued", p.continued);
+        }
         t
     }
 
@@ -2646,6 +2765,11 @@ mod tests {
         }
         fn open(&mut self, name: &str) -> Option<Vec<u8>> {
             self.read(name)
+        }
+        fn list_dir(&mut self, dir: &str) -> Vec<String> {
+            let mut names: Vec<String> = self.0.iter().map(|(n, _)| n.clone()).collect();
+            names.sort();
+            crate::dict::tests::list_in(names.iter(), dir)
         }
         fn stamp(&mut self, name: &str) -> Option<u64> {
             self.2.then(|| self.read(name).map(|b| cache::Hash::default().bytes(&b).0)).flatten()
@@ -3538,7 +3662,8 @@ mod tests {
         assert_ne!(reader_of(&a).position(), start);
         a.handle(Event::Swipe { x0: 100, y0: 400, x1: 400, y1: 380 });
         assert_eq!(reader_of(&a).position(), start);
-        // Holding a finger on the page bookmarks it.
+        // Holding a finger on the page bookmarks it, when set to.
+        a.settings.long_press = crate::settings::LongPress::Bookmark as u16;
         a.handle(Event::HoldAt { x: 100, y: 300 });
         assert_eq!(a.marks.len(), 1);
         a.handle(Event::HoldAt { x: 100, y: 300 });
@@ -3606,6 +3731,77 @@ mod tests {
         }
         seen.sort_by_key(|s| s.0);
         seen[n].1
+    }
+
+    /// Where `word` is on the page showing: a point a long press there picks it.
+    fn word_point(a: &App<Mem>, word: &str) -> (u16, u16) {
+        let faces = Typeset { fonts: &a.fonts, hyph: &a.hyph };
+        for y in (0..HEIGHT as i32).step_by(4) {
+            for x in (0..WIDTH as i32).step_by(3) {
+                if reader_of(a).word_at(x, y, &faces).is_some_and(|(p, _)| p.word == word) {
+                    return (x as u16, y as u16);
+                }
+            }
+        }
+        panic!("{word} isn't on the page");
+    }
+
+    #[test]
+    fn a_long_press_looks_the_word_up() {
+        // No dictionaries on the card: the sheet says where they go.
+        let mut a = reading_chapters();
+        let start = reader_of(&a).position();
+        let (x, y) = word_point(&a, "lines");
+        assert_eq!(a.handle(Event::HoldAt { x, y }), Some(RefreshMode::Fast));
+        let Screen::Define { word, pages, boxes, .. } = &a.screen else { panic!("no sheet") };
+        assert_eq!((word.as_str(), pages.len(), boxes.len()), ("lines", 0, 1));
+        let tree = a.screen_tree("define", a.define_state(word, pages, 0, false)).unwrap();
+        assert!(find_tap(&tree, "close").is_some());
+        a.render(&mut Framebuffer::new());
+        a.handle(Event::Home);
+        assert_eq!(reader_of(&a).position(), start);
+
+        // A dictionary: "lines" is found as "line", and the word is inverted.
+        let long = "Over and over. ".repeat(80);
+        let words = [("line", "A long thin mark."), ("over", long.as_str()), ("Page", "One side of a leaf.")];
+        let mut a = reading_chapters();
+        a.storage.0.extend(crate::dict::tests::stardict("dictionaries/en/en", "English", &words, "m", Some(500)));
+        let mut before = Framebuffer::new();
+        a.render(&mut before);
+        let (x, y) = word_point(&a, "lines");
+        a.handle(Event::HoldAt { x, y });
+        let Screen::Define { pages, boxes, .. } = &a.screen else { panic!("no sheet") };
+        assert_eq!(pages.len(), 1);
+        assert_eq!((pages[0].word.as_str(), pages[0].dictionary.as_str(), pages[0].text.as_str()), ("line", "English", "A long thin mark."));
+        let b = boxes[0];
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        let mid = (b.top_left.x as u32 + b.size.width / 2, b.top_left.y as u32 + 2);
+        assert!(!before.is_ink(mid.0, mid.1) && fb.is_ink(mid.0, mid.1), "the word is inverted");
+        // Next past the last page closes it, on the same page.
+        assert_eq!(a.handle(Event::Next), Some(RefreshMode::Fast));
+        assert_eq!(reader_of(&a).position(), start);
+
+        // A long entry comes in pages.
+        let (x, y) = word_point(&a, "over");
+        a.handle(Event::HoldAt { x, y });
+        let Screen::Define { pages, .. } = &a.screen else { panic!("no sheet") };
+        let n = pages.len();
+        assert!(n >= 3, "{n} pages");
+        assert!(pages.iter().all(|p| p.text.chars().count() <= DEF_CHARS));
+        assert_eq!(pages.iter().map(|p| p.text.len() + 1).sum::<usize>(), long.len(), "all of it");
+        assert!(!pages[0].continued && pages[1].continued);
+        a.handle(Event::Next);
+        tap(&mut a, "next");
+        assert!(matches!(a.screen, Screen::Define { index: 2, .. }));
+        tap(&mut a, "prev");
+        a.handle(Event::Prev);
+        assert!(matches!(a.screen, Screen::Define { index: 0, .. }));
+        tap(&mut a, "close");
+        assert_eq!(reader_of(&a).position(), start);
+        // Off the text, nothing happens.
+        assert_eq!(a.handle(Event::HoldAt { x: 240, y: 795 }), None);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
     }
 
     #[test]

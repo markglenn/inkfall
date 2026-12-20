@@ -104,6 +104,22 @@ impl Framebuffer {
         self.bw[i] & m == 0
     }
 
+    /// Swap ink and paper in a logical rectangle (clipped to the screen):
+    /// every level `l` becomes `3 - l`, so gray edges stay gray.
+    pub fn invert(&mut self, r: embedded_graphics::primitives::Rectangle) {
+        let x0 = r.top_left.x.max(0) as u32;
+        let y0 = r.top_left.y.max(0) as u32;
+        let x1 = ((r.top_left.x + r.size.width as i32).max(0) as u32).min(WIDTH);
+        let y1 = ((r.top_left.y + r.size.height as i32).max(0) as u32).min(HEIGHT);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (i, m) = Self::index(x, y);
+                self.bw[i] ^= m;
+                self.odd[i] ^= m;
+            }
+        }
+    }
+
     /// Ink level of the logical pixel: 0 = paper .. 3 = black.
     pub fn level(&self, x: u32, y: u32) -> u8 {
         let (i, m) = Self::index(x, y);

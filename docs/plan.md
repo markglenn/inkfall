@@ -20,6 +20,13 @@ book detail, reader. The library tabs are placeholders.
 - **Simulator-first.** Everything above the drivers lives in `no_std` crates
   (`core`, `epub`) that run unchanged in the simulator and on the device. Check
   that `core` still builds for `xtensa-esp32s3-none-elf` after any change to it.
+- **One behaviour, every runner.** The simulator, QEMU and the device differ
+  only in their drivers. Anything that shapes how the reader feels (gesture
+  timing, holds, swipes, the order of drawing and refreshing, idle work,
+  sleep) lives in `core`, mostly `runner` (`Gestures`, `Frames`), and each
+  runner only turns its hardware into `runner::Raw` input and presents
+  frames. When the simulator gains a behaviour, either it goes in `core` or
+  it gets a line in step 8's parity list, so the device can't quietly differ.
 - **Verify visually.** Take simulator screenshots (`--shot`, zoomed when judging
   pixels) and look at them before calling rendering work done.
 - **Device work comes last.** Everything that needs the real X4 Pro
@@ -534,7 +541,44 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
   UC8279, picked at boot), the SDMMC card, buttons, GT911 touch (and its Home
   key), the fuel gauge and charging pin, the frontlight PWM (cool GPIO8,
   warm GPIO9, from `App::frontlight()`). See `docs/hardware-x4pro.md`.
-  Touch reports swipes (`Event::Swipe`) as well as taps: the quick menu.
+- **Parity with the simulator.** Everything the simulator does, the device
+  does the same way, through the same `core` code. The drivers' whole job:
+  - Buttons: GPIO edges (Prev GPIO0, Next GPIO7, Power GPIO3) and the
+    GT911's Home key bit, debounced, as `Raw::ButtonDown`/`ButtonUp`
+    into `runner::Gestures`. It does the rest: Prev and Next on press,
+    Power and Home short on release, held (600 ms, `HOLD_MS`) as soon as
+    the time is up (Power held sleeps; Home held per Settings > Controls).
+  - Touch: GT911 reports as `Raw::TouchDown`/`TouchMove`/`TouchUp`, in
+    logical portrait coordinates. `Gestures` makes taps (tap zones, links,
+    footnotes, corners), swipes (page turns, the quick menu pulled down
+    from the top edge and pushed back up) and long touches (Look up,
+    Bookmark), the long touch firing while the finger is still down. The
+    loop wakes at `Gestures::deadline()` (an embassy timer) to send it.
+    Check the GT911's report rate is enough for moves to cancel holds.
+  - Frames: `runner::Frames` as in the simulator and QEMU, with
+    `after_present` running while the panel's BUSY line is high, so the
+    next page is drawn during the refresh, and `idle` in slices between
+    inputs.
+  - Clock and state the app reads: `App::set_time` from a millisecond
+    clock before each event; `App::set_battery` from the fuel gauge
+    (the simulator's `--battery`); the frontlight from `App::frontlight()`
+    after each event (the simulator tints the paper).
+  - Sleep: `Event::Sleep` from Power held works in both. Idle sleep
+    (after some minutes with no input) exists in no runner yet: add the
+    timeout to `core` (a setting, timed from the last `Raw` input) so the
+    simulator and device sleep alike, rather than writing it in the device
+    loop.
+  - Gray levels: the simulator shows all four levels on every refresh, the
+    panel only the black/white plane until step 10b. Judge the device's
+    look with `--bw`, and keep the gap in mind for anything that relies on
+    gray (anti-aliased text, Text darkness, images, the progress bar).
+  - Simulator-only, by design: hot reload of the screens file, `--shot`,
+    headless `--keys`, the window's key bindings. QEMU's serial console
+    sends no key releases, so it injects held events (P, H) directly.
+  - **Done when:** every item works on the device, and a short manual
+    script (turn, swipe, pull the quick menu, long-touch a word, hold
+    Home, hold Power) behaves identically in the simulator and on the
+    device.
 - The device build links `inkfall-core` and Lua like the QEMU one (newlib,
   `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
 - Concurrency (see below): the background worker on core 1.
@@ -696,9 +740,12 @@ press and a home for new settings.
   longer match buttons. `controls::page_tap` turns a tap on the page
   (after the corners, links and images) into a turn or the menu.
 - Holds: `Event::Hold(Button)` and `Event::HoldAt { x, y }` (`HOLD_MS`
-  600). The simulator times Power and Home keys (the short press is sent
-  on release) and the mouse (a long touch counts on release: the window
-  reports no mouse moves); QEMU's console has P and H for holds.
+  600), timed by `runner::Gestures` in `core` for every runner: a hold
+  fires as soon as its time is up, while still pressed, and the release
+  sends nothing (the short press is sent on release). A touch that moves
+  24 px is a swipe and never holds. The simulator feeds it keys and the
+  mouse; QEMU's console has P and H for holds (a terminal sends no key
+  releases); the device feeds it GPIO and GT911 reports (step 8).
 - Home: one level back on a short press (a book to its detail page or
   the library, a menu to its page, Contents, Bookmarks and Go to page to
   the menu, Settings to where it was opened from; in the library, the
@@ -750,31 +797,61 @@ driver in step 8.
 - **Done when:** every screen acts on actions, each setting above changes
   behaviour in the simulator, and Home works the same way on every screen.
 
-### 13. Dictionary
+### 13. Dictionary (first version done: lookups, the sheet, StarDict on the card; open below)
 Look up a word on the page without leaving the book.
-- Format: StarDict (`.ifo`, `.idx`, `.dict` or dictzip `.dict.dz`), which
-  many free dictionaries are published in (Wiktionary-derived, WordNet,
-  GCIDE). Dictionaries go in `dictionaries/` on the card, picked per book
-  language, with a choice in settings when there are several.
-- Never load a whole dictionary: `.idx` files run to megabytes. Build a
-  small sparse index once (every Nth headword and its offset, cached in
-  `.inkfall/`), then binary search on the card. dictzip has a chunk table,
-  so one chunk is inflated (`miniz_oxide`, already in the tree).
-- Choosing the word: a long press (step 12) hit-tests the page's pieces,
-  as `link_at` does for links. The word is shown inverted while its entry
-  is looked up.
-- Matching: exact first, then lowercase, then simple English endings
-  (-s, -es, -ed, -ing, -ly, doubled consonants), then the words around it
-  for compounds. Hyphenated words are joined back first.
-- Showing: a sheet over the bottom of the page, as footnotes are, with the
-  headword, the definition and a scroll if it's long. Definitions are often
-  HTML: reuse the EPUB parser and typesetter. Tapping another word in the
-  definition looks that up.
-- Later: a history of looked-up words per book (for review), and selecting
-  several words.
-- **Done when:** a long press on a word in the simulator shows its entry
-  from a StarDict dictionary on the card, within a few tens of ms here, in
-  a few KB of heap beyond the definition itself.
+- Done. A long press on a word (Settings > Controls > Long press: Look up,
+  the new default; saved settings keep what they had) shows what the
+  card's dictionaries say on a sheet over the half of the page the word
+  isn't on, with the word inverted on the page (`Framebuffer::invert`).
+  Long entries come in pages (‹ ›, or Next and Prev); Next past the last,
+  a tap off the sheet, Close or Home put it away. No dictionaries, or no
+  entry: the sheet says so (and where dictionaries go).
+- Format (`dict.rs`): StarDict, `.ifo` + `.idx` + `.dict` or dictzip
+  `.dict.dz`, in `dictionaries/` on the card, directly or a folder each
+  (`Storage::list_dir`, new). Plain, HTML, Pango and XDXF fields are read
+  as text (markup through the EPUB parser); phonetics in slashes; binary
+  fields skipped. Every dictionary that has the word is shown, in name
+  order.
+- Never loaded whole: the first lookup builds a sparse index (where the
+  entry at or after every 4 KB of `.idx` starts, 4 bytes each), cached in
+  `.inkfall/<path>.sidx` (`IKDX`, keyed by the `.idx` stamp and size).
+  A lookup binary searches it on the card, reads one block, and inflates
+  only what it needs of the dictzip chunk, through 4 KB buffers.
+- Choosing the word (`EpubReader::word_at`): the piece under the press
+  and the character in it, widened to the word in the block's text, so a
+  word hyphenated across lines is whole ("pun-ish" is "punish", both parts
+  inverted). Apostrophes and soft hyphens inside it count.
+- Matching (`dict::candidates`): a hyphenated compound ("sea-going")
+  first, then the word (any case, exact spelling first), then English
+  endings (possessives, -s, -es, -ies, -ed, -ied, -ing, -er, -est, -ier,
+  -iest, -ly, doubled consonants, a dropped e), then the phrases it makes
+  with the word before or after ("ice cream").
+- Checked: `dict::tests` (a 6,000-word dictionary plain and dictzip,
+  case order, the cache, HTML and typed fields, endings, several
+  dictionaries), `a_long_press_looks_the_word_up` (app), and in the
+  simulator with `sdcard/dictionaries/sample/`, built by
+  `scripts/make-dict.py` (tab-separated word lists to StarDict) from
+  `scripts/sample-dictionary.tsv`. `lookup_speed` (ignored): a
+  WordNet-sized dictionary (150,000 headwords, dictzip) builds its index
+  in 2.3 ms here (3 KB of samples), then a lookup takes 26 µs, 14 reads
+  and 9.7 KB from the card; the heap beyond the samples and the entry is
+  the inflater (its 32 KB window) and 8 KB, only while inflating.
+- Open:
+  - Picking a dictionary per book language (the `.ifo` has no standard
+    language field), and a choice in Settings when there are several.
+  - Definitions drawn by the typesetter (bold, italics, lists) rather
+    than as plain text, and tapping a word in a definition to look that
+    up.
+  - `.syn` files (synonyms pointing at headwords) aren't read.
+  - Plain-text books: only EPUBs have word positions to press on.
+  - A history of looked-up words per book (for review), and selecting
+    several words (step 17).
+  - Measure a lookup on the device: card reads dominate there.
+- Getting dictionaries: today they're copied to the card by hand (or
+  made with `scripts/make-dict.py`). A plugin will download more (step
+  14, over Wi-Fi, step 15): a catalog of free StarDict dictionaries
+  (Wiktionary-derived, WordNet, GCIDE, bilingual ones), unpacked into
+  `dictionaries/<name>/`; the next lookup finds them.
 
 ### 14. Plugins in Lua
 Screens are already Lua (`ui/screens.lua`, which can be replaced from the
@@ -815,6 +892,12 @@ replacing it.
   and a word list from dictionary lookups (step 13).
 - Later: plugins that draw on the page or footer, and maybe a front end
   for the dictionary written as a plugin.
+- A dictionary downloader (planned, after Wi-Fi, step 15): browse a
+  catalog of free StarDict dictionaries, download one and unpack it into
+  `dictionaries/<name>/` (step 13 finds it at the next lookup). Needs
+  HTTPS, saving files to the card outside `.inkfall/`, unpacking (tar.gz
+  or zip; `.dict.dz` stays compressed) and progress for long downloads,
+  the same pieces the online services below need.
 - Online services (later, not planned yet): the API should make plugins
   for library and store services possible (a loan manager of the Libby
   kind, catalogs, sync), so it needs: HTTP and HTTPS through the Wi-Fi
@@ -862,6 +945,7 @@ implements with the PC's network, so it can be checked there first.
   - The time, by NTP (a clock, reading statistics).
   - OPDS catalogs (Standard Ebooks, Project Gutenberg, a calibre server):
     browse and download, as a Discover screen.
+  - Dictionaries, downloaded by a plugin (step 14).
   - HTTP for plugins (step 14), for those that say they need it in their
     manifest.
 - **Done when:** in the simulator, a book uploaded from a browser shows in
@@ -980,6 +1064,12 @@ Memory for the BLE stack in internal SRAM is the open question.
 
 - **Rust, `no_std` core**, shared by the simulator and firmware. The firmware
   uses esp-hal 1.3, embassy and the `esp` toolchain. The workspace excludes `firmware/`.
+- **Runner logic in `core`** (`runner`): input timing (`Gestures`: taps,
+  swipes, holds from raw presses and touches with timestamps) and the frame
+  order (`Frames`: show the page drawn ahead or render, present, then draw
+  the next ahead; idle work in slices). The simulator and QEMU each had
+  their own copy, and only the simulator timed touches, which would have
+  left the device to grow a third, different one.
 - **Our own EPUB renderer** (a subset of HTML/CSS) rather than porting a browser engine.
 - **Fonts are pre-rendered bitmaps** (`.ifnt`), made on the PC by
   `inkfall-fontgen` with FreeType hinting, at fixed sizes (16-40 px). Outline

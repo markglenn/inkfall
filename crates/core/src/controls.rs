@@ -32,6 +32,8 @@ pub enum Action {
     /// A full refresh, to clear ghosting.
     Refresh,
     Sleep,
+    /// Look up the word under (`x`, `y`) in the dictionaries.
+    LookUp { x: u16, y: u16 },
     /// A tap the screen resolves itself: what its script put there, or on
     /// a page links, images and the corners before [`page_tap`].
     Tap { x: u16, y: u16 },
@@ -76,6 +78,7 @@ pub fn action(ev: Event, ctx: Context, s: &Settings) -> Option<Action> {
         Event::Tap { x, y } => Action::Tap { x, y },
         Event::HoldAt { x, y } => match ctx {
             Context::Reading => match s.long_press() {
+                LongPress::LookUp => Action::LookUp { x, y },
                 LongPress::Bookmark => Action::Bookmark,
                 LongPress::Nothing => return None,
             },
@@ -142,7 +145,7 @@ mod tests {
         assert_eq!(m(Event::Home), Some(Action::Back));
         assert_eq!(m(Event::Hold(Button::Home)), Some(Action::Library));
         assert_eq!(m(Event::Hold(Button::Power)), Some(Action::Sleep));
-        assert_eq!(r(Event::HoldAt { x: 10, y: 10 }), Some(Action::Bookmark));
+        assert_eq!(r(Event::HoldAt { x: 10, y: 10 }), Some(Action::LookUp { x: 10, y: 10 }));
         assert_eq!(m(Event::HoldAt { x: 10, y: 10 }), Some(Action::Tap { x: 10, y: 10 }));
         let down = Event::Swipe { x0: 240, y0: 4, x1: 240, y1: 360 };
         let up = Event::Swipe { x0: 240, y0: 500, x1: 240, y1: 100 };
@@ -166,6 +169,8 @@ mod tests {
         assert_eq!(r(Event::Home), Some(Action::QuickMenu));
         assert_eq!(r(Event::Hold(Button::Home)), None);
         assert_eq!(r(Event::HoldAt { x: 10, y: 10 }), None);
+        let mark = Settings { long_press: 0, ..s };
+        assert_eq!(action(Event::HoldAt { x: 10, y: 10 }, Context::Reading, &mark), Some(Action::Bookmark));
         assert_eq!(r(Event::Swipe { x0: 400, y0: 400, x1: 100, y1: 420 }), None);
         assert_eq!(page_tap(200, 700, &s), Action::Prev);
         assert_eq!(page_tap(250, 700, &s), Action::Next);

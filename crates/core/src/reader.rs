@@ -421,6 +421,41 @@ fn line_links(doc: &Doc, l: &TLine, faces: &impl Faces) -> Vec<(usize, i32, i32)
     out
 }
 
+/// The word holding byte `at` of `text` (letters and digits, with soft
+/// hyphens and apostrophes inside it), as a byte range; `None` if the
+/// character there isn't part of a word.
+fn word_bounds(text: &str, at: usize) -> Option<(usize, usize)> {
+    let letter = |c: char| c.is_alphanumeric() || c == '\u{ad}';
+    let joiner = |c: char| matches!(c, '\'' | '’');
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let c = text[at..].chars().next()?;
+    if !letter(c) {
+        return None;
+    }
+    let mut start = at;
+    let mut prev = text[..start].chars().rev().peekable();
+    while let Some(c) = prev.next() {
+        if letter(c) || (joiner(c) && prev.peek().is_some_and(|&p| letter(p))) {
+            start -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut end = at;
+    let mut next = text[end..].chars().peekable();
+    while let Some(c) = next.next() {
+        if letter(c) || (joiner(c) && next.peek().is_some_and(|&n| letter(n))) {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
 /// Text that names a note rather than says something: "1", "[48]", "*",
 /// "†", "iv".
 fn looks_like_marker(text: &str) -> bool {
@@ -768,6 +803,94 @@ impl<F: Source> EpubReader<F> {
             top += l.height;
         }
         best.map(|b| b.1)
+    }
+
+    /// The word under a press at (`x`, `y`) on the page showing, for the
+    /// dictionary, and where it's drawn (a box per line it's on: a word
+    /// hyphenated across lines is whole, from the block's text). `None`
+    /// off the text, or on punctuation.
+    pub fn word_at(&self, x: i32, y: i32, faces: &impl Faces) -> Option<(crate::dict::Picked, Vec<embedded_graphics::primitives::Rectangle>)> {
+        const SLACK_Y: i32 = 6;
+        const SLACK_X: i32 = 4;
+        let range = self.doc.pages.get(self.page)?.clone();
+        let lines = &self.doc.lines[range];
+        // Each line's top on screen.
+        let mut tops = Vec::with_capacity(lines.len());
+        let mut top = self.pbox.top;
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 {
+                top += l.gap_before;
+            }
+            tops.push(top);
+            top += l.height;
+        }
+        let dist = |i: usize| {
+            let t = tops[i];
+            if y < t { t - y } else { (y - (t + lines[i].height)).max(0) }
+        };
+        let i = (0..lines.len()).filter(|&i| dist(i) <= SLACK_Y && lines[i].image.is_none()).min_by_key(|&i| dist(i))?;
+        let l = &lines[i];
+        let text = &self.doc.chapter.blocks[l.block].text;
+        // The byte under x.
+        let mut at = None;
+        for p in self.doc.pieces(l) {
+            let Some(r) = p.range() else { continue };
+            let Some(piece) = text.get(r.clone()) else { continue };
+            let style = faces.face(p.style).style(span_px(l.px, p.style));
+            let x0 = self.pbox.left + p.x as i32;
+            if x < x0 - SLACK_X || x > x0 + style.measure(piece) + SLACK_X {
+                continue;
+            }
+            let mut found = r.end.saturating_sub(1);
+            for (k, c) in piece.char_indices() {
+                if x0 + style.measure(&piece[..k + c.len_utf8()]) > x {
+                    found = r.start + k;
+                    break;
+                }
+            }
+            at = Some(found);
+            break;
+        }
+        let at = at?;
+        let (ws, we) = word_bounds(text, at)?;
+        let word = |r: (usize, usize)| String::from(&text[r.0..r.1]);
+        // Parts joined by hyphens ("sea-going"): the compound.
+        let (mut cs, mut ce) = (ws, we);
+        while let Some(prev) = text[..cs].strip_suffix('-').and_then(|t| word_bounds(text, t.len().checked_sub(1)?)) {
+            cs = prev.0;
+        }
+        while let Some(next) = text[ce..].strip_prefix('-').and_then(|_| word_bounds(text, ce + 1)) {
+            ce = next.1;
+        }
+        // The words beside it, across a space but not punctuation.
+        let before = text[..ws].strip_suffix(' ').and_then(|t| word_bounds(text, t.len().checked_sub(1)?)).map(word);
+        let after = text[we..].strip_prefix(' ').and_then(|_| word_bounds(text, we + 1)).map(word);
+        let picked = crate::dict::Picked {
+            word: word((ws, we)),
+            compound: ((cs, ce) != (ws, we)).then(|| word((cs, ce))),
+            before,
+            after,
+        };
+        // Where it's drawn: on every line of the page showing a part of it.
+        let mut boxes = Vec::new();
+        for (k, l2) in lines.iter().enumerate() {
+            if l2.block != l.block {
+                continue;
+            }
+            for p in self.doc.pieces(l2) {
+                let Some(r) = p.range() else { continue };
+                let (a, b) = (r.start.max(ws), r.end.min(we));
+                if a >= b {
+                    continue;
+                }
+                let (Some(lead), Some(part)) = (text.get(r.start..a), text.get(a..b)) else { continue };
+                let style = faces.face(p.style).style(span_px(l2.px, p.style));
+                let x0 = self.pbox.left + p.x as i32 + style.measure(lead);
+                let at = embedded_graphics::prelude::Point::new(x0 - 2, tops[k]);
+                boxes.push(embedded_graphics::primitives::Rectangle::new(at, embedded_graphics::prelude::Size::new(style.measure(part).max(1) as u32 + 4, l2.height.max(1) as u32)));
+            }
+        }
+        Some((picked, boxes))
     }
 
     /// How many links the current document has (for [`follow`](Self::follow)).

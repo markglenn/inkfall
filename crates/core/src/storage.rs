@@ -16,6 +16,13 @@ pub trait Storage {
     /// Open a file for random access.
     fn open(&mut self, name: &str) -> Option<Self::File>;
 
+    /// What's in folder `dir` of the card (a path from the card's root, no
+    /// trailing slash): file names, and folder names ending in `/`. Hidden
+    /// ones (a leading `.`) are left out. Empty if there's no such folder.
+    fn list_dir(&mut self, _dir: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Something that changes whenever the book file does (size and
     /// modification time), so caches built from it can be checked.
     fn stamp(&mut self, _name: &str) -> Option<u64> {

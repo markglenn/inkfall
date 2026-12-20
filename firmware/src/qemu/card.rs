@@ -49,6 +49,22 @@ impl Storage for Card {
         file(name)
     }
 
+    fn list_dir(&mut self, dir: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (p, _) in baked::FILES {
+            let Some(rest) = p.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else { continue };
+            let entry = match rest.split_once('/') {
+                Some((d, _)) => alloc::format!("{d}/"),
+                None => rest.to_string(),
+            };
+            // Sorted, so a folder's files are together.
+            if out.last() != Some(&entry) {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
     fn stamp(&mut self, name: &str) -> Option<u64> {
         // Fixed for the life of the image.
         file(name).map(|d| d.len() as u64)

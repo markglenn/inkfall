@@ -631,6 +631,58 @@ function screens.note(s)
   }
 end
 
+-- Dictionary -----------------------------------------------------------------
+
+-- What the dictionaries say about a word pressed on the page, on a sheet
+-- over the half of the page it isn't on (it shows inverted there). Long
+-- entries come in pages; a tap off the sheet closes it.
+function screens.define(s)
+  local body
+  if s.text then
+    local head = row{ height = 34, gap = 10, align = "end",
+      text{ s.headword, font = "ui_bold", size = 26, grow = 1 },
+      text{ s.dictionary, size = 18, color = "gray" },
+    }
+    body = column{ grow = 1, gap = 8,
+      head,
+      text{ s.continued and ("…" .. s.text) or s.text, font = "reader", size = 22, wrap = true, max_lines = "fit", grow = 1 },
+    }
+  else
+    local why = s.dictionaries == 0
+      and "No dictionaries yet. Put StarDict dictionaries (.ifo, .idx and .dict or .dict.dz files) in the dictionaries folder on the card."
+      or ("\u{201c}" .. s.word .. "\u{201d} isn't in the dictionaries.")
+    body = column{ grow = 1, gap = 8,
+      text{ s.word, font = "ui_bold", size = 26 },
+      text{ why, size = 22, wrap = true, max_lines = "fit", grow = 1 },
+    }
+  end
+  local paged, first, last = s.pages > 1, s.page == 1, s.page == s.pages
+  local controls = row{ height = 48, gap = 4, align = "center",
+    paged and row{ width = 52, height = 44, justify = "center", align = "center", tap = not first and "prev" or nil,
+      text{ first and "" or "‹", font = "ui_bold", size = 32 },
+    },
+    paged and text{ s.page .. " of " .. s.pages, size = 20 },
+    paged and row{ width = 52, height = 44, justify = "center", align = "center", tap = not last and "next" or nil,
+      text{ last and "" or "›", font = "ui_bold", size = 32 },
+    },
+    space{ grow = 1 },
+    row{ height = 44, pad = { 0, 16 }, radius = 10, fill = "ink", align = "center", tap = "close",
+      text{ "Close", font = "ui_bold", size = 22, color = "paper" },
+    },
+  }
+  local height = not s.text and (s.dictionaries == 0 and 260 or 180)
+    or s.length < 140 and 260 or s.length < 280 and 380 or 470
+  local sheet = column{ height = height, pad = s.top and { 10, 10, 0, 10 } or { 0, 10, 10, 10 },
+    column{ grow = 1, fill = "paper", border = 2, radius = 14, pad = { 14, 20, 12, 20 }, gap = 10,
+      body,
+      controls,
+    },
+  }
+  local rest = space{ grow = 1, tap = "close" }
+  if s.top then return column{ sheet, rest } end
+  return column{ rest, sheet }
+end
+
 -- Quick menu -----------------------------------------------------------------
 
 -- A small square button with an icon or a glyph; no frame at the end of

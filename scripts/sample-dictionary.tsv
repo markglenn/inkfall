@@ -1,0 +1,32 @@
+# Inkfall's sample dictionary: a few words from the opening of Moby Dick,
+# defined for this project, to check lookups in the simulator.
+# Build: scripts/make-dict.py scripts/sample-dictionary.tsv sdcard/dictionaries/sample/sample --name "Inkfall sample" --html
+call	<i>verb</i><br>1. To cry out in a loud voice.<br>2. To give a name to; to address as.<br>3. To telephone.
+precisely	<i>adverb</i><br>Exactly; in a careful and accurate way.
+purse	<i>noun</i><br>A small bag for carrying money.<br><i>verb</i><br>To pucker the lips.
+particular	<i>adjective</i><br>1. Belonging to one person or thing rather than others.<br>2. Fussy; hard to please.
+shore	<i>noun</i><br>The land along the edge of a sea, lake or wide river.
+sail	<i>verb</i><br>To travel on water in a ship or boat.<br><i>noun</i><br>A sheet of canvas that catches the wind to drive a vessel.
+watery	<i>adjective</i><br>Of, like or full of water; thin or pale.
+spleen	<i>noun</i><br>1. An organ near the stomach that filters the blood.<br>2. Bad temper; gloom, once thought to come from that organ.
+regulate	<i>verb</i><br>To control or adjust so that something works as it should.
+circulation	<i>noun</i><br>The movement of blood around the body, pumped by the heart.
+grim	<i>adjective</i><br>Stern and forbidding; gloomy.
+drizzly	<i>adjective</i><br>Wet with fine, light rain.
+November	<i>noun</i><br>The eleventh month of the year.
+coffin	<i>noun</i><br>A box in which a dead body is buried.
+warehouse	<i>noun</i><br>A large building for storing goods.
+funeral	<i>noun</i><br>A ceremony held for a person who has died.
+hypo	<i>noun, old-fashioned</i><br>Low spirits; melancholy (short for <i>hypochondria</i>).
+deliberately	<i>adverb</i><br>On purpose; slowly and carefully.
+methodically	<i>adverb</i><br>In an orderly, systematic way.
+knock	<i>verb</i><br>To strike a surface noisily; to hit.
+pistol	<i>noun</i><br>A small gun held in one hand.
+philosophical	<i>adjective</i><br>1. Of or about philosophy.<br>2. Calm in the face of trouble.
+flourish	<i>noun</i><br>A bold, showy gesture.<br><i>verb</i><br>To grow well; to thrive.
+quietly	<i>adverb</i><br>Without noise; calmly.
+ocean	<i>noun</i><br>The great body of salt water that covers most of the Earth.
+whale	<i>noun</i><br>A very large sea mammal that breathes air through a blowhole on top of its head. Whales are warm-blooded, give birth to live young and feed them milk; they are not fish, though they were long counted among them.<br>There are two main groups. Baleen whales, such as the blue whale and the humpback, have plates of baleen instead of teeth and strain small animals from the water. Toothed whales, such as the sperm whale, the orca and the dolphins, hunt fish and squid.<br>The sperm whale, the largest toothed animal, dives deeper than a kilometre to hunt giant squid, and was the chief quarry of the whaling ships of the nineteenth century, which sought the oil in its head and blubber for lamps and candles.<br><i>verb</i><br>To hunt whales.
+ice cream	<i>noun</i><br>A sweet frozen food made from milk or cream.
+sea-going	<i>adjective</i><br>Built to sail on the open sea.
+Ishmael	<i>proper noun</i><br>The narrator of <i>Moby-Dick</i>, who goes to sea on the whaler <i>Pequod</i>.

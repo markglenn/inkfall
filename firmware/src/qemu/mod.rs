@@ -19,6 +19,7 @@ use embassy_time::{Duration, Instant, Timer};
 use inkfall_core::app::{App, Fonts};
 use inkfall_core::display::{Framebuffer, RefreshMode};
 use inkfall_core::font::Font;
+use inkfall_core::runner::Frames;
 use log::{info, warn};
 
 use card::Card;
@@ -53,12 +54,11 @@ pub async fn run() -> ! {
     info!("qemu: app ready in {} ms (screens' Lua state {} KB)", t.elapsed().as_millis(), app.ui_memory() / 1024);
     heap_stats();
 
-    let mut fb = new_framebuffer();
-    let mut spare = new_framebuffer();
+    let mut frames = Frames::new(new_framebuffer(), new_framebuffer());
     let t = Instant::now();
-    app.render(&mut fb);
+    frames.render(&app);
     info!("qemu: library rendered in {} ms", t.elapsed().as_millis());
-    show(&mut panel, &fb, RefreshMode::Full).await;
+    show(&mut panel, frames.shown(), RefreshMode::Full).await;
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new();
@@ -69,18 +69,11 @@ pub async fn run() -> ! {
             let Some(mode) = app.handle(ev) else { continue };
             let handled = t.elapsed().as_millis();
             let t = Instant::now();
-            let how = if app.prepared() {
-                core::mem::swap(&mut fb, &mut spare);
-                "drawn ahead"
-            } else {
-                app.render(&mut fb);
-                "rendered"
-            };
+            let how = if frames.update(&mut app) { "drawn ahead" } else { "rendered" };
             let drawn = t.elapsed().as_millis();
-            show(&mut panel, &fb, mode).await;
+            show(&mut panel, frames.shown(), mode).await;
             let t = Instant::now();
-            app.tick();
-            let ahead = app.draw_ahead(&mut spare);
+            let ahead = frames.after_present(&mut app);
             info!(
                 "{ev:?} -> {mode:?}: handled {handled} ms, {how} {drawn} ms; next page {} in {} ms",
                 if ahead { "drawn" } else { "not drawn" },
@@ -89,22 +82,21 @@ pub async fn run() -> ! {
             if ev == inkfall_core::input::Event::Home {
                 heap_stats(); // memory after reading, back in the library
             }
-        } else if app.busy() {
-            // Background work (page counts, saving) in slices, so keys stay responsive.
+        } else {
+            // Background work (page counts, saving) in slices, so keys stay
+            // responsive; with none, the next page drawn ahead.
+            let busy = app.busy();
             let t = Instant::now();
-            while app.busy() && t.elapsed() < Duration::from_millis(30) {
-                if let Some(mode) = app.tick() {
-                    app.render(&mut fb);
-                    show(&mut panel, &fb, mode).await;
-                }
+            if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
+                show(&mut panel, frames.shown(), mode).await;
             }
-            if !app.busy() {
+            if busy && !app.busy() {
                 info!("qemu: background work done");
                 heap_stats();
             }
-        } else {
-            app.draw_ahead(&mut spare);
-            Timer::after(Duration::from_millis(20)).await;
+            if !app.busy() {
+                Timer::after(Duration::from_millis(20)).await;
+            }
         }
     }
 }

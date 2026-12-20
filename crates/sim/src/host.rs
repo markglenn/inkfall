@@ -51,6 +51,20 @@ impl Storage for DirStorage {
         fs::File::open(self.0.join(name)).ok().map(HostFile)
     }
 
+    fn list_dir(&mut self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.0.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok().filter(|n| !n.starts_with('.'))?;
+                Some(if e.file_type().ok()?.is_dir() { format!("{name}/") } else { name })
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
     fn stamp(&mut self, name: &str) -> Option<u64> {
         let m = fs::metadata(self.0.join(name)).ok()?;
         let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();

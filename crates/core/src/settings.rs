@@ -156,7 +156,7 @@ impl Setting {
             Setting::HomeKey => &[(0, "Back"), (1, "Library"), (2, "Quick menu")],
             Setting::HomeHold => &[(0, "Library"), (1, "Quick menu"), (2, "Refresh"), (3, "Nothing")],
             Setting::TapZones => &[(0, "Left third"), (1, "Halves"), (2, "Forward")],
-            Setting::LongPress => &[(0, "Bookmark"), (1, "Nothing")],
+            Setting::LongPress => &[(2, "Look up"), (0, "Bookmark"), (1, "Nothing")],
         }
     }
 
@@ -215,6 +215,8 @@ pub enum LongPress {
     /// Bookmarks the page (or removes its bookmark).
     Bookmark = 0,
     Nothing = 1,
+    /// Looks the word up in the dictionaries on the card.
+    LookUp = 2,
 }
 
 /// What the reading footer shows.
@@ -299,7 +301,7 @@ impl Default for Settings {
             home_hold: HomeHold::Library as u16,
             tap_zones: TapZones::LeftThird as u16,
             swipes: true,
-            long_press: LongPress::Bookmark as u16,
+            long_press: LongPress::LookUp as u16,
         }
     }
 }
@@ -443,7 +445,11 @@ impl Settings {
     }
 
     pub fn long_press(&self) -> LongPress {
-        if self.long_press == 1 { LongPress::Nothing } else { LongPress::Bookmark }
+        match self.long_press {
+            1 => LongPress::Nothing,
+            2 => LongPress::LookUp,
+            _ => LongPress::Bookmark,
+        }
     }
 
     pub fn label(&self, s: Setting) -> &'static str {
