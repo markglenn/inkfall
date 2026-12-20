@@ -9,6 +9,8 @@
 //!   cargo run -p inkfall-sim -- --background 500 --keys pull --shot q.png   # stop background work after 500 pieces
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
+//!   inkfall-sim --qemu -- qemu-system-xtensa ...      # the window for the firmware in QEMU (qemu.sh)
+//!   inkfall-sim --keys tap:80:230 --shot q.png --qemu -- qemu-system-xtensa ...   # QEMU, headless
 //!
 //! In a window, the screens script (`crates/core/ui/screens.lua`, or `--ui`)
 //! is watched: save it and the screen redraws with the new version. A script
@@ -52,6 +54,7 @@ use inkfall_core::{
 };
 
 mod host;
+mod qemu;
 use host::{DirStorage, load_fonts};
 
 /// Simulated panel: copies the framebuffer to a simulator display and keeps
@@ -216,6 +219,8 @@ fn main() -> ExitCode {
     let mut battery: u8 = 92;
     // Screens script to load and watch (window mode defaults to the repo's).
     let mut ui_path: Option<PathBuf> = None;
+    // The firmware in QEMU instead of the app here: QEMU's command line.
+    let mut qemu: Option<Vec<String>> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -228,12 +233,13 @@ fn main() -> ExitCode {
                 "--background" => background = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--background needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--ui" => ui_path = Some(args.next().ok_or("--ui needs a path")?.into()),
+                "--qemu" => qemu = Some(args.by_ref().skip_while(|a| a == "--").collect()),
                 "--keys" => {
                     let list = args.next().ok_or("--keys needs a list")?;
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]\n       inkfall-sim [--sd DIR] [--bw] [--keys ...] [--shot out.png] --qemu -- QEMU_COMMAND...");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -244,6 +250,12 @@ fn main() -> ExitCode {
             eprintln!("inkfall-sim: {e}");
             return ExitCode::FAILURE;
         }
+    }
+
+    if let Some(cmd) = qemu {
+        // Headless: the keys sent, then a screenshot, without a window.
+        let script = (keys.is_some() || shot.is_some()).then(|| qemu::Script { keys: keys.unwrap_or_default(), shot });
+        return qemu::run(&cmd, bw_only, sd, script);
     }
 
     let fonts = match load_fonts(&sd) {

@@ -399,10 +399,29 @@ still shows under it; a tap there, a swipe up, or Home puts it away.
   screens) on the emulated S3, showing pages in an SDL window through QEMU's
   virtual RGB display (`firmware/src/qemu/`): four grays, a flash on full
   refresh, turned a quarter left (the display is capped at 800x600). The card
-  is `sdcard/` baked into the image by `build.rs` (files up to 4 MB;
-  `.inkfall/` in RAM); serial keys are the buttons. QEMU timings so far: fonts
+  was `sdcard/` baked into the image by `build.rs` (files up to 4 MB;
+  `.inkfall/` in RAM); serial keys were the buttons. (Both replaced: below.) QEMU timings so far: fonts
   opened 1 ms, `App::new` 300 ms, library 27 ms, a text page 15 ms. Order of
   magnitude only: QEMU is not cycle-accurate.
+- QEMU's window replaced (2026-12-20): its SDL window was sideways, scaled
+  blurry by the desktop (1.25x) and grabbed the keyboard and mouse, which
+  looked like the machine had locked up. Now QEMU runs with no display and
+  the simulator is the window (`inkfall-sim --qemu`, started by `qemu.sh`):
+  frames go out whole over UART1 (`inkfall_core::link`), events come back
+  made by the simulator's `Gestures` on the host clock. UART1 must be set up
+  by esp-hal's driver: QEMU passes received bytes only to a configured UART.
+  The library has no cursor: Power and Next do nothing
+  there (now logged as "nothing to redraw"); open books by touch.
+- QEMU's card from the window (2026-12-20): no longer baked into the image
+  (16 MB of flash held 13.5 MB of card at most). The firmware's card is
+  `link::RemoteCard`, requests over UART1 answered by the window from its
+  folder with the simulator's `DirStorage`, so the card is any size and
+  `.inkfall/` persists, as in the simulator. QEMU paces received bytes by the
+  baud rate (11 KB/s at 115200), so UART1 runs at 5 Mbaud: about 400 KB/s,
+  QEMU's own cap (a smaller divider or a bigger FIFO don't change it). Reads
+  go in 4 KB windows (font headers are scattered; 16 KB was 4x slower). QEMU
+  timings now: fonts 1 s, library with six covers 0.6-0.7 s, opening Fairy
+  Tale 0.7 s; page turns are unchanged (drawn ahead). The image is 2 MB.
 - Still open here: progressive/RGB/CMYK JPEGs and interlaced PNGs still
   decode whole, under the budget.
 - PSRAM as the main heap: done (64 KB internal first, then 8 MB PSRAM). Small

@@ -121,8 +121,8 @@ H/Backspace = Home pad, mouse click = touch, mouse drag = swipe, Down/Up =
 swipe down from the top (the quick menu) / back up, Esc/Q = quit. Power,
 Home and the mouse button can be held (600 ms): Power held sleeps, Home
 held goes to the library, a long touch on a page bookmarks it; Settings >
-Controls changes what they do. In QEMU's console, P and H (capitals) hold
-Power and Home. A full
+Controls changes what they do. QEMU's window takes the same keys and
+mouse; in its terminal, P and H (capitals) hold Power and Home. A full
 refresh flashes the window the way the panel flashes, and the frontlight
 tints the paper.
 
@@ -131,10 +131,14 @@ tints the paper.
 1. **Simulator** for all UI and reader work (this repo, today).
 2. **QEMU (Espressif fork, ESP32-S3)** to run the real app on the emulated
    chip: core, the Lua screens and newlib, linked for Xtensa, in 8 MB of PSRAM.
-   Pages show in a window (QEMU's virtual RGB display, in the panel's four
-   grays, turned a quarter left: QEMU's display is at most 800x600); the card
-   is `sdcard/` compiled into the image; keys typed in the terminal are the
-   buttons. Not emulated: the panel driver and waveforms, touch, the SD card.
+   Pages show in the simulator's window (`inkfall-sim --qemu`), sent whole
+   over the emulated UART1 and drawn exactly as the simulator draws its own;
+   its keys and mouse go back the same way. The card is `sdcard/` (or
+   `$INKFALL_CARD`), served by that window over the same UART: any size, and
+   what the app writes (reading positions, converted typefaces) stays, as with
+   the simulator. Headless: `inkfall-sim --keys ... --shot out.png --qemu --
+   QEMU...`. Not emulated: the panel driver and waveforms, the touch
+   controller, the SD card.
 3. **Device.** First take and verify the 16 MB stock backup, then flash. Left
    button + reset is the ROM-download recovery path.
 
@@ -149,8 +153,9 @@ use it. Instead, the shell configs (`~/.bashrc`, `~/.zshenv`,
 ```sh
 cd firmware
 cargo build --release          # build for the X4 Pro
-scripts/qemu.sh                # run it in Espressif's QEMU, in a window (no device);
-                               # keys in the terminal: a/d prev/next, Enter power, h home
+scripts/qemu.sh                # run it in Espressif's QEMU (no device), shown in the
+                               # simulator's window with its keys and mouse
+scripts/qemu.sh --headless     # serial log only; keys in the terminal
 scripts/backup-stock.sh        # ONCE, device attached: full 16 MiB backup to ../backups/
 cargo run --release            # flash + serial monitor; refuses until the backup exists
 ```

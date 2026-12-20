@@ -1,36 +1,39 @@
 //! Running the real app in Espressif's QEMU, which has no e-paper panel, SD
 //! card, touch or buttons. Stand-ins:
 //!
-//! - screen: QEMU's virtual RGB display (`panel`), in the panel's four gray
-//!   levels; a full refresh flashes inverted, as the waveform does.
-//! - card: the simulator's card folder compiled into the image (`card`).
-//! - buttons: keys typed on the serial console (`keys`).
+//! - screen: frames sent over UART1 to the simulator's window (`link`),
+//!   which shows them as the simulator does; a full refresh flashes there.
+//! - card: the window's folder (`sdcard/`), read and written over the same
+//!   UART (`link`, `inkfall_core::link::RemoteCard`).
+//! - buttons: keys and the mouse in that window (`link`), or keys typed on
+//!   the serial console (`keys`).
 //!
 //! Timings are logged, but QEMU is not cycle-accurate: they show the order of
 //! magnitude, not the device's speed.
 
-mod card;
 mod keys;
-mod panel;
+mod link;
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
+use core::cell::RefCell;
 use embassy_time::{Duration, Instant, Timer};
 use inkfall_core::app::{App, Fonts};
 use inkfall_core::display::{Framebuffer, RefreshMode};
+use inkfall_core::link::RemoteCard;
+use inkfall_core::storage::Storage;
 use inkfall_core::runner::Frames;
 use log::{info, warn};
 
-use card::Card;
-use panel::RgbPanel;
+use link::Port;
 
-/// How long the inverted frame of a full refresh stays up.
-const FLASH: Duration = Duration::from_millis(150);
+/// The card: the window's folder.
+type Card = RemoteCard<Port>;
 
-pub async fn run() -> ! {
+pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
     paint_stack();
-    let mut panel = RgbPanel::new();
-    info!("qemu: screen {}x{} ({})", panel.width(), panel.height(), panel.orientation());
+    let port = Rc::new(RefCell::new(Port::new(uart1)));
     // Lua's print, as is (it arrives in pieces: text, tabs, the newline).
     inkfall_core::lua::set_output(|_, bytes| esp_println::print!("{}", String::from_utf8_lossy(bytes)));
 
@@ -40,15 +43,20 @@ pub async fn run() -> ! {
     }
 
     crate::glyph_ram::init();
+    // The same fonts, from the same paths, as the simulator. Only the size
+    // headers are read here; a size's metrics are copied to RAM when it is
+    // first measured, its glyph images when it is first drawn.
     let t = Instant::now();
-    let fonts = match load_fonts() {
+    let fonts = match Fonts::load(&mut Card::new(port.clone())) {
         Ok(f) => f,
         Err(e) => halt(&e),
     };
     info!("qemu: fonts parsed in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();
-    let mut app = App::new(Card::new(), fonts);
+    let mut card = Card::new(port.clone());
+    info!("qemu: the card is the window's folder: {} books", card.list_books().len());
+    let mut app = App::new(card, fonts);
     app.set_battery(80);
     // Typefaces on the card as TTF/OTF, converted in the background.
     app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
@@ -59,7 +67,7 @@ pub async fn run() -> ! {
     let t = Instant::now();
     frames.render(&app);
     info!("qemu: library rendered in {} ms", t.elapsed().as_millis());
-    show(&mut panel, frames.shown(), RefreshMode::Full).await;
+    port.borrow_mut().send_frame(frames.shown(), RefreshMode::Full, app.frontlight());
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new();
@@ -77,15 +85,19 @@ pub async fn run() -> ! {
                 converting = Some((name, Instant::now()));
             }
         }
-        if let Some(ev) = keys.poll() {
+        let ev = port.borrow_mut().poll();
+        if let Some(ev) = ev.or_else(|| keys.poll()) {
             app.set_time(Instant::now().as_millis());
             let t = Instant::now();
-            let Some(mode) = app.handle(ev) else { continue };
+            let Some(mode) = app.handle(ev) else {
+                info!("{ev:?}: nothing to redraw");
+                continue;
+            };
             let handled = t.elapsed().as_millis();
             let t = Instant::now();
             let how = if frames.update(&mut app) { "drawn ahead" } else { "rendered" };
             let drawn = t.elapsed().as_millis();
-            show(&mut panel, frames.shown(), mode).await;
+            port.borrow_mut().send_frame(frames.shown(), mode, app.frontlight());
             let t = Instant::now();
             let ahead = frames.after_present(&mut app);
             info!(
@@ -102,7 +114,7 @@ pub async fn run() -> ! {
             let busy = app.busy();
             let t = Instant::now();
             if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
-                show(&mut panel, frames.shown(), mode).await;
+                port.borrow_mut().send_frame(frames.shown(), mode, app.frontlight());
             }
             if busy && !app.busy() {
                 info!("qemu: background work done");
@@ -115,29 +127,11 @@ pub async fn run() -> ! {
     }
 }
 
-/// Put a frame on the screen; a full refresh first flashes it inverted.
-async fn show(panel: &mut RgbPanel, fb: &Framebuffer, mode: RefreshMode) {
-    let t = Instant::now();
-    if mode == RefreshMode::Full {
-        panel.draw(fb, true).await;
-        Timer::after(FLASH).await;
-    }
-    panel.draw(fb, false).await;
-    log::debug!("qemu: presented in {} ms", t.elapsed().as_millis());
-}
-
 /// Two 48 KB planes: on the heap (PSRAM), built in place, never on the stack.
 fn new_framebuffer() -> Box<Framebuffer> {
     let mut fb: Box<Framebuffer> = unsafe { Box::new_zeroed().assume_init() };
     fb.clear_white();
     fb
-}
-
-/// The same fonts, from the same paths, as the simulator. Only the size
-/// headers are read here; a size's metrics are copied to RAM when it is
-/// first measured, its glyph images when it is first drawn.
-fn load_fonts() -> Result<Fonts, String> {
-    Fonts::load(&mut Card::new())
 }
 
 /// Lua raises errors with setjmp/longjmp, here our own (`csrc/setjmp.S`),

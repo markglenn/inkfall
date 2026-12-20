@@ -80,6 +80,12 @@ impl Framebuffer {
         &self.odd
     }
 
+    /// Both planes to write, black/white then gray: a frame received whole,
+    /// as the simulator's window gets one from QEMU.
+    pub fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        (&mut self.bw, &mut self.odd)
+    }
+
     pub fn clear_white(&mut self) {
         self.bw.fill(0xFF);
         self.odd.fill(0);

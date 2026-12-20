@@ -11,3 +11,5 @@ inkfall-epub = { path = "../epub" }
 inkfall-fontconv = { path = "../fontconv", features = ["vendored"] }
 embedded-graphics.workspace = true
 embedded-graphics-simulator = "0.8"
+# QEMU (--qemu) dies with the window: prctl(PR_SET_PDEATHSIG).
+libc = "0.2"

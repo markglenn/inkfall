@@ -4,26 +4,28 @@
 # X4 Pro.
 #
 # Stand-ins for what QEMU does not emulate (see firmware/src/qemu/):
-# - screen: QEMU's virtual RGB display in an SDL window, in the panel's four
-#   gray levels. It is capped at 800x600, so the page is shown as the panel
-#   scans it, 800x480: turned a quarter to the left. A full refresh flashes.
-# - card: sdcard/ (or $INKFALL_CARD) is compiled into the image at build time,
-#   minus .inkfall/ and files over 4 MB. Positions are kept in RAM only.
-# - buttons: keys typed in THIS terminal (not the window): a or Left = prev,
-#   d, Right or Space = next, Enter or p = power, h = home, s = sleep,
-#   Down/Up = swipe down from the top (the quick menu) / back up.
+# - screen: the simulator's window (inkfall-sim --qemu), which starts QEMU
+#   and gets each frame over UART1: upright, pixel for pixel, in the same
+#   grays and frontlight as the simulator. QEMU's own display is off (it is
+#   capped at 800x600, gets scaled by the desktop, and grabs the keyboard).
+# - card: sdcard/ (or $INKFALL_CARD), served by the window over the same
+#   UART, file by file: any size, and what the app writes stays (reading
+#   positions in .inkfall/, converted typefaces), as with the simulator.
+# - buttons: the simulator's keys and mouse, in the window (holds too).
+#   Keys typed in this terminal also work: a/Left prev, d/Right/Space next,
+#   Enter/p power, h home, s sleep, P/H hold power/home, Down/Up quick menu.
 #
 # Timings in the log are QEMU's, not the device's: the order of magnitude only.
-# Ctrl-C quits.
+# Closing the window, Esc or Ctrl-C quits.
 #   firmware/scripts/qemu.sh              # window
-#   firmware/scripts/qemu.sh --headless   # serial log only
+#   firmware/scripts/qemu.sh --headless   # no window: serial log, terminal keys
 set -euo pipefail
 here="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 qemu="${ESP_QEMU:-$HOME/.local/share/esp-qemu/qemu/bin/qemu-system-xtensa}"
 [[ -x "$qemu" ]] || { echo "qemu.sh: Espressif QEMU not found at $qemu (set ESP_QEMU)." >&2; exit 1; }
-display=(-display sdl,window-close=on)
+headless=
 case "${1:-}" in
-  --headless) display=(-display none) ;;
+  --headless) headless=1 ;;
   "") ;;
   *) echo "usage: qemu.sh [--headless]" >&2; exit 2 ;;
 esac
@@ -32,8 +34,17 @@ cargo build --release --no-default-features --features qemu
 elf=target/xtensa-esp32s3-none-elf/release/firmware
 img=target/qemu-flash.bin
 espflash save-image --chip esp32s3 --merge --flash-size 16mb "$elf" "$img"
-echo "qemu.sh: booting. Keys go in this terminal: a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep. Ctrl-C quits." >&2
-exec "$qemu" -machine esp32s3 -m 8M "${display[@]}" -monitor none \
-  -chardev stdio,id=console,signal=on -serial chardev:console \
-  -drive file="$img",if=mtd,format=raw \
-  -global driver=timer.esp32s3.timg,property=wdt_disable,value=true
+run=("$qemu" -machine esp32s3 -m 8M -display none -monitor none
+  -chardev stdio,id=console,signal=on -serial chardev:console
+  -drive file="$img",if=mtd,format=raw
+  -global driver=timer.esp32s3.timg,property=wdt_disable,value=true)
+card="${INKFALL_CARD:-$here/../sdcard}"
+(cd .. && cargo build --release -p inkfall-sim)
+if [[ -n "$headless" ]]; then
+  # The window still serves the card; it is just drawn nowhere.
+  export SDL_VIDEODRIVER=offscreen
+  echo "qemu.sh: booting, card $card. Keys: a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep. Ctrl-C quits." >&2
+else
+  echo "qemu.sh: booting, card $card. Keys and mouse in the window (or keys here). Esc, closing the window or Ctrl-C quits." >&2
+fi
+exec ../target/release/inkfall-sim --sd "$card" --qemu -- "${run[@]}"

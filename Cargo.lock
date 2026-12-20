@@ -306,6 +306,7 @@ dependencies = [
  "inkfall-core",
  "inkfall-epub",
  "inkfall-fontconv",
+ "libc",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ pub mod icons;
 pub mod image;
 pub mod input;
 pub mod library;
+pub mod link;
 pub mod reader;
 pub mod runner;
 pub mod settings;
