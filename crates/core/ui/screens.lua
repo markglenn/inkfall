@@ -768,9 +768,10 @@ function screens.quick(s)
       row{ grow = 1, height = 60, border = s.focus == "typeface" and 3 or 0, radius = 12,
            pad = { 0, 10, 0, 14 }, align = "center", gap = 10,
         text{ "Aa", font = "reader", size = 18, width = 24, align = "center" },
-        text{ "Typeface", size = 22, grow = 1 },
+        text{ "Typeface", size = 22 },
         quick_step(text{ "‹", font = "ui_bold", size = 28 }, "typeface:-1", tf.first),
-        text{ tf.value, font = "reader", size = 22, width = 112, align = "center" },
+        -- The name takes what's left, for long ones ("Atkinson Hyperlegible").
+        text{ tf.value, font = "reader", size = 22, grow = 1, align = "center" },
         quick_step(text{ "›", font = "ui_bold", size = 28 }, "typeface:+1", tf.last),
       },
     },

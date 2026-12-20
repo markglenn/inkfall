@@ -11,7 +11,8 @@ use crate::typeset::NORMAL_LEADING;
 /// One setting the Settings screen lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
-    /// The book text's typeface: an option of [`crate::app::TYPEFACES`].
+    /// The book text's typeface: a typeface folder on the card (see
+    /// [`crate::app::Typeface`]).
     Typeface,
     FontSize,
     /// How dark book text's soft edges draw: an option of [`Setting::options`]
@@ -122,8 +123,9 @@ impl Setting {
     /// The values it can take, in order, with how the screen shows them.
     pub fn options(self) -> &'static [(u16, &'static str)] {
         match self {
-            // The book typefaces, in the order of `app::TYPEFACES`.
-            Setting::Typeface => &[(0, "Literata"), (1, "Atkinson")],
+            // The book typefaces on the card, by their place in
+            // `Fonts::books`; the app names them and skips missing ones.
+            Setting::Typeface => &TYPEFACE_SLOTS,
             // The sizes the reading fonts are rendered at (make-fonts.sh).
             Setting::FontSize => &[(16, "16"), (18, "18"), (20, "20"), (22, "22"), (24, "24"), (26, "26"), (28, "28"), (32, "32"), (40, "40")],
             // Left and right margin, in pixels.
@@ -456,11 +458,15 @@ impl Settings {
         s.options()[self.index(s)].1
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    /// The settings as a file, with `typeface`, the name of the typeface
+    /// [`Setting::Typeface`] is set to (its number can change as typefaces
+    /// come and go from the card; see [`saved_typeface`]).
+    pub fn encode(&self, typeface: &str) -> Vec<u8> {
         let mut out = String::from("inkfall-settings 1\n");
         for s in Setting::ALL {
             out += &format!("{}={}\n", s.key(), self.get(s));
         }
+        out += &format!("typeface_name={typeface}\n");
         out.into_bytes()
     }
 
@@ -479,6 +485,34 @@ impl Settings {
     }
 }
 
+/// [`Setting::Typeface`]'s options: a place in `Fonts::books` each, unnamed
+/// here (the app shows the folder's name).
+const TYPEFACE_SLOTS: [(u16, &str); crate::app::MAX_TYPEFACES] = {
+    let mut v = [(0, ""); crate::app::MAX_TYPEFACES];
+    let mut i = 0;
+    while i < v.len() {
+        v[i].0 = i as u16;
+        i += 1;
+    }
+    v
+};
+
+/// The typefaces of saved settings from before they were saved by name, by
+/// their number then.
+const OLD_TYPEFACES: [&str; 2] = ["Literata", "Atkinson Hyperlegible"];
+
+/// The typeface's name in a settings file (see [`Settings::encode`]); for
+/// a file from before names, the typeface that number meant then.
+pub fn saved_typeface(data: &[u8]) -> Option<String> {
+    let text = core::str::from_utf8(data).ok()?;
+    let value = |key: &str| text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()));
+    if let Some(name) = value("typeface_name").filter(|n| !n.is_empty()) {
+        return Some(name.into());
+    }
+    let old = value("typeface")?.parse::<usize>().ok()?;
+    OLD_TYPEFACES.get(old).map(|n| String::from(*n))
+}
+
 fn nearest(s: Setting, v: u16) -> u16 {
     s.options().iter().map(|o| o.0).min_by_key(|o| (*o as i32 - v as i32).abs()).expect("every setting has options")
 }
@@ -494,7 +528,7 @@ mod tests {
         assert_eq!(s.font_px, 26, "nearest size, ties to the smaller");
         s.set(Setting::Margins, 44);
         s.set(Setting::Refresh, 1);
-        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(&s.encode("")), s);
         // Unknown keys and junk are skipped; missing keys keep the default.
         let d = Settings::decode(b"inkfall-settings 9\nfont_size=31\ncolour=red\nmargins=x\n");
         assert_eq!(d, Settings { font_px: 32, ..Settings::default() });
@@ -527,7 +561,7 @@ mod tests {
         s.warmth = 30;
         assert_eq!(s.frontlight(), Frontlight { cool: 175, warm: 75 }, "a quarter of the duty at half brightness");
         // Saved and read back with the rest.
-        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(&s.encode("")), s);
         assert!(!Setting::Brightness.changes_layout() && !Setting::Light.changes_layout());
     }
 
@@ -537,18 +571,19 @@ mod tests {
         assert_eq!((s.label(Setting::Images), s.image_depth()), ("Grayscale", crate::image::Depth::Gray));
         s.cycle(Setting::Images);
         assert_eq!((s.label(Setting::Images), s.image_depth()), ("Black & white", crate::image::Depth::Bw));
-        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(&s.encode("")), s);
         assert!(!Setting::Images.changes_layout(), "same size either way");
     }
 
     #[test]
-    fn typeface_saves_and_older_files_get_the_default() {
+    fn typeface_saves_by_name_and_older_files_by_number() {
         let mut s = Settings::default();
-        assert_eq!(s.label(Setting::Typeface), "Literata");
         s.cycle(Setting::Typeface);
-        assert_eq!((s.typeface, s.label(Setting::Typeface)), (1, "Atkinson"));
-        assert_eq!(Settings::decode(&s.encode()), s);
-        assert_eq!(Settings::decode(b"inkfall-settings 1\nfont_size=20\n").typeface, 0, "from before it was a setting");
+        assert_eq!(Settings::decode(&s.encode("Inter")), s);
+        assert_eq!(saved_typeface(&s.encode("Inter")).as_deref(), Some("Inter"));
+        assert_eq!(saved_typeface(b"inkfall-settings 1\ntypeface=1\n").as_deref(), Some("Atkinson Hyperlegible"), "before names");
+        assert_eq!(saved_typeface(b"inkfall-settings 1\ntypeface=0\n").as_deref(), Some("Literata"));
+        assert_eq!(saved_typeface(b"inkfall-settings 1\nfont_size=20\n"), None, "from before it was a setting");
         assert!(Setting::Typeface.changes_layout());
     }
 
@@ -559,7 +594,7 @@ mod tests {
         s.cycle(Setting::TextDarkness);
         s.cycle(Setting::TextDarkness);
         assert_eq!((s.text_darkness, s.label(Setting::TextDarkness)), (2, "Darker"));
-        assert_eq!(Settings::decode(&s.encode()), s);
+        assert_eq!(Settings::decode(&s.encode("")), s);
         assert_eq!(Settings::decode(b"inkfall-settings 1
 font_size=20
 ").text_darkness, 0, "from before it was a setting");

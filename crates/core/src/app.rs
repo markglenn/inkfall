@@ -66,23 +66,32 @@ impl BookFaces {
     }
 }
 
-/// The book typefaces, by their value of [`Setting::Typeface`]: their files
-/// in the card's `fonts/` folder (without the extension) for regular, bold,
-/// italic and bold italic, "" for none. Atkinson Hyperlegible is the
-/// interface's own files; it has no italics here.
-pub const TYPEFACES: [[&str; 4]; 2] = [
-    ["reader", "reader-bold", "reader-italic", "reader-bold-italic"],
-    ["ui-regular", "ui-bold", "", ""],
-];
+/// A book typeface: a folder of `fonts/` on the card, named for it, with
+/// `regular` and, if it has them, `bold`, `italic` and `bold-italic` (each
+/// `.ifnt`, or failing that `.ttf`/`.otf`).
+pub struct Typeface {
+    pub name: String,
+    pub faces: BookFaces,
+}
+
+/// The typeface book text is set in until another is chosen.
+pub const DEFAULT_TYPEFACE: &str = "Literata";
+
+/// The most typefaces read from the card; further folders are left out.
+pub const MAX_TYPEFACES: usize = 32;
+
+/// A typeface's files in its folder, without the extension: regular, bold,
+/// italic, bold italic.
+pub const TYPEFACE_FILES: [&str; 4] = ["regular", "bold", "italic", "bold-italic"];
 
 /// The faces the UI uses, loaded from the SD card's `fonts/` folder (see
 /// [`Fonts::load`]).
 pub struct Fonts {
     pub ui: Font,
     pub ui_bold: Font,
-    /// Book text, by typeface (see [`TYPEFACES`]); `None` where its files
-    /// aren't on the card. The first is always there.
-    pub books: Vec<Option<BookFaces>>,
+    /// Book text: the typefaces on the card, in name order (at least one).
+    /// [`Setting::Typeface`] is an index into it.
+    pub books: Vec<Typeface>,
     /// The typeface book text is set in: an index into `books`.
     typeface: Cell<usize>,
     /// Code. Without it, code falls back to the book text faces.
@@ -98,15 +107,38 @@ pub struct Fonts {
 pub const GLYPH_BUDGET: usize = 256 * 1024;
 
 impl Fonts {
-    /// The interface faces and one book typeface; no code faces or icons.
+    /// The interface faces and one book typeface, [`DEFAULT_TYPEFACE`]; no
+    /// code faces or icons.
     pub fn new(ui: Font, ui_bold: Font, book: BookFaces) -> Self {
-        Self { ui, ui_bold, books: alloc::vec![Some(book)], typeface: Cell::new(0), mono: None, mono_bold: None, icons: None }
+        let books = alloc::vec![Typeface { name: DEFAULT_TYPEFACE.into(), faces: book }];
+        Self { ui, ui_bold, books, typeface: Cell::new(0), mono: None, mono_bold: None, icons: None }
     }
 
-    /// Every face, by its file name in `fonts/` without the extension.
-    /// `open` gives `None` for a file that isn't there: only the interface
-    /// faces and the first typeface's regular face must be.
-    pub fn load(mut open: impl FnMut(&str) -> Result<Option<Font>, String>) -> Result<Self, String> {
+    /// Every face from the card's `fonts/` folder: the interface's
+    /// (`ui-regular`, `ui-bold`, needed), code's (`mono`, `mono-bold`) and
+    /// the icons at the top, and a typeface from each folder with a
+    /// `regular` face (see [`Typeface`]).
+    pub fn load<S: Storage>(storage: &mut S) -> Result<Self, String>
+    where
+        S::File: 'static,
+    {
+        let folders = storage.list_dir("fonts");
+        let open = |storage: &mut S, name: &str| -> Result<Option<Font>, String> {
+            for ext in ["ifnt", "ttf", "otf"] {
+                let path = alloc::format!("fonts/{name}.{ext}");
+                if let Some(file) = storage.open(&path) {
+                    return Font::open(file).map(Some).map_err(|e| alloc::format!("{path}: {e}"));
+                }
+            }
+            Ok(None)
+        };
+        Self::load_with(folders, |name| open(storage, name))
+    }
+
+    /// [`Fonts::load`] from what's in `fonts/` (as [`Storage::list_dir`]
+    /// gives it: folders end in `/`) and `open`, which gives a face by its
+    /// path in `fonts/` without the extension, `None` if it isn't there.
+    pub fn load_with(listing: Vec<String>, mut open: impl FnMut(&str) -> Result<Option<Font>, String>) -> Result<Self, String> {
         let mut get = |name: &str, needed: bool| -> Result<Option<Font>, String> {
             match open(name)? {
                 None if needed => Err(alloc::format!("fonts/{name} is not on the card (run scripts/make-fonts.sh)")),
@@ -115,31 +147,54 @@ impl Fonts {
         };
         let ui = get("ui-regular", true)?.expect("needed");
         let ui_bold = get("ui-bold", true)?.expect("needed");
+        let mut folders: Vec<&str> = listing.iter().filter_map(|e| e.strip_suffix('/')).collect();
+        folders.sort_by_cached_key(|n| n.to_lowercase());
         let mut books = Vec::new();
-        for (i, [regular, bold, italic, bold_italic]) in TYPEFACES.iter().enumerate() {
-            let Some(regular) = get(regular, i == 0)? else {
-                books.push(None);
-                continue;
-            };
-            let mut opt = |name: &str| if name.is_empty() { Ok(None) } else { get(name, false) };
-            books.push(Some(BookFaces { regular, bold: opt(bold)?, italic: opt(italic)?, bold_italic: opt(bold_italic)? }));
+        for name in folders {
+            if books.len() == MAX_TYPEFACES {
+                break;
+            }
+            let [regular, bold, italic, bold_italic] = TYPEFACE_FILES.map(|f| alloc::format!("{name}/{f}"));
+            let Some(regular) = get(&regular, false)? else { continue };
+            let faces = BookFaces { regular, bold: get(&bold, false)?, italic: get(&italic, false)?, bold_italic: get(&bold_italic, false)? };
+            books.push(Typeface { name: name.into(), faces });
         }
-        Ok(Self { ui, ui_bold, books, typeface: Cell::new(0), mono: get("mono", false)?, mono_bold: get("mono-bold", false)?, icons: get("icons", false)? })
+        if books.is_empty() {
+            return Err("no typeface in fonts/: each is a folder with a regular.ifnt in it (run scripts/make-fonts.sh)".into());
+        }
+        let fonts = Self { ui, ui_bold, books, typeface: Cell::new(0), mono: get("mono", false)?, mono_bold: get("mono-bold", false)?, icons: get("icons", false)? };
+        fonts.typeface.set(fonts.default_typeface() as usize);
+        Ok(fonts)
     }
 
     /// The typeface book text is set in.
     pub fn book(&self) -> &BookFaces {
-        self.books.get(self.typeface.get()).and_then(Option::as_ref).or(self.books[0].as_ref()).expect("the first typeface is always there")
+        &self.books.get(self.typeface.get()).unwrap_or(&self.books[0]).faces
     }
 
     /// Whether typeface `t` (a value of [`Setting::Typeface`]) is on the card.
     pub fn has_typeface(&self, t: u16) -> bool {
-        matches!(self.books.get(t as usize), Some(Some(_)))
+        (t as usize) < self.books.len()
     }
 
-    /// Set book text in typeface `t`, or the first if `t` isn't on the card.
+    /// Typeface `t`'s name ("" if there's no such typeface).
+    pub fn typeface_name(&self, t: u16) -> &str {
+        self.books.get(t as usize).map_or("", |b| b.name.as_str())
+    }
+
+    /// The typeface named `name` (any case), if it's on the card.
+    pub fn find_typeface(&self, name: &str) -> Option<u16> {
+        self.books.iter().position(|b| b.name.eq_ignore_ascii_case(name)).map(|i| i as u16)
+    }
+
+    /// [`DEFAULT_TYPEFACE`] if it's on the card, otherwise the first.
+    pub fn default_typeface(&self) -> u16 {
+        self.find_typeface(DEFAULT_TYPEFACE).unwrap_or(0)
+    }
+
+    /// Set book text in typeface `t`, or the default if `t` isn't on the card.
     pub fn set_typeface(&self, t: u16) {
-        self.typeface.set(if self.has_typeface(t) { t as usize } else { 0 });
+        self.typeface.set(if self.has_typeface(t) { t } else { self.default_typeface() } as usize);
     }
 
     /// Every face present.
@@ -147,7 +202,7 @@ impl Fonts {
         [Some(&self.ui), Some(&self.ui_bold)]
             .into_iter()
             .flatten()
-            .chain(self.books.iter().flatten().flat_map(BookFaces::all))
+            .chain(self.books.iter().flat_map(|b| b.faces.all()))
             .chain([&self.mono, &self.mono_bold, &self.icons].into_iter().filter_map(Option::as_ref))
     }
 
@@ -700,16 +755,16 @@ pub struct App<S: Storage> {
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
-        let mut settings = storage.read_cache(Settings::FILE).map(|d| Settings::decode(&d)).unwrap_or_default();
-        // A typeface whose files have gone from the card: the first.
-        if !fonts.has_typeface(settings.typeface) {
-            settings.typeface = 0;
-        }
+        let saved = storage.read_cache(Settings::FILE);
+        let mut settings = saved.as_deref().map(Settings::decode).unwrap_or_default();
+        // The typeface by name (its number changes as folders come and go);
+        // one that has gone from the card, or none saved: the default.
+        settings.typeface = saved.as_deref().and_then(crate::settings::saved_typeface).and_then(|n| fonts.find_typeface(&n)).unwrap_or(fonts.default_typeface());
         fonts.set_typeface(settings.typeface);
         let books = library::scan(&mut storage);
         let layout = layout_fingerprint(&fonts, &page_box(&settings));
         // Book text is most of what's drawn: its glyphs get the fast memory.
-        for f in fonts.books.iter().flatten().flat_map(BookFaces::all) {
+        for f in fonts.books.iter().flat_map(|b| b.faces.all()) {
             f.prefer_fast_memory();
         }
         let fonts = Rc::new(fonts);
@@ -1531,7 +1586,7 @@ impl<S: Storage> App<S> {
         let Screen::Quick { opened, back, .. } = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 }) else { unreachable!("not open") };
         self.screen = *back;
         if self.settings != opened {
-            self.storage.write_cache(Settings::FILE, &self.settings.encode());
+            self.save_settings();
         }
         if matches!(self.screen, Screen::Epub { .. } | Screen::Reader { .. }) {
             self.turned_at = self.now;
@@ -1553,7 +1608,7 @@ impl<S: Storage> App<S> {
         let mode = match item {
             "brightness" | "warmth" | "font_size" | "typeface" => {
                 let s = Setting::from_key(item)?;
-                let n = s.options().len();
+                let n = self.option_count(s);
                 let before = self.settings;
                 match arg {
                     None => self.cycle_setting(s),
@@ -2008,6 +2063,23 @@ impl<S: Storage> App<S> {
         RefreshMode::Fast
     }
 
+    fn save_settings(&mut self) {
+        let data = self.settings.encode(self.fonts.typeface_name(self.settings.typeface));
+        self.storage.write_cache(Settings::FILE, &data);
+    }
+
+    /// How the screen shows `s`'s value: the typeface's name, or the
+    /// option's label.
+    fn label(&self, s: Setting) -> &str {
+        if s == Setting::Typeface { self.fonts.typeface_name(self.settings.typeface) } else { self.settings.label(s) }
+    }
+
+    /// How many options `s` has that can be chosen: for the typeface, those
+    /// on the card (always the first ones).
+    fn option_count(&self, s: Setting) -> usize {
+        if s == Setting::Typeface { self.fonts.books.len() } else { s.options().len() }
+    }
+
     /// Whether `t` can be chosen: any option of any setting but a typeface
     /// whose files aren't on the card.
     fn usable(&self, s: Setting, value: u16) -> bool {
@@ -2051,7 +2123,7 @@ impl<S: Storage> App<S> {
         let Screen::Settings { library, before, ref reading, .. } = self.screen else { return RefreshMode::Full };
         let from_book = reading.is_some();
         if self.settings != before {
-            self.storage.write_cache(Settings::FILE, &self.settings.encode());
+            self.save_settings();
             self.ahead = None; // drawn with the old settings
         }
         let layout = layout_fingerprint(&self.fonts, &page_box(&self.settings));
@@ -2401,7 +2473,7 @@ impl<S: Storage> App<S> {
             let (first, last) = self.at_ends(s);
             let mut t = Table::new();
             t.set("key", s.key())
-                .set("value", self.settings.label(s))
+                .set("value", self.label(s))
                 .set("first", first)
                 .set("last", last)
                 .set("selected", i == selected);
@@ -2486,9 +2558,9 @@ impl<S: Storage> App<S> {
         let level = |s: Setting| {
             let mut t = Table::new();
             let (at, (first, last)) = (self.settings.index(s), self.at_ends(s));
-            t.set("value", self.settings.label(s))
+            t.set("value", self.label(s))
                 .set("step", at as Integer + 1)
-                .set("steps", s.options().len() as Integer)
+                .set("steps", self.option_count(s) as Integer)
                 .set("first", first)
                 .set("last", last);
             t
@@ -2799,7 +2871,7 @@ mod tests {
             .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(p).unwrap()))
             .collect();
         let all: usize = [
-            "ui-regular", "ui-bold", "reader", "reader-bold", "reader-italic", "reader-bold-italic", "mono", "mono-bold", "icons",
+            "ui-regular", "ui-bold", "Literata/regular", "Literata/bold", "Literata/italic", "Literata/bold-italic", "mono", "mono-bold", "icons",
         ]
         .iter()
         .map(|n| crate::bitfont::BitmapFont::parse(&std::fs::read(alloc::format!("{}/../../sdcard/fonts/{n}.ifnt", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap())
@@ -3110,8 +3182,29 @@ mod tests {
     /// widths differ).
     fn two_typefaces() -> Fonts {
         let mut f = fonts();
-        f.books.push(Some(BookFaces::regular(Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap())));
+        let faces = BookFaces::regular(Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap());
+        f.books.push(Typeface { name: "Atkinson".into(), faces });
         f
+    }
+
+    #[test]
+    fn typefaces_are_the_card_s_folders() {
+        let sample = || Ok(Some(Font::from_bytes(TEST_FONT).unwrap()));
+        let listing = |names: &[&str]| names.iter().map(|n| String::from(*n)).collect::<Vec<_>>();
+        // Folders with a regular face, in name order, any case; files and
+        // folders without one left out; Literata first if it's there.
+        let have = ["ui-regular", "ui-bold", "Literata/regular", "Literata/italic", "inter/regular", "Zilla/regular"];
+        let f = Fonts::load_with(listing(&["Empty/", "Literata/", "Zilla/", "inter/", "mono.ifnt"]), |n| if have.contains(&n) { sample() } else { Ok(None) })
+            .unwrap();
+        let names: Vec<&str> = f.books.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["inter", "Literata", "Zilla"]);
+        assert_eq!((f.default_typeface(), f.find_typeface("LITERATA"), f.find_typeface("Empty")), (1, Some(1), None));
+        assert!(core::ptr::eq(f.book(), &f.books[1].faces), "set in Literata");
+        assert!(f.books[1].faces.italic.is_some() && f.books[1].faces.bold.is_none());
+        // Without Literata, the first; with no typeface at all, an error.
+        let f = Fonts::load_with(listing(&["Zilla/", "inter/"]), |n| if have.contains(&n) { sample() } else { Ok(None) }).unwrap();
+        assert_eq!(f.default_typeface(), 0);
+        assert!(Fonts::load_with(listing(&["Empty/"]), |n| if have.contains(&n) { sample() } else { Ok(None) }).is_err());
     }
 
     #[test]
@@ -3128,19 +3221,26 @@ mod tests {
         a.handle(PULL);
         let layout = a.layout;
         quick_tap(&mut a, "typeface:+1");
-        assert_eq!((a.settings.typeface, a.settings.label(Setting::Typeface)), (1, "Atkinson"));
-        assert!(core::ptr::eq(a.fonts.book(), a.fonts.books[1].as_ref().unwrap()), "book text in it");
+        assert_eq!((a.settings.typeface, a.label(Setting::Typeface)), (1, "Atkinson"));
+        assert!(core::ptr::eq(a.fonts.book(), &a.fonts.books[1].faces), "book text in it");
         assert_ne!(a.layout, layout, "pages counted again");
         assert!(find_tap(&a.current_tree().unwrap(), "typeface:+1").is_none(), "the last one");
         a.handle(Event::Home);
         assert!(matches!(a.screen, Screen::Reader { .. }));
-        // Kept; and when its files are gone, the first again.
+        // Kept, by name: a typeface added before it doesn't change it.
         let s = a.storage;
         let a = App::new(Mem(s.0, s.1, s.2), two_typefaces());
         assert_eq!(a.settings.typeface, 1, "saved");
+        let s = a.storage;
+        let mut three = two_typefaces();
+        let faces = BookFaces::regular(Font::from_bytes(TEST_FONT).unwrap());
+        three.books.insert(0, Typeface { name: "Aardvark".into(), faces });
+        let a = App::new(Mem(s.0, s.1, s.2), three);
+        assert_eq!(a.label(Setting::Typeface), "Atkinson", "by name");
+        // When its files are gone, the default again.
         let mut a = restart(a);
         assert_eq!(a.settings.typeface, 0, "not on the card");
-        assert!(core::ptr::eq(a.fonts.book(), a.fonts.books[0].as_ref().unwrap()));
+        assert!(core::ptr::eq(a.fonts.book(), &a.fonts.books[0].faces));
         // In Settings, Power on it cycles past typefaces that aren't there.
         a.handle(PULL);
         quick_tap(&mut a, "settings");

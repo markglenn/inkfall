@@ -5,7 +5,6 @@ use std::{fs, path::PathBuf};
 
 use inkfall_core::{
     app::Fonts,
-    font::Font,
     storage::{Source, Storage},
 };
 
@@ -86,18 +85,11 @@ impl Storage for DirStorage {
     }
 }
 
-/// Fonts live on the card like on the device: `fonts/ui-regular`, `fonts/ui-bold`
-/// and `fonts/reader`, each as a hinted bitmap font (`.ifnt`, from
-/// `inkfall-fontgen`) or, failing that, a `.ttf`/`.otf` outline font.
+/// Fonts live on the card like on the device (see [`Fonts::load`]): the
+/// interface's in `fonts/`, each book typeface in a folder of its own, each
+/// face a hinted bitmap font (`.ifnt`, from `inkfall-fontgen`) or, failing
+/// that, a `.ttf`/`.otf` outline font.
 pub fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
-    let dir = sd.join("fonts");
-    Fonts::load(|name| {
-        let Some(path) = ["ifnt", "ttf", "otf"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|p| p.exists()) else {
-            return Ok(None);
-        };
-        // Bitmap fonts keep the file open and read each size on first use.
-        let file = fs::File::open(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        Font::open(HostFile(file)).map(Some).map_err(|e| format!("parsing {}: {e}", path.display()))
-    })
+    Fonts::load(&mut DirStorage(sd.to_path_buf()))
 }
 

@@ -37,13 +37,13 @@ nothing else differs between them.
 
 ## Develop
 
-The simulator reads fonts from the card, as the device will:
-`sdcard/fonts/reader`, `reader-bold`, `reader-italic`, `reader-bold-italic`
-(the three styles are optional), `ui-regular` and `ui-bold`. Each one is a
-`.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`. **Typeface** (in Settings
-and quick settings) sets book text in Literata (the `reader` files) or
-Atkinson Hyperlegible (the `ui` files, no italics); the table is `TYPEFACES`
-in `crates/core/src/app.rs`. **Text darkness** (Normal, Dark, Darker) draws
+The simulator reads fonts from the card, as the device will. The interface's
+are `sdcard/fonts/ui-regular` and `ui-bold` (plus `mono`, `mono-bold` and
+`icons`). Each book typeface is a folder of its own, named for it:
+`sdcard/fonts/Literata/regular`, `bold`, `italic`, `bold-italic` (all but
+`regular` optional). Each face is a `.ifnt` bitmap font or, failing that, a
+`.ttf`/`.otf`. **Typeface** (in Settings and quick settings) lists the folders
+in name order, Literata first by default, and is saved by name. **Text darkness** (Normal, Dark, Darker) draws
 book text's soft edges a gray level darker, as CrossInk does: glyphs get
 heavier but never wider, so pages break the same. Accents stored decomposed
 (a letter, then a combining mark) are composed as a book is read, so the
@@ -65,10 +65,14 @@ or your system's Noto package, with `LICENSE-NotoSansMono.txt`) and run:
 scripts/make-fonts.sh                    # Latin; add --charset all for Cyrillic and Greek
 ```
 
-For other fonts, run the tool directly; `--axes` picks a variable font's weight:
+To add a typeface, give `scripts/add-font.sh` a name and the font's folder as it
+comes (static `*-Regular`/`-Bold`/`-Italic`/`-BoldItalic` files, or variable
+`*[wght]*` ones). It converts each style into `sdcard/fonts/NAME/` with its
+license, about 1 MB for four styles:
 
 ```sh
-cargo run --release -p inkfall-fontgen -- MyFont.ttf sdcard/fonts/reader.ifnt --axes wght=400
+scripts/add-font.sh "EB Garamond" ~/Downloads/EB_Garamond
+scripts/add-font.sh Inter --regular Inter-Regular.ttf --bold 'Inter[wght].ttf@wght=650'
 ```
 
 Outline fonts still work without conversion (rendered unhinted by fontdue), but

@@ -1017,11 +1017,23 @@ The first of our own features built as plugins (step 14).
   outline fonts drawn at runtime (fontdue, already in the tree), measured
   on the device.
 
-### 22. Fonts from the card
-Today a font must be built on the PC (`inkfall-fontgen`). Let a TTF/OTF
-dropped in `fonts/` be used: converted on the device to `.ifnt` once (slow,
-in the background, with progress) or drawn as outlines. Choosing the UI
-font too.
+### 22. Fonts from the card (typeface folders done; converting on the device open)
+- Done. Each book typeface is a folder of `fonts/` (`Literata/regular.ifnt`,
+  `bold`, `italic`, `bold-italic`), as CrossInk's family folders; the
+  interface, code and icon faces stay at the top. `Fonts::load` reads them
+  through `Storage` in every runner; Typeface lists them in name order
+  (Literata by default) and the settings file saves the name
+  (`typeface_name`), so adding a folder doesn't change the choice; older
+  files' numbers map to Literata and Atkinson Hyperlegible.
+  `scripts/add-font.sh` converts a font's folder (static styles by file
+  name, or variable `[wght]` files at 400 and 700) on the PC, with its
+  license; `make-fonts.sh` builds Literata and Atkinson with it. A Latin
+  family of four styles, nine sizes, is about 1.1 MB.
+- Open: converting a TTF/OTF dropped in `fonts/NAME/` on the device, into
+  the same `.ifnt` files (once, in the background, with progress), ideally
+  with the FreeType code `fontgen` uses so the output is identical. Card
+  space is no concern for Latin; CJK fonts (tens of thousands of glyphs)
+  would want drawing from outlines instead. Choosing the UI font too.
 
 ### 23. KOReader position sync
 Sync the reading position with KOReader's sync server (or a self-hosted
@@ -1073,7 +1085,8 @@ Memory for the BLE stack in internal SRAM is the open question.
 - **Our own EPUB renderer** (a subset of HTML/CSS) rather than porting a browser engine.
 - **Fonts are pre-rendered bitmaps** (`.ifnt`), made on the PC by
   `inkfall-fontgen` with FreeType hinting, at fixed sizes (16-40 px). Outline
-  TTF is only a fallback. Rebuild with `scripts/make-fonts.sh` from `fonts-src/`.
+  TTF is only a fallback. Rebuild with `scripts/make-fonts.sh` from `fonts-src/`;
+  add a typeface with `scripts/add-font.sh` (step 22).
 - **Literata 400 for reading**; Atkinson Hyperlegible for the UI. Both SIL OFL.
 - **2-bit glyphs, anti-aliased:** FreeType's normal rendering, coverage sorted
   into levels at a quarter, half and three quarters (as CrossInk). Fast 1-bit

@@ -1720,7 +1720,8 @@ pub(crate) mod speed {
 
     pub fn sd_fonts() -> Option<Fonts> {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard/fonts");
-        Fonts::load(|n| Ok(std::fs::read(format!("{dir}/{n}.ifnt")).ok().and_then(|b| Font::from_bytes(&b).ok()))).ok()
+        let listing = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_dir()).map(|e| format!("{}/", e.file_name().to_string_lossy())).collect();
+        Fonts::load_with(listing, |n| Ok(std::fs::read(format!("{dir}/{n}.ifnt")).ok().and_then(|b| Font::from_bytes(&b).ok()))).ok()
     }
 
     /// The tests' face in every style, for the tests that don't need the

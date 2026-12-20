@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the card's bitmap fonts (sdcard/fonts/*.ifnt) from fonts-src/.
+# Build the card's bitmap fonts (sdcard/fonts/*.ifnt, and a folder per book
+# typeface) from fonts-src/.
 #
 # fonts-src/ holds the original fonts (SIL OFL, from github.com/google/fonts):
 #   Literata[opsz,wght].ttf, Literata-Italic[opsz,wght].ttf,
@@ -19,11 +20,19 @@ mkdir -p "$out"
 # black-and-white rendering.
 set -- --render aa "$@"
 
-# Book text: Literata at its regular weight and text optical size, bold at 700.
-"$gen" "$src/Literata[opsz,wght].ttf"        "$out/reader.ifnt"             --axes wght=400,opsz=12 "$@"
-"$gen" "$src/Literata[opsz,wght].ttf"        "$out/reader-bold.ifnt"        --axes wght=700,opsz=12 "$@"
-"$gen" "$src/Literata-Italic[opsz,wght].ttf" "$out/reader-italic.ifnt"      --axes wght=400,opsz=12 "$@"
-"$gen" "$src/Literata-Italic[opsz,wght].ttf" "$out/reader-bold-italic.ifnt" --axes wght=700,opsz=12 "$@"
+# Book typefaces, a folder each (Settings > Typeface): Literata at its
+# regular weight and text optical size, bold at 700; Atkinson Hyperlegible,
+# the interface's face, with no italics. scripts/add-font.sh adds others.
+add=scripts/add-font.sh
+$add Literata --card sdcard --license "$src/LICENSE-Literata.txt" \
+  --regular "$src/Literata[opsz,wght].ttf@wght=400,opsz=12" \
+  --bold "$src/Literata[opsz,wght].ttf@wght=700,opsz=12" \
+  --italic "$src/Literata-Italic[opsz,wght].ttf@wght=400,opsz=12" \
+  --bold-italic "$src/Literata-Italic[opsz,wght].ttf@wght=700,opsz=12" -- "$@"
+$add "Atkinson Hyperlegible" --card sdcard --license "$src/LICENSE-AtkinsonHyperlegible.txt" \
+  --regular "$src/AtkinsonHyperlegible-Regular.ttf" --bold "$src/AtkinsonHyperlegible-Bold.ttf" -- "$@"
+# Book text before typefaces had folders.
+rm -f "$out"/reader.ifnt "$out"/reader-bold.ifnt "$out"/reader-italic.ifnt "$out"/reader-bold-italic.ifnt
 # Interface: Atkinson Hyperlegible.
 "$gen" "$src/AtkinsonHyperlegible-Regular.ttf" "$out/ui-regular.ifnt" "$@"
 "$gen" "$src/AtkinsonHyperlegible-Bold.ttf"    "$out/ui-bold.ifnt"    "$@"

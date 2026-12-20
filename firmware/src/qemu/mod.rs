@@ -18,7 +18,6 @@ use alloc::string::String;
 use embassy_time::{Duration, Instant, Timer};
 use inkfall_core::app::{App, Fonts};
 use inkfall_core::display::{Framebuffer, RefreshMode};
-use inkfall_core::font::Font;
 use inkfall_core::runner::Frames;
 use log::{info, warn};
 
@@ -123,13 +122,7 @@ fn new_framebuffer() -> Box<Framebuffer> {
 /// headers are read here; a size's metrics are copied to RAM when it is
 /// first measured, its glyph images when it is first drawn.
 fn load_fonts() -> Result<Fonts, String> {
-    Fonts::load(|name| {
-        let path = alloc::format!("fonts/{name}.ifnt");
-        match card::file(&path) {
-            None => Ok(None),
-            Some(bytes) => Font::open(bytes).map(Some).map_err(|e| alloc::format!("{path}: {e}")),
-        }
-    })
+    Fonts::load(&mut Card::new())
 }
 
 /// Lua raises errors with setjmp/longjmp, here our own (`csrc/setjmp.S`),

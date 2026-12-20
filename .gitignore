@@ -5,6 +5,7 @@ sdcard/fonts/*.ttf
 sdcard/fonts/*.otf
 sdcard/*.epub
 sdcard/fonts/*.ifnt
+sdcard/fonts/*/
 sdcard/fonts/*.alt
 sdcard/.inkfall/
 testbooks/
