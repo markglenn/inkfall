@@ -7,7 +7,7 @@ pub use inkfall_epub::Source;
 
 pub trait Storage {
     /// An open file with random access (EPUBs are read piecewise).
-    type File: Source;
+    type File: Source + 'static;
 
     /// Book file names (`.txt`, `.epub`), sorted.
     fn list_books(&mut self) -> Vec<String>;
@@ -21,6 +21,13 @@ pub trait Storage {
     /// ones (a leading `.`) are left out. Empty if there's no such folder.
     fn list_dir(&mut self, _dir: &str) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Write a file on the card (a path from the card's root), whole:
+    /// never left half-written. Returns false if it couldn't (a read-only
+    /// card).
+    fn write(&mut self, _name: &str, _data: &[u8]) -> bool {
+        false
     }
 
     /// Something that changes whenever the book file does (size and

@@ -76,8 +76,14 @@ scripts/add-font.sh "EB Garamond" ~/Downloads/EB_Garamond
 scripts/add-font.sh Inter --regular Inter-Regular.ttf --bold 'Inter[wght].ttf@wght=650'
 ```
 
-Outline fonts still work without conversion (rendered unhinted by fontdue), but
-they look noticeably rougher.
+Or drop the font's files as they come into a folder on the card
+(`sdcard/fonts/EB Garamond/EBGaramond-Regular.ttf`, ...): the app converts them in
+the background, the same way and into the same files, with a progress bar in
+Settings and quick settings, and lists the typeface when it's done. A folder
+waiting for conversion isn't drawn from the outlines meanwhile (that would be
+unhinted). The simulator converts with the system's FreeType; the device will
+with its own (plan step 22). `--background N` stops headless runs' background
+work after N pieces, to see it part-way.
 
 `cargo run -p inkfall-sim -- --bw` shows only the black-and-white part, the way
 a fast refresh draws the screen.

@@ -6,6 +6,7 @@
 //!   cargo run -p inkfall-sim -- --keys next,power,next --shot out.png   # headless
 //!   cargo run -p inkfall-sim -- --bw    # black/white only, as a fast refresh shows it
 //!   cargo run -p inkfall-sim -- --keys ... --turn-secs 40   # headless, 40 s between keys (reading speed)
+//!   cargo run -p inkfall-sim -- --background 500 --keys pull --shot q.png   # stop background work after 500 pieces
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
 //!
@@ -210,6 +211,7 @@ fn main() -> ExitCode {
     let mut bw_only = false;
     // Headless: simulated seconds between keys (else the real clock).
     let mut turn_secs: Option<u64> = None;
+    let mut background: Option<usize> = None;
     // The desktop has no battery of its own: show this charge.
     let mut battery: u8 = 92;
     // Screens script to load and watch (window mode defaults to the repo's).
@@ -223,6 +225,7 @@ fn main() -> ExitCode {
                 "--bw" => bw_only = true,
                 "--battery" => battery = args.next().and_then(|s| s.parse().ok()).ok_or("--battery needs a percent")?,
                 "--turn-secs" => turn_secs = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--turn-secs needs a number")?),
+                "--background" => background = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--background needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--ui" => ui_path = Some(args.next().ok_or("--ui needs a path")?.into()),
                 "--keys" => {
@@ -230,7 +233,7 @@ fn main() -> ExitCode {
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -255,6 +258,9 @@ fn main() -> ExitCode {
     let clock = Instant::now();
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd), fonts);
+    // Typefaces dropped on the card as TTF/OTF: made in the background with
+    // the system's FreeType, as the device will with its own.
+    app.set_converter(Box::new(inkfall_fontconv::system::SystemConverter::default()));
     app.set_battery(battery);
     eprintln!("library ready in {:?}", t.elapsed());
     // While developing, the screens come from the repo's file, not the copy
@@ -303,11 +309,13 @@ fn main() -> ExitCode {
         // Finish background work first, so screenshots don't depend on timing.
         let t = Instant::now();
         let busy = app.busy();
-        while app.busy() {
+        let mut ticks = 0;
+        while app.busy() && background.is_none_or(|n| ticks < n) {
             app.tick();
+            ticks += 1;
         }
         if busy {
-            eprintln!("page counts built in {:?}", t.elapsed());
+            eprintln!("background work: {ticks} pieces in {:?}{}", t.elapsed(), if app.busy() { " (stopped there)" } else { "" });
         }
         for (i, ev) in keys.unwrap_or_default().into_iter().enumerate() {
             app.set_time(match turn_secs {

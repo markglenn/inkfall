@@ -16,6 +16,7 @@ use crate::reader::LinkTarget;
 use crate::{
     cache,
     controls::{self, Action, Context, centre_column},
+    convert::{self, Converter},
     dict,
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::Font,
@@ -67,8 +68,8 @@ impl BookFaces {
 }
 
 /// A book typeface: a folder of `fonts/` on the card, named for it, with
-/// `regular` and, if it has them, `bold`, `italic` and `bold-italic` (each
-/// `.ifnt`, or failing that `.ttf`/`.otf`).
+/// `regular.ifnt` and, if it has them, `bold`, `italic` and `bold-italic`.
+/// A folder with TTF/OTF files waits to be converted (see [`crate::convert`]).
 pub struct Typeface {
     pub name: String,
     pub faces: BookFaces,
@@ -84,14 +85,98 @@ pub const MAX_TYPEFACES: usize = 32;
 /// italic, bold italic.
 pub const TYPEFACE_FILES: [&str; 4] = ["regular", "bold", "italic", "bold-italic"];
 
+/// The typefaces, in the order found, added to but never removed from while
+/// the app runs: one finished converting joins the list without anything
+/// that holds the fonts letting go. Each is boxed, so a reference to one
+/// stays good as the list grows.
+pub struct Typefaces(core::cell::UnsafeCell<Vec<*mut Typeface>>);
+
+impl Typefaces {
+    pub fn new(list: Vec<Typeface>) -> Self {
+        Self(core::cell::UnsafeCell::new(list.into_iter().map(|t| alloc::boxed::Box::into_raw(alloc::boxed::Box::new(t))).collect()))
+    }
+
+    pub fn len(&self) -> usize {
+        // SAFETY: no reference to the Vec itself ever leaves these methods.
+        unsafe { (&*self.0.get()).len() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, i: usize) -> Option<&Typeface> {
+        // SAFETY: the pointers come from `Box::into_raw` and are freed only
+        // on drop, so each lives as long as `self`; `push` moves the
+        // pointers, never what they point to.
+        unsafe { (&*self.0.get()).get(i).map(|&p| &*p) }
+    }
+
+    /// Add one at the end.
+    pub fn push(&self, t: Typeface) {
+        let p = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(t));
+        // SAFETY: as in `len`; the references `get` gave point into the
+        // boxes, not the Vec, so they stay good when it grows.
+        unsafe { (&mut *self.0.get()).push(p) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Typeface> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+}
+
+impl core::ops::Index<usize> for Typefaces {
+    type Output = Typeface;
+    fn index(&self, i: usize) -> &Typeface {
+        self.get(i).expect("typeface index out of range")
+    }
+}
+
+impl Drop for Typefaces {
+    fn drop(&mut self) {
+        for &p in self.0.get_mut().iter() {
+            // SAFETY: from `Box::into_raw`, freed once, here.
+            drop(unsafe { alloc::boxed::Box::from_raw(p) });
+        }
+    }
+}
+
+/// Where fonts are loaded from: the card's `fonts/` folder.
+pub trait FontFiles {
+    /// What's in `fonts/` (`dir` empty) or a folder of it, as
+    /// [`Storage::list_dir`] gives it: folders end in `/`.
+    fn list(&mut self, dir: &str) -> Vec<String>;
+    /// A face by its path in `fonts/` without the extension (`.ifnt`, or
+    /// failing that `.ttf`/`.otf`); `None` if it isn't there.
+    fn open(&mut self, name: &str) -> Result<Option<Font>, String>;
+}
+
+impl<S: Storage> FontFiles for S {
+    fn list(&mut self, dir: &str) -> Vec<String> {
+        self.list_dir(&if dir.is_empty() { "fonts".into() } else { alloc::format!("fonts/{dir}") })
+    }
+
+    fn open(&mut self, name: &str) -> Result<Option<Font>, String> {
+        for ext in ["ifnt", "ttf", "otf"] {
+            let path = alloc::format!("fonts/{name}.{ext}");
+            if let Some(file) = Storage::open(self, &path) {
+                return Font::open(file).map(Some).map_err(|e| alloc::format!("{path}: {e}"));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The faces the UI uses, loaded from the SD card's `fonts/` folder (see
 /// [`Fonts::load`]).
 pub struct Fonts {
     pub ui: Font,
     pub ui_bold: Font,
-    /// Book text: the typefaces on the card, in name order (at least one).
-    /// [`Setting::Typeface`] is an index into it.
-    pub books: Vec<Typeface>,
+    /// Book text: the typefaces on the card, in name order (at least one),
+    /// then any converted since. [`Setting::Typeface`] is an index into it.
+    pub books: Typefaces,
+    /// Typeface folders waiting to be converted from TTF/OTF, in name order.
+    pub waiting: Vec<String>,
     /// The typeface book text is set in: an index into `books`.
     typeface: Cell<usize>,
     /// Code. Without it, code falls back to the book text faces.
@@ -110,61 +195,65 @@ impl Fonts {
     /// The interface faces and one book typeface, [`DEFAULT_TYPEFACE`]; no
     /// code faces or icons.
     pub fn new(ui: Font, ui_bold: Font, book: BookFaces) -> Self {
-        let books = alloc::vec![Typeface { name: DEFAULT_TYPEFACE.into(), faces: book }];
-        Self { ui, ui_bold, books, typeface: Cell::new(0), mono: None, mono_bold: None, icons: None }
+        let books = Typefaces::new(alloc::vec![Typeface { name: DEFAULT_TYPEFACE.into(), faces: book }]);
+        Self { ui, ui_bold, books, waiting: Vec::new(), typeface: Cell::new(0), mono: None, mono_bold: None, icons: None }
     }
 
     /// Every face from the card's `fonts/` folder: the interface's
     /// (`ui-regular`, `ui-bold`, needed), code's (`mono`, `mono-bold`) and
     /// the icons at the top, and a typeface from each folder with a
-    /// `regular` face (see [`Typeface`]).
-    pub fn load<S: Storage>(storage: &mut S) -> Result<Self, String>
-    where
-        S::File: 'static,
-    {
-        let folders = storage.list_dir("fonts");
-        let open = |storage: &mut S, name: &str| -> Result<Option<Font>, String> {
-            for ext in ["ifnt", "ttf", "otf"] {
-                let path = alloc::format!("fonts/{name}.{ext}");
-                if let Some(file) = storage.open(&path) {
-                    return Font::open(file).map(Some).map_err(|e| alloc::format!("{path}: {e}"));
-                }
-            }
-            Ok(None)
-        };
-        Self::load_with(folders, |name| open(storage, name))
-    }
-
-    /// [`Fonts::load`] from what's in `fonts/` (as [`Storage::list_dir`]
-    /// gives it: folders end in `/`) and `open`, which gives a face by its
-    /// path in `fonts/` without the extension, `None` if it isn't there.
-    pub fn load_with(listing: Vec<String>, mut open: impl FnMut(&str) -> Result<Option<Font>, String>) -> Result<Self, String> {
-        let mut get = |name: &str, needed: bool| -> Result<Option<Font>, String> {
-            match open(name)? {
+    /// `regular.ifnt` and nothing waiting to be converted (see
+    /// [`Typeface`]; those waiting go in [`Fonts::waiting`]).
+    pub fn load(files: &mut impl FontFiles) -> Result<Self, String> {
+        let get = |files: &mut dyn FontFiles, name: &str, needed: bool| -> Result<Option<Font>, String> {
+            match files.open(name)? {
                 None if needed => Err(alloc::format!("fonts/{name} is not on the card (run scripts/make-fonts.sh)")),
                 f => Ok(f),
             }
         };
-        let ui = get("ui-regular", true)?.expect("needed");
-        let ui_bold = get("ui-bold", true)?.expect("needed");
+        let ui = get(files, "ui-regular", true)?.expect("needed");
+        let ui_bold = get(files, "ui-bold", true)?.expect("needed");
+        let listing = files.list("");
         let mut folders: Vec<&str> = listing.iter().filter_map(|e| e.strip_suffix('/')).collect();
         folders.sort_by_cached_key(|n| n.to_lowercase());
-        let mut books = Vec::new();
+        let (mut books, mut waiting) = (Vec::new(), Vec::new());
         for name in folders {
-            if books.len() == MAX_TYPEFACES {
-                break;
+            let inside = files.list(name);
+            if !crate::convert::to_convert(&inside).is_empty() {
+                waiting.push(name.into());
+                continue;
             }
-            let [regular, bold, italic, bold_italic] = TYPEFACE_FILES.map(|f| alloc::format!("{name}/{f}"));
-            let Some(regular) = get(&regular, false)? else { continue };
-            let faces = BookFaces { regular, bold: get(&bold, false)?, italic: get(&italic, false)?, bold_italic: get(&bold_italic, false)? };
-            books.push(Typeface { name: name.into(), faces });
+            if books.len() == MAX_TYPEFACES {
+                continue;
+            }
+            if let Some(faces) = Self::typeface_faces(files, name, &inside)? {
+                books.push(Typeface { name: name.into(), faces });
+            }
         }
         if books.is_empty() {
             return Err("no typeface in fonts/: each is a folder with a regular.ifnt in it (run scripts/make-fonts.sh)".into());
         }
-        let fonts = Self { ui, ui_bold, books, typeface: Cell::new(0), mono: get("mono", false)?, mono_bold: get("mono-bold", false)?, icons: get("icons", false)? };
+        let mono = get(files, "mono", false)?;
+        let mono_bold = get(files, "mono-bold", false)?;
+        let icons = get(files, "icons", false)?;
+        let fonts = Self { ui, ui_bold, books: Typefaces::new(books), waiting, typeface: Cell::new(0), mono, mono_bold, icons };
         fonts.typeface.set(fonts.default_typeface() as usize);
         Ok(fonts)
+    }
+
+    /// The faces in typeface folder `name` (holding `inside`): its `.ifnt`
+    /// files only, `None` without a regular one.
+    pub fn typeface_faces(files: &mut dyn FontFiles, name: &str, inside: &[String]) -> Result<Option<BookFaces>, String> {
+        let mut face = |style: &str| -> Result<Option<Font>, String> {
+            let file = alloc::format!("{style}.ifnt");
+            if !inside.iter().any(|f| f.eq_ignore_ascii_case(&file)) {
+                return Ok(None);
+            }
+            files.open(&alloc::format!("{name}/{style}"))
+        };
+        let [regular, bold, italic, bold_italic] = TYPEFACE_FILES;
+        let Some(regular) = face(regular)? else { return Ok(None) };
+        Ok(Some(BookFaces { regular, bold: face(bold)?, italic: face(italic)?, bold_italic: face(bold_italic)? }))
     }
 
     /// The typeface book text is set in.
@@ -751,7 +840,31 @@ pub struct App<S: Storage> {
     link_back: Option<(usize, Position)>,
     /// The dictionaries on the card, found at the first lookup.
     dicts: Option<Vec<dict::Dictionary>>,
+    /// Converts typefaces dropped on the card as TTF/OTF, from the runner;
+    /// without one they wait.
+    converter: Option<alloc::boxed::Box<dyn Converter>>,
+    /// Typeface folders still to convert, and the one being converted.
+    font_queue: VecDeque<String>,
+    font_job: Option<FontJob>,
+    /// Why the last conversion failed, for Settings.
+    font_error: Option<String>,
+    /// The percent of it last drawn: Settings and quick settings redraw
+    /// when it has moved on.
+    font_shown: Option<u8>,
 }
+
+/// A typeface folder being converted: the styles to make, and how far.
+struct FontJob {
+    name: String,
+    styles: Vec<(usize, convert::Source)>,
+    /// The style being made: an index into `styles`.
+    at: usize,
+    /// Whether the converter has been given its file.
+    started: bool,
+}
+
+/// Percent steps of conversion progress worth a refresh.
+const FONT_PROGRESS_STEP: u8 = 5;
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
@@ -816,12 +929,126 @@ impl<S: Storage> App<S> {
             marks: Vec::new(),
             link_back: None,
             dicts: None,
+            converter: None,
+            font_queue: VecDeque::new(),
+            font_job: None,
+            font_error: None,
+            font_shown: None,
         }
     }
 
-    /// Is background work (page counting) still pending?
+    /// Convert typefaces dropped on the card as TTF/OTF with `c`, in the
+    /// background (see [`Self::tick`]): those found at start now, each
+    /// listed when it's done. Settings and quick settings show how far.
+    pub fn set_converter(&mut self, c: alloc::boxed::Box<dyn Converter>) {
+        self.font_queue = self.fonts.waiting.iter().cloned().collect();
+        self.converter = Some(c);
+    }
+
+    /// The typeface being converted and how far it is (percent), if any.
+    fn font_progress(&self) -> Option<(&str, u8)> {
+        let job = self.font_job.as_ref()?;
+        let (done, total) = if job.started { self.converter.as_ref()?.progress() } else { (0, 1) };
+        let part = done.min(total) as f32 / total.max(1) as f32;
+        let percent = (job.at as f32 + part) / job.styles.len() as f32 * 100.0;
+        Some((&job.name, (percent as u8).min(99)))
+    }
+
+    /// One small piece of converting typefaces, if there's any to do:
+    /// `Some` with the refresh it needs (Settings or quick settings showing
+    /// progress that moved on).
+    fn convert_step(&mut self) -> Option<Option<RefreshMode>> {
+        if self.converter.is_none() {
+            return None;
+        }
+        if self.font_job.is_none() {
+            let name = self.font_queue.pop_front()?;
+            let styles = convert::to_convert(&self.storage.list_dir(&alloc::format!("fonts/{name}")));
+            if !styles.is_empty() {
+                self.font_error = None;
+                self.font_job = Some(FontJob { name, styles, at: 0, started: false });
+            }
+            return Some(self.font_redraw());
+        }
+        let converter = self.converter.as_mut()?;
+        let job = self.font_job.as_mut()?;
+        let failed = if !job.started {
+            let src = &job.styles[job.at].1;
+            match self.storage.read(&alloc::format!("fonts/{}/{}", job.name, src.file)) {
+                None => Some(alloc::format!("can't read {}", src.file)),
+                Some(data) => match converter.start(data, &src.axes) {
+                    Ok(()) => {
+                        job.started = true;
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+            }
+        } else {
+            match converter.step() {
+                Ok(None) => None,
+                Ok(Some(ifnt)) => {
+                    let out = alloc::format!("fonts/{}/{}.ifnt", job.name, TYPEFACE_FILES[job.styles[job.at].0]);
+                    if self.storage.write(&out, &ifnt) {
+                        job.at += 1;
+                        job.started = false;
+                        None
+                    } else {
+                        Some("can't write to the card".into())
+                    }
+                }
+                Err(e) => Some(e),
+            }
+        };
+        if let Some(e) = failed {
+            let job = self.font_job.take()?;
+            self.font_error = Some(alloc::format!("{}: {e}", job.name));
+        } else if job.at == job.styles.len() {
+            let job = self.font_job.take()?;
+            self.add_typeface(&job.name);
+        }
+        Some(self.font_redraw())
+    }
+
+    /// List typeface folder `name`, just converted.
+    fn add_typeface(&mut self, name: &str) {
+        let inside = self.storage.list_dir(&alloc::format!("fonts/{name}"));
+        match Fonts::typeface_faces(&mut self.storage, name, &inside) {
+            Ok(Some(faces)) if self.fonts.books.len() < MAX_TYPEFACES => self.fonts.books.push(Typeface { name: name.into(), faces }),
+            Ok(_) => {}
+            Err(e) => self.font_error = Some(alloc::format!("{name}: {e}")),
+        }
+    }
+
+    /// The refresh conversion progress needs: when Settings or quick
+    /// settings shows it and it has moved a step, or ended.
+    fn font_redraw(&mut self) -> Option<RefreshMode> {
+        let now = self.font_progress().map(|(_, p)| p / FONT_PROGRESS_STEP * FONT_PROGRESS_STEP);
+        if now == self.font_shown {
+            return None;
+        }
+        self.font_shown = now;
+        matches!(self.screen, Screen::Settings { .. } | Screen::Quick { .. }).then(|| self.policy.decide(RefreshMode::Fast))
+    }
+
+    /// What Settings and quick settings say about converting typefaces:
+    /// `name` and `percent` while one is, `error` after one failed.
+    fn converting_state(&self) -> Option<Table> {
+        let mut t = Table::new();
+        if let Some((name, percent)) = self.font_progress() {
+            t.set("name", name).set("percent", percent as Integer);
+        } else if let Some(e) = &self.font_error {
+            t.set("error", e.as_str());
+        } else {
+            return None;
+        }
+        Some(t)
+    }
+
+    /// Is background work (page counting, converting typefaces) still pending?
     pub fn busy(&self) -> bool {
-        ((self.job.is_some() || !self.queue.is_empty()) && !holding_ahead(&self.screen))
+        (self.converter.is_some() && (self.font_job.is_some() || !self.font_queue.is_empty()))
+            || ((self.job.is_some() || !self.queue.is_empty()) && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.partial())
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
@@ -883,6 +1110,10 @@ impl<S: Storage> App<S> {
         {
             reader.look_ahead(&Typeset { fonts: &self.fonts, hyph: &self.hyph });
             return None;
+        }
+        // Then a typeface being converted: someone is waiting for it.
+        if let Some(refresh) = self.convert_step() {
+            return refresh;
         }
         if holding_ahead(&self.screen) {
             return None; // counting resumes in the next chapter
@@ -2488,6 +2719,9 @@ impl<S: Storage> App<S> {
             .set("margin", self.settings.margin as Integer)
             .set("line_spacing", self.settings.leading as Integer)
             .set("text_darkness", self.settings.text_darkness as Integer);
+        if let Some(c) = self.converting_state() {
+            t.set("converting", c);
+        }
         t
     }
 
@@ -2574,6 +2808,9 @@ impl<S: Storage> App<S> {
             .set("font_size", level(Setting::FontSize))
             .set("typeface", level(Setting::Typeface))
             .set("reading", reading_book(&self.screen).is_some());
+        if let Some(c) = self.converting_state() {
+            t.set("converting", c);
+        }
         t
     }
 
@@ -2851,6 +3088,11 @@ mod tests {
         }
         fn write_cache(&mut self, key: &str, data: &[u8]) {
             self.1.borrow_mut().insert(key.to_owned(), data.to_vec());
+        }
+        fn write(&mut self, name: &str, data: &[u8]) -> bool {
+            self.0.retain(|(n, _)| n != name);
+            self.0.push((name.to_owned(), data.to_vec()));
+            true
         }
     }
 
@@ -3181,30 +3423,173 @@ mod tests {
     /// [`fonts`] plus a second typeface (the tiny bitmap sample, so its
     /// widths differ).
     fn two_typefaces() -> Fonts {
-        let mut f = fonts();
+        let f = fonts();
         let faces = BookFaces::regular(Font::from_bytes(&crate::bitfont::tests::sample().encode()).unwrap());
         f.books.push(Typeface { name: "Atkinson".into(), faces });
         f
     }
 
+    /// A card's `fonts/` folder for [`Fonts::load`]: these paths (in it),
+    /// every font file the tests' face.
+    pub(crate) struct FontDir(pub Vec<&'static str>);
+
+    impl FontFiles for FontDir {
+        fn list(&mut self, dir: &str) -> Vec<String> {
+            let prefix = if dir.is_empty() { String::new() } else { alloc::format!("{dir}/") };
+            let mut out: Vec<String> = self
+                .0
+                .iter()
+                .filter_map(|p| p.strip_prefix(prefix.as_str()))
+                .map(|rest| match rest.split_once('/') {
+                    Some((d, _)) => alloc::format!("{d}/"),
+                    None => rest.into(),
+                })
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+
+        fn open(&mut self, name: &str) -> Result<Option<Font>, String> {
+            let there = ["ifnt", "ttf", "otf"].iter().any(|e| self.0.contains(&alloc::format!("{name}.{e}").as_str()));
+            Ok(there.then(|| Font::from_bytes(TEST_FONT).unwrap()))
+        }
+    }
+
     #[test]
     fn typefaces_are_the_card_s_folders() {
-        let sample = || Ok(Some(Font::from_bytes(TEST_FONT).unwrap()));
-        let listing = |names: &[&str]| names.iter().map(|n| String::from(*n)).collect::<Vec<_>>();
-        // Folders with a regular face, in name order, any case; files and
-        // folders without one left out; Literata first if it's there.
-        let have = ["ui-regular", "ui-bold", "Literata/regular", "Literata/italic", "inter/regular", "Zilla/regular"];
-        let f = Fonts::load_with(listing(&["Empty/", "Literata/", "Zilla/", "inter/", "mono.ifnt"]), |n| if have.contains(&n) { sample() } else { Ok(None) })
-            .unwrap();
+        let ui = ["ui-regular.ifnt", "ui-bold.ifnt", "mono.ifnt"];
+        let card = |more: &[&'static str]| FontDir([&ui[..], more].concat());
+        // Folders with a regular.ifnt, in name order, any case; folders
+        // without one left out, and those with font files to convert
+        // waiting; Literata first if it's there.
+        let mut dir = card(&[
+            "Empty/OFL.txt",
+            "Literata/regular.ifnt",
+            "Literata/italic.ifnt",
+            "Zilla/regular.ifnt",
+            "inter/regular.ifnt",
+            "EB Garamond/EBGaramond-Regular.ttf",
+            "Half/regular.ifnt",
+            "Half/Half-Bold.ttf",
+            "Half/Half-Regular.ttf",
+        ]);
+        let f = Fonts::load(&mut dir).unwrap();
         let names: Vec<&str> = f.books.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["inter", "Literata", "Zilla"]);
+        assert_eq!(f.waiting, ["EB Garamond", "Half"], "bold still to make: not listed yet");
         assert_eq!((f.default_typeface(), f.find_typeface("LITERATA"), f.find_typeface("Empty")), (1, Some(1), None));
         assert!(core::ptr::eq(f.book(), &f.books[1].faces), "set in Literata");
         assert!(f.books[1].faces.italic.is_some() && f.books[1].faces.bold.is_none());
         // Without Literata, the first; with no typeface at all, an error.
-        let f = Fonts::load_with(listing(&["Zilla/", "inter/"]), |n| if have.contains(&n) { sample() } else { Ok(None) }).unwrap();
+        let f = Fonts::load(&mut card(&["Zilla/regular.ifnt", "inter/regular.ifnt"])).unwrap();
         assert_eq!(f.default_typeface(), 0);
-        assert!(Fonts::load_with(listing(&["Empty/"]), |n| if have.contains(&n) { sample() } else { Ok(None) }).is_err());
+        assert!(Fonts::load(&mut card(&["Empty/OFL.txt", "EB/EB-Regular.ttf"])).is_err());
+    }
+
+    /// Every text on screen, joined.
+    fn screen_text(n: &Node) -> String {
+        let mut out = String::new();
+        if let crate::ui::Kind::Text(t) = &n.kind {
+            out.push_str(&t.text);
+            out.push('\n');
+        }
+        for c in &n.children {
+            out.push_str(&screen_text(c));
+        }
+        out
+    }
+
+    /// Converts in `steps` steps into the tests' bitmap sample, noting the
+    /// files and axes it was given.
+    struct FakeConverter {
+        steps: u64,
+        at: u64,
+        started: alloc::rc::Rc<RefCell<Vec<(Vec<u8>, Vec<([u8; 4], f32)>)>>>,
+        fail: bool,
+    }
+
+    impl Converter for FakeConverter {
+        fn start(&mut self, data: Vec<u8>, axes: &[([u8; 4], f32)]) -> Result<(), String> {
+            self.started.borrow_mut().push((data, axes.to_vec()));
+            self.at = 0;
+            Ok(())
+        }
+        fn step(&mut self) -> Result<Option<Vec<u8>>, String> {
+            if self.fail {
+                return Err("not a font".into());
+            }
+            self.at += 1;
+            Ok((self.at == self.steps).then(|| crate::bitfont::tests::sample().encode()))
+        }
+        fn progress(&self) -> (u64, u64) {
+            (self.at, self.steps)
+        }
+    }
+
+    #[test]
+    fn typefaces_dropped_on_the_card_are_converted_in_the_background() {
+        let mut files = vec![
+            ("a.txt".to_owned(), b"short".to_vec()),
+            ("fonts/EB Garamond/EBGaramond-Regular.ttf".to_owned(), b"regular".to_vec()),
+            ("fonts/EB Garamond/EBGaramond-Italic.ttf".to_owned(), b"italic".to_vec()),
+        ];
+        let mut f = fonts();
+        f.waiting = vec!["EB Garamond".into()];
+        let mut a = App::new(mem(files.clone()), f);
+        assert!(!a.busy(), "no converter: it waits");
+        let started = alloc::rc::Rc::new(RefCell::new(Vec::new()));
+        a.set_converter(Box::new(FakeConverter { steps: 40, at: 0, started: started.clone(), fail: false }));
+        assert!(a.busy());
+        a.handle(PULL);
+        let mut shown = Vec::new();
+        let mut refreshes = 0;
+        while a.busy() {
+            if a.tick().is_some() {
+                refreshes += 1;
+            }
+            if let Some((_, p)) = a.font_progress() {
+                shown.push(p);
+            }
+        }
+        assert!(shown.windows(2).all(|w| w[0] <= w[1]), "progress only grows: {shown:?}");
+        assert!(shown.first() < Some(&10) && shown.last() > Some(&90), "{shown:?}");
+        assert!((15..=22).contains(&refreshes), "a refresh every 5%, not every step: {refreshes}");
+        // Both files, in order, as they are; the .ifnt files beside them;
+        // the typeface listed, at the end, with its italic.
+        let started = started.borrow();
+        assert_eq!(started.iter().map(|s| s.0.as_slice()).collect::<Vec<_>>(), [&b"regular"[..], b"italic"]);
+        assert!(a.storage.read("fonts/EB Garamond/regular.ifnt").is_some() && a.storage.read("fonts/EB Garamond/italic.ifnt").is_some());
+        let t = a.fonts.find_typeface("EB Garamond").expect("listed");
+        assert_eq!(t as usize, a.fonts.books.len() - 1);
+        assert!(a.fonts.books[t as usize].faces.italic.is_some() && a.fonts.books[t as usize].faces.bold.is_none());
+        assert!(find_tap(&a.current_tree().unwrap(), "typeface:+1").is_some(), "something to step to now");
+        assert!(!screen_text(&a.current_tree().unwrap()).contains("Preparing"), "the bar has gone");
+
+        // While it runs, quick settings say so; a failure is shown in Settings.
+        files.retain(|(n, _)| !n.ends_with("Italic.ttf"));
+        let mut f = fonts();
+        f.waiting = vec!["EB Garamond".into()];
+        let mut a = App::new(mem(files), f);
+        a.set_converter(Box::new(FakeConverter { steps: 40, at: 0, started: Default::default(), fail: false }));
+        a.handle(PULL);
+        for _ in 0..10 {
+            a.tick();
+        }
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("Preparing EB Garamond…"), "{text}");
+        let mut f = fonts();
+        f.waiting = vec!["EB Garamond".into()];
+        let mut a = App::new(a.storage, f);
+        a.set_converter(Box::new(FakeConverter { steps: 40, at: 0, started: Default::default(), fail: true }));
+        while a.busy() {
+            a.tick();
+        }
+        assert_eq!(a.fonts.find_typeface("EB Garamond"), None);
+        a.handle(PULL);
+        quick_tap(&mut a, "settings");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("Couldn't prepare EB Garamond: not a font"), "{text}");
     }
 
     #[test]
@@ -3232,9 +3617,14 @@ mod tests {
         let a = App::new(Mem(s.0, s.1, s.2), two_typefaces());
         assert_eq!(a.settings.typeface, 1, "saved");
         let s = a.storage;
-        let mut three = two_typefaces();
-        let faces = BookFaces::regular(Font::from_bytes(TEST_FONT).unwrap());
-        three.books.insert(0, Typeface { name: "Aardvark".into(), faces });
+        let mut three = fonts();
+        let face = |b: &[u8]| BookFaces::regular(Font::from_bytes(b).unwrap());
+        let sample = crate::bitfont::tests::sample().encode();
+        three.books = Typefaces::new(alloc::vec![
+            Typeface { name: "Aardvark".into(), faces: face(TEST_FONT) },
+            Typeface { name: DEFAULT_TYPEFACE.into(), faces: face(TEST_FONT) },
+            Typeface { name: "Atkinson".into(), faces: face(&sample) },
+        ]);
         let a = App::new(Mem(s.0, s.1, s.2), three);
         assert_eq!(a.label(Setting::Typeface), "Atkinson", "by name");
         // When its files are gone, the default again.

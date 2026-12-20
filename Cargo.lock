@@ -275,6 +275,7 @@ dependencies = [
 name = "inkfall-fontconv"
 version = "0.1.0"
 dependencies = [
+ "freetype-rs",
  "inkfall-core",
  "libm",
  "rustybuzz",
@@ -284,7 +285,6 @@ dependencies = [
 name = "inkfall-fontgen"
 version = "0.1.0"
 dependencies = [
- "freetype-rs",
  "inkfall-core",
  "inkfall-fontconv",
 ]
@@ -297,6 +297,7 @@ dependencies = [
  "embedded-graphics-simulator",
  "inkfall-core",
  "inkfall-epub",
+ "inkfall-fontconv",
 ]
 
 [[package]]

@@ -346,6 +346,21 @@ local function setting_row(st)
   }
 end
 
+-- A typeface being made from the font files on the card: its name, how
+-- far, and a bar; or why it couldn't be. `small` for quick settings.
+local function converting(c, small)
+  if c.error then
+    return text{ "Couldn't prepare " .. c.error, size = small and 18 or 20, wrap = true, max_lines = 2 }
+  end
+  return column{ gap = small and 4 or 6,
+    row{ align = "center",
+      text{ "Preparing " .. c.name .. "…", size = small and 18 or 20, grow = 1 },
+      text{ c.percent .. "%", font = "ui_bold", size = small and 18 or 20 },
+    },
+    progress{ done = c.percent, total = 100, height = small and 4 or 6 },
+  }
+end
+
 -- Two pages, Text and Controls, under tabs; the focus moves from the last
 -- setting of one to the first of the other.
 function screens.settings(s)
@@ -377,6 +392,8 @@ function screens.settings(s)
     row(tabs),
     space(6),
     column(list),
+    s.section == "text" and s.converting
+      and column{ pad = { 8, SIDE, 0, SIDE }, converting(s.converting) } or false,
     space(10),
     rule{ pad = { 0, SIDE } },
     space(16),
@@ -775,6 +792,7 @@ function screens.quick(s)
         quick_step(text{ "›", font = "ui_bold", size = 28 }, "typeface:+1", tf.last),
       },
     },
+    s.converting and column{ pad = { 2, SIDE, 4, SIDE }, converting(s.converting, true) } or false,
     row{ pad = { 8, SIDE, 0, SIDE }, gap = 12,
       quick_button(s, "light", s.light and "light" or "light_off", s.light and "Light on" or "Light off", s.light),
       quick_button(s, "refresh", "refresh", "Refresh"),

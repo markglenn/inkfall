@@ -6,5 +6,4 @@ description = "Pre-render hinted bitmap fonts (.ifnt) for Inkfall: inkfall-fontc
 
 [dependencies]
 inkfall-core = { path = "../core" }
-inkfall-fontconv = { path = "../fontconv" }
-freetype-rs = "0.38.0"
+inkfall-fontconv = { path = "../fontconv", features = ["system"] }

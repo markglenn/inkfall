@@ -64,7 +64,18 @@ impl Storage for DirStorage {
         v
     }
 
-    fn stamp(&mut self, name: &str) -> Option<u64> {
+    fn write(&mut self, name: &str, data: &[u8]) -> bool {
+        // Write beside it, then rename: never a half-written file.
+        let path = self.0.join(name);
+        let tmp = path.with_extension("tmp");
+        let ok = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &path));
+        if let Err(e) = &ok {
+            eprintln!("writing {name}: {e}");
+        }
+        ok.is_ok()
+    }
+
+        fn stamp(&mut self, name: &str) -> Option<u64> {
         let m = fs::metadata(self.0.join(name)).ok()?;
         let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
         Some(m.len() ^ mtime.rotate_left(32))

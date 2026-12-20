@@ -1044,12 +1044,22 @@ The first of our own features built as plugins (step 14).
     went from 283 to 79 ms here, all-scripts Literata from 1830 to 411 ms,
     and every output is byte-identical to before (seven cases: AA, mono
     1 and 2 bpp, hints, levels, charsets, icons).
-  - Background conversion with a progress bar: a resumable `fontconv` job
-    (a row of shaping or a few glyphs a step), run from `App::tick` like
-    page counting, through a `Converter` the runner supplies (system
-    FreeType in the simulator, FreeType on the device). The typeface is
-    listed when its styles are done; Settings and quick settings show the
-    progress.
+  - Done: background conversion with a progress bar. `fontconv::Job`
+    does a row of shaping or eight glyphs a step (Atkinson at two sizes:
+    381 steps, the slowest 240 us here) and reports (done, total).
+    `Fonts::load` lists a folder only when every style it has a TTF/OTF
+    for has its `.ifnt` (`convert::sources` picks styles by file name as
+    add-font.sh does); the rest are `Fonts::waiting`. With a `Converter`
+    from the runner (`App::set_converter`; the simulator's is
+    `fontconv::system::SystemConverter`, the PC's FreeType), `App::tick`
+    converts them before page counting, writes `NAME/<style>.ifnt` beside
+    the sources (`Storage::write`, new), and appends the typeface to the
+    list (`Typefaces`, append-only, so nothing holding the fonts needs
+    rebuilding). Settings and quick settings show "Preparing NAME… 40%"
+    with a bar, redrawn every 5%; a failure shows there too. Liberation
+    Serif's four styles: 3,007 steps, 327 ms in the simulator, every file
+    identical to add-font.sh's. QEMU has no converter yet: such folders
+    wait.
   - FreeType on the device: built for Xtensa (newlib, as Lua) with only
     the modules needed (sfnt, truetype, cff, gxvar, smooth, autofit), a
     `FreeType` impl over it, and a check that its output matches the PC's

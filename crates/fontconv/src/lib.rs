@@ -33,6 +33,11 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "system")]
+extern crate std;
+
+#[cfg(feature = "system")]
+pub mod system;
 
 use alloc::{
     format,
@@ -192,6 +197,12 @@ impl Default for Options {
 }
 
 impl Options {
+    /// What fonts on the card are made with (as `scripts/add-font.sh` does):
+    /// anti-aliased, the default sizes and characters, at `axes`.
+    pub fn card(axes: Vec<([u8; 4], f32)>) -> Self {
+        Self { render: Render::Aa, axes, ..Self::default() }
+    }
+
     /// Whether the options go together.
     pub fn check(&self) -> Result<(), String> {
         if self.render == Render::Mono && matches!(self.hint, Hint::Light | Hint::None) {

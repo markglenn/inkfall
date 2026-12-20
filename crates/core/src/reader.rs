@@ -1719,9 +1719,20 @@ pub(crate) mod speed {
     use std::time::Instant;
 
     pub fn sd_fonts() -> Option<Fonts> {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdcard/fonts");
-        let listing = std::fs::read_dir(dir).ok()?.flatten().filter(|e| e.path().is_dir()).map(|e| format!("{}/", e.file_name().to_string_lossy())).collect();
-        Fonts::load_with(listing, |n| Ok(std::fs::read(format!("{dir}/{n}.ifnt")).ok().and_then(|b| Font::from_bytes(&b).ok()))).ok()
+        /// The repo's card's `fonts/` folder.
+        struct Sd;
+        impl crate::app::FontFiles for Sd {
+            fn list(&mut self, dir: &str) -> Vec<String> {
+                let path = format!("{}/../../sdcard/fonts/{dir}", env!("CARGO_MANIFEST_DIR"));
+                let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+                entries.map(|e| format!("{}{}", e.file_name().to_string_lossy(), if e.path().is_dir() { "/" } else { "" })).collect()
+            }
+            fn open(&mut self, name: &str) -> Result<Option<Font>, String> {
+                let path = format!("{}/../../sdcard/fonts/{name}.ifnt", env!("CARGO_MANIFEST_DIR"));
+                Ok(std::fs::read(path).ok().and_then(|b| Font::from_bytes(&b).ok()))
+            }
+        }
+        Fonts::load(&mut Sd).ok()
     }
 
     /// The tests' face in every style, for the tests that don't need the
