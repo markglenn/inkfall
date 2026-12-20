@@ -1029,12 +1029,13 @@ The first of our own features built as plugins (step 14).
   name, or variable `[wght]` files at 400 and 700) on the PC, with its
   license; `make-fonts.sh` builds Literata and Atkinson with it. A Latin
   family of four styles, nine sizes, is about 1.1 MB.
-- Open: converting a TTF/OTF dropped in `fonts/NAME/` on the device, into
-  the same `.ifnt` files (once, in the background, with progress).
-  **Text quality comes first** (the only limit is drawing a page within a
-  refresh), so it must be the FreeType code `fontgen` uses, auto-hinter
-  included, for identical output; not fontdue or another unhinted
-  rasterizer, whatever they save in flash.
+- Open: fonts dropped on the card as they come (`fonts/NAME/*.ttf`), made
+  into the same `.ifnt` files on the device. **Text quality comes first**
+  (the only limit is drawing a page within a refresh), so it's the FreeType
+  code `fontgen` uses, auto-hinter included, for identical output; never
+  fontdue or another unhinted rasterizer, whatever they save in flash. A
+  folder with only a TTF/OTF waits for conversion rather than being drawn
+  from outlines.
   - Done: the conversion is `crates/fontconv`, `no_std` (builds for
     `xtensa-esp32s3-none-elf`, rustybuzz included), over a `FreeType`
     trait that takes FreeType's own load flags; `fontgen` is its command
@@ -1043,15 +1044,29 @@ The first of our own features built as plugins (step 14).
     went from 283 to 79 ms here, all-scripts Literata from 1830 to 411 ms,
     and every output is byte-identical to before (seven cases: AA, mono
     1 and 2 bpp, hints, levels, charsets, icons).
-  - Next: FreeType built for Xtensa (newlib, as Lua) with only the modules
-    needed (sfnt, truetype, cff, gxvar, smooth, autofit), a `FreeType`
-    impl over it, and a check that its output matches the PC's byte for
-    byte. Then the background job and its progress. Of the 79 ms, ~57 are
-    shaping (fixed) and ~22 the nine sizes' glyphs; estimated 20-40 s a
-    family on the device. Kerning from the GPOS/kern tables could cut the
-    shaping further, but only if it stays exact. CJK fonts (tens of thousands of glyphs) are the one case for
-  drawing hinted glyphs as needed (FreeType too) into a card cache.
-  Choosing the UI font too.
+  - Background conversion with a progress bar: a resumable `fontconv` job
+    (a row of shaping or a few glyphs a step), run from `App::tick` like
+    page counting, through a `Converter` the runner supplies (system
+    FreeType in the simulator, FreeType on the device). The typeface is
+    listed when its styles are done; Settings and quick settings show the
+    progress.
+  - FreeType on the device: built for Xtensa (newlib, as Lua) with only
+    the modules needed (sfnt, truetype, cff, gxvar, smooth, autofit), a
+    `FreeType` impl over it, and a check that its output matches the PC's
+    byte for byte; this also measures a glyph's cost there. Of the 79 ms a
+    style takes here, ~57 are shaping (kerning and ligature tables, fixed)
+    and ~22 the nine sizes' glyphs; estimated 20-40 s a family on the
+    device.
+  - Then glyphs as pages need them, as KOReader and CrossInk do (FreeType
+    on this chip, with metric, kerning and bitmap caches and idle-time
+    prewarming): a page uses ~100 distinct glyphs, so a cold page should
+    fit in a refresh (to measure). Only the tables are built up front
+    (seconds); glyphs render on first use into the card's cache, and a
+    prebuilt `.ifnt` is that cache filled. Any size becomes possible, not
+    just the nine built. FreeType's own kerning reads only the old `kern`
+    table, so kerning stays ours (GPOS through shaping, or read directly
+    if exactly the same).
+  - Choosing the UI font too.
 
 ### 23. KOReader position sync
 Sync the reading position with KOReader's sync server (or a self-hosted

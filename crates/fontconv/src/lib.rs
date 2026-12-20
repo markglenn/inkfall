@@ -36,7 +36,7 @@ extern crate alloc;
 
 use alloc::{
     format,
-    string::{String, ToString},
+    string::String,
     vec,
     vec::Vec,
 };
@@ -218,89 +218,257 @@ pub enum Progress<'a> {
     Size { size: &'a Size, done: usize, of: usize },
 }
 
-/// Convert the font in `data` (its file), open in FreeType as `face`.
+/// Convert the font in `data` (its file), open in FreeType as `face`, all
+/// at once: [`Job`] run to the end.
 pub fn convert(face: &mut impl FreeType, data: &[u8], opts: &Options, mut progress: impl FnMut(Progress)) -> Result<BitmapFont, String> {
-    opts.check()?;
-    if !opts.axes.is_empty() {
-        for (tag, value) in face.set_axes(&opts.axes)? {
-            progress(Progress::Axis { tag, value });
+    let mut job = Job::new(opts.clone())?;
+    loop {
+        if let Some(font) = job.step(face, data, &mut progress)? {
+            return Ok(font);
         }
     }
-    let chars: Vec<char> =
-        opts.ranges.iter().flat_map(|&(a, b)| a..=b).filter_map(char::from_u32).filter(|&c| face.char_index(c) != 0).collect();
-    let shaper = Shaper::new(data, &opts.axes)?;
-    let Ligatures { pairs: ligatures, unmapped } = find_ligatures(&shaper, &chars);
-    // Kerning only between glyphs the font maps: shaping can't reach the
-    // unmapped ligatures by codepoint.
-    let mapped_ligatures: Vec<char> =
-        ligatures.iter().filter_map(|l| char::from_u32(l.2)).filter(|c| !unmapped.iter().any(|u| u.0 == *c)).collect();
-    let kern_units = kerning_pairs(&shaper, &[&chars[..], &mapped_ligatures].concat());
-    let mut chars = chars;
-    chars.extend(ligatures.iter().filter_map(|l| char::from_u32(l.2)));
-    chars.sort_unstable();
-    chars.dedup();
-    if !ligatures.is_empty() {
-        progress(Progress::Ligatures(&ligatures));
+}
+
+/// Glyphs rendered in one [`Job::step`].
+const GLYPHS_PER_STEP: usize = 8;
+
+/// A conversion done a little at a time, so a device can do it between
+/// other work and show how far it is: each [`step`](Job::step) shapes one
+/// row of letter pairs or renders a few glyphs. The result is the same as
+/// [`convert`]'s.
+pub struct Job {
+    opts: Options,
+    stage: Stage,
+    /// The characters the font has, in order; the ligatures are added after
+    /// [`Stage::Ligatures`].
+    chars: Vec<char>,
+    /// Those that may form ligatures.
+    letters: Vec<char>,
+    ligatures: Vec<(u32, u32, u32)>,
+    unmapped: Vec<(char, u32)>,
+    /// Those whose pairs get kerning, and their advances alone.
+    kerned: Vec<char>,
+    single: Vec<i32>,
+    kern_units: Vec<(char, char, i32)>,
+    sizes: Vec<Size>,
+    /// The size being rendered: its metrics and glyphs so far.
+    metrics: Option<Metrics>,
+    glyphs: Vec<Glyph>,
+    /// Work done and to do, in units of about one shaping each.
+    done: u64,
+    total: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Start,
+    /// Pairs (and triples) starting with `letters[a]`.
+    Ligatures { a: usize },
+    /// Each kerned character alone.
+    Singles,
+    /// Pairs starting with `kerned[i]`.
+    Kerning { i: usize },
+    /// `chars[glyph..]` of `opts.sizes[size]`.
+    Sizes { size: usize, glyph: usize },
+    Done,
+}
+
+impl Job {
+    pub fn new(opts: Options) -> Result<Self, String> {
+        opts.check()?;
+        Ok(Self {
+            opts,
+            stage: Stage::Start,
+            chars: Vec::new(),
+            letters: Vec::new(),
+            ligatures: Vec::new(),
+            unmapped: Vec::new(),
+            kerned: Vec::new(),
+            single: Vec::new(),
+            kern_units: Vec::new(),
+            sizes: Vec::new(),
+            metrics: None,
+            glyphs: Vec::new(),
+            done: 0,
+            total: 1,
+        })
     }
-    // A character by codepoint, an unmapped ligature by glyph index.
-    let glyph_of = |c: char| match unmapped.iter().find(|u| u.0 == c) {
+
+    /// (done, total) work so far: a rough measure, for a progress bar. The
+    /// total is estimated at first and settles as the work goes on.
+    pub fn progress(&self) -> (u64, u64) {
+        (self.done.min(self.total), self.total)
+    }
+
+    /// Whether it's finished.
+    pub fn is_done(&self) -> bool {
+        self.stage == Stage::Done
+    }
+
+    /// What rendering a glyph costs, in shapings.
+    fn glyph_cost(&self) -> u64 {
+        match (self.opts.render, self.opts.bpp) {
+            (Render::Mono, 2) => 32,
+            _ => 16,
+        }
+    }
+
+    /// Estimate what's left from where the work is.
+    fn estimate(&mut self) {
+        let n = |v: usize| v as u64;
+        let glyphs = n(self.opts.sizes.len()) * n(self.chars.len()) * self.glyph_cost();
+        let left = match self.stage {
+            Stage::Start => 1,
+            Stage::Ligatures { a } => {
+                let kerned = n(self.chars.iter().filter(|&&c| kerned(c)).count());
+                n(self.letters.len() - a) * n(self.letters.len()) + kerned * (kerned + 1) + glyphs
+            }
+            Stage::Singles => n(self.kerned.len()) * (n(self.kerned.len()) + 1) + glyphs,
+            Stage::Kerning { i } => n(self.kerned.len() - i) * n(self.kerned.len()) + glyphs,
+            Stage::Sizes { size, glyph } => {
+                (n(self.opts.sizes.len() - size) * n(self.chars.len())).saturating_sub(n(glyph)) * self.glyph_cost()
+            }
+            Stage::Done => 0,
+        };
+        self.total = self.done + left;
+    }
+
+    /// Do the next piece of work. `data` is the font file, `face` the same
+    /// font open in FreeType, both the same on every call. Returns the font
+    /// when it's done.
+    pub fn step(&mut self, face: &mut impl FreeType, data: &[u8], mut progress: impl FnMut(Progress)) -> Result<Option<BitmapFont>, String> {
+        match self.stage {
+            Stage::Start => {
+                if !self.opts.axes.is_empty() {
+                    for (tag, value) in face.set_axes(&self.opts.axes)? {
+                        progress(Progress::Axis { tag, value });
+                    }
+                }
+                self.chars = self.opts.ranges.iter().flat_map(|&(a, b)| a..=b).filter_map(char::from_u32).filter(|&c| face.char_index(c) != 0).collect();
+                self.letters = self.chars.iter().copied().filter(|&c| ligated(c)).collect();
+                // Fails here, not later, if rustybuzz can't read the font.
+                Shaper::new(data, &self.opts.axes)?;
+                self.stage = Stage::Ligatures { a: 0 };
+                self.done += 1;
+            }
+            Stage::Ligatures { a } if a < self.letters.len() => {
+                let shaper = Shaper::new(data, &self.opts.axes)?;
+                let shapes = ligatures_from(&shaper, &self.letters, a, &mut self.ligatures, &mut self.unmapped);
+                self.stage = Stage::Ligatures { a: a + 1 };
+                self.done += shapes;
+            }
+            Stage::Ligatures { .. } => {
+                self.ligatures.sort_unstable();
+                self.ligatures.dedup_by_key(|l| (l.0, l.1));
+                self.unmapped.sort_unstable();
+                self.unmapped.dedup();
+                // Kerning only between glyphs the font maps: shaping can't
+                // reach the unmapped ligatures by codepoint.
+                let unmapped = &self.unmapped;
+                let mapped: Vec<char> = self.ligatures.iter().filter_map(|l| char::from_u32(l.2)).filter(|c| !unmapped.iter().any(|u| u.0 == *c)).collect();
+                self.kerned = [&self.chars[..], &mapped].concat().into_iter().filter(|&c| kerned(c)).collect();
+                self.chars.extend(self.ligatures.iter().filter_map(|l| char::from_u32(l.2)));
+                self.chars.sort_unstable();
+                self.chars.dedup();
+                if !self.ligatures.is_empty() {
+                    progress(Progress::Ligatures(&self.ligatures));
+                }
+                self.stage = Stage::Singles;
+            }
+            Stage::Singles => {
+                let shaper = Shaper::new(data, &self.opts.axes)?;
+                self.single = self.kerned.iter().map(|c| shaper.shape(c.encode_utf8(&mut [0; 4])).1).collect();
+                self.done += self.kerned.len() as u64;
+                self.stage = Stage::Kerning { i: 0 };
+            }
+            Stage::Kerning { i } if i < self.kerned.len() => {
+                let shaper = Shaper::new(data, &self.opts.axes)?;
+                kerning_row(&shaper, &self.kerned, &self.single, i, &mut self.kern_units);
+                self.done += self.kerned.len() as u64;
+                self.stage = Stage::Kerning { i: i + 1 };
+            }
+            Stage::Kerning { .. } => self.stage = Stage::Sizes { size: 0, glyph: 0 },
+            Stage::Sizes { size, glyph } if size < self.opts.sizes.len() => {
+                let px = self.opts.sizes[size];
+                if glyph == 0 {
+                    self.metrics = Some(face.set_pixel_size(px).map_err(|e| format!("size {px}: {e}"))?);
+                    self.glyphs.clear();
+                }
+                let end = (glyph + GLYPHS_PER_STEP).min(self.chars.len());
+                for i in glyph..end {
+                    let g = render(face, self.chars[i], px, &self.opts, &self.unmapped)?;
+                    self.glyphs.push(g);
+                }
+                self.done += (end - glyph) as u64 * self.glyph_cost();
+                if end < self.chars.len() {
+                    self.stage = Stage::Sizes { size, glyph: end };
+                } else {
+                    let mut glyphs = core::mem::take(&mut self.glyphs);
+                    glyphs.sort_by_key(|g| g.codepoint);
+                    let scale = px as f32 / face.em_size() as f32;
+                    let mut kerning: Vec<(u32, u32, i16)> =
+                        self.kern_units.iter().map(|&(a, b, units)| (a as u32, b as u32, kern_dx(units, scale, self.opts.render))).filter(|k| k.2 != 0).collect();
+                    kerning.sort_unstable();
+                    let m = self.metrics.take().expect("set at the size's first glyph");
+                    let (ascent, descent, height) = (m.ascender >> 6, m.descender >> 6, m.height >> 6);
+                    self.sizes.push(Size { px, ascent: ascent as i16, descent: descent as i16, line_height: height as i16, bpp: self.opts.bpp, glyphs, kerning });
+                    progress(Progress::Size { size: self.sizes.last().expect("just pushed"), done: size + 1, of: self.opts.sizes.len() });
+                    self.stage = Stage::Sizes { size: size + 1, glyph: 0 };
+                }
+            }
+            Stage::Sizes { .. } => {
+                self.stage = Stage::Done;
+                self.estimate();
+                let sizes = core::mem::take(&mut self.sizes);
+                return Ok(Some(BitmapFont { sizes, ligatures: core::mem::take(&mut self.ligatures) }));
+            }
+            Stage::Done => return Err("the conversion is already done".into()),
+        }
+        self.estimate();
+        Ok(None)
+    }
+}
+
+/// Render `c` at `px` (the face is at that size): a character by codepoint,
+/// an unmapped ligature by glyph index.
+fn render(face: &mut impl FreeType, c: char, px: u16, opts: &Options, unmapped: &[(char, u32)]) -> Result<Glyph, String> {
+    let glyph = match unmapped.iter().find(|u| u.0 == c) {
         Some(&(_, gid)) => GlyphRef::Index(gid),
         None => GlyphRef::Char(c),
     };
-    let upem = face.em_size() as f32;
-
+    let err = |e: String| format!("glyph {c:?} at {px}px: {e}");
     let auto = if opts.hint == Hint::Auto { load::FORCE_AUTOHINT } else { 0 };
-    let mono = load::RENDER | load::TARGET_MONO | auto;
-    // The soft edges come from the *same* mono-hinted outline, just rendered
-    // with anti-aliasing: a separately (normally) hinted outline sits up to a
-    // pixel off at large sizes, which shows as a gray shadow beside stems.
-    let gray = load::TARGET_MONO | auto;
-    let aa = load::RENDER
-        | match opts.hint {
-            Hint::Auto => load::FORCE_AUTOHINT,
-            Hint::Native => 0,
-            Hint::Light => load::TARGET_LIGHT,
-            Hint::None => load::NO_HINTING,
-        };
-
-    let mut sizes = Vec::new();
-    for (done, &px) in opts.sizes.iter().enumerate() {
-        let m = face.set_pixel_size(px).map_err(|e| format!("size {px}: {e}"))?;
-        let mut glyphs = Vec::new();
-        for &c in &chars {
-            let err = |e: String| format!("glyph {c:?} at {px}px: {e}");
-            if opts.render == Render::Aa {
-                let slot = face.load(glyph_of(c), aa, false).map_err(err)?;
-                let mut raster = Raster::coverage(&slot, opts.levels);
-                // Unhinted, in 64ths of a pixel (16.16 from FreeType): text
-                // adds these up exactly, so spacing stays even.
-                let advance = ((slot.linear_hori_advance + 512) >> 10) as i16;
-                let (w, h, bits) = raster.pack(opts.bpp);
-                glyphs.push(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: opts.bpp, bits });
-                continue;
-            }
-            let slot = face.load(glyph_of(c), mono, false).map_err(err)?;
-            let m = Raster::from(&slot, true);
-            // The hinted advance: whole pixels, in 64ths.
-            let (advance, mut raster) = ((((slot.advance_x + 32) >> 6) << 6) as i16, m.clone());
-            if opts.bpp == 2 {
-                let slot = face.load(glyph_of(c), gray, true).map_err(err)?;
-                let g = Raster::from(&slot, false);
-                raster = merge(&m, &g);
-            }
-            let (w, h, bits) = raster.pack(opts.bpp);
-            glyphs.push(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: opts.bpp, bits });
-        }
-        glyphs.sort_by_key(|g| g.codepoint);
-        let scale = px as f32 / upem;
-        let mut kerning: Vec<(u32, u32, i16)> =
-            kern_units.iter().map(|&(a, b, units)| (a as u32, b as u32, kern_dx(units, scale, opts.render))).filter(|k| k.2 != 0).collect();
-        kerning.sort_unstable();
-        let (ascent, descent, height) = (m.ascender >> 6, m.descender >> 6, m.height >> 6);
-        sizes.push(Size { px, ascent: ascent as i16, descent: descent as i16, line_height: height as i16, bpp: opts.bpp, glyphs, kerning });
-        progress(Progress::Size { size: sizes.last().expect("just pushed"), done: done + 1, of: opts.sizes.len() });
+    if opts.render == Render::Aa {
+        let aa = load::RENDER
+            | match opts.hint {
+                Hint::Auto => load::FORCE_AUTOHINT,
+                Hint::Native => 0,
+                Hint::Light => load::TARGET_LIGHT,
+                Hint::None => load::NO_HINTING,
+            };
+        let slot = face.load(glyph, aa, false).map_err(err)?;
+        let mut raster = Raster::coverage(&slot, opts.levels);
+        // Unhinted, in 64ths of a pixel (16.16 from FreeType): text adds
+        // these up exactly, so spacing stays even.
+        let advance = ((slot.linear_hori_advance + 512) >> 10) as i16;
+        let (w, h, bits) = raster.pack(opts.bpp);
+        return Ok(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: opts.bpp, bits });
     }
-    Ok(BitmapFont { sizes, ligatures })
+    let slot = face.load(glyph, load::RENDER | load::TARGET_MONO | auto, false).map_err(err)?;
+    let m = Raster::from(&slot, true);
+    // The hinted advance: whole pixels, in 64ths.
+    let (advance, mut raster) = ((((slot.advance_x + 32) >> 6) << 6) as i16, m.clone());
+    if opts.bpp == 2 {
+        // The soft edges come from the *same* mono-hinted outline, just
+        // rendered with anti-aliasing: a separately (normally) hinted outline
+        // sits up to a pixel off at large sizes, which shows as a gray shadow
+        // beside stems.
+        let slot = face.load(glyph, load::TARGET_MONO | auto, true).map_err(err)?;
+        let g = Raster::from(&slot, false);
+        raster = merge(&m, &g);
+    }
+    let (w, h, bits) = raster.pack(opts.bpp);
+    Ok(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: opts.bpp, bits })
 }
 
 /// A rustybuzz face at the chosen axis values, with its shaping plans.
@@ -366,78 +534,63 @@ impl<'a> Shaper<'a> {
 const STANDARD_LIGATURES: &[(&str, char)] =
     &[("ff", '\u{FB00}'), ("fi", '\u{FB01}'), ("fl", '\u{FB02}'), ("ffi", '\u{FB03}'), ("ffl", '\u{FB04}'), ("ſt", '\u{FB05}'), ("st", '\u{FB06}')];
 
-/// What [`find_ligatures`] found.
-struct Ligatures {
-    /// (left, right, ligature) codepoints, sorted by (left, right).
-    pairs: Vec<(u32, u32, u32)>,
-    /// Ligature glyphs filed under a standard codepoint the font doesn't
-    /// map: rendered by glyph id.
-    unmapped: Vec<(char, u32)>,
-}
-
-/// Letter pairs that shape to one glyph, then (ligature, letter) for letter
-/// triples that do: each needs a codepoint for that glyph, its own or a
-/// standard one ([`STANDARD_LIGATURES`]); others ("Th") are skipped.
-fn find_ligatures(shaper: &Shaper, chars: &[char]) -> Ligatures {
-    let letters: Vec<char> = chars.iter().copied().filter(|&c| ligated(c)).collect();
-    let mut unmapped: Vec<(char, u32)> = Vec::new();
-    let mut single = |s: &str| match shaper.shape(s).0[..] {
-        [g] => shaper.codepoint_of(g).or_else(|| {
-            let (_, c) = STANDARD_LIGATURES.iter().find(|l| l.0 == s)?;
-            unmapped.push((*c, g));
-            Some(*c)
-        }),
-        _ => None,
+/// Letter pairs starting with `letters[a]` that shape to one glyph, then
+/// (ligature, letter) for letter triples that do: each needs a codepoint
+/// for that glyph, its own or a standard one ([`STANDARD_LIGATURES`]);
+/// others ("Th") are skipped. Adds to `pairs` (sorted and deduplicated by
+/// the caller once every row is done) and `unmapped` (ligature glyphs
+/// filed under a standard codepoint the font doesn't map: rendered by glyph
+/// id). Returns how many strings it shaped.
+fn ligatures_from(shaper: &Shaper, letters: &[char], a: usize, pairs: &mut Vec<(u32, u32, u32)>, unmapped: &mut Vec<(char, u32)>) -> u64 {
+    let mut shaped = 0;
+    let mut single = |s: &str| {
+        shaped += 1;
+        match shaper.shape(s).0[..] {
+            [g] => shaper.codepoint_of(g).or_else(|| {
+                let (_, c) = STANDARD_LIGATURES.iter().find(|l| l.0 == s)?;
+                unmapped.push((*c, g));
+                Some(*c)
+            }),
+            _ => None,
+        }
     };
-    let mut pairs = Vec::new();
+    let a = letters[a];
     let mut s = String::new();
-    for &a in &letters {
-        for &b in &letters {
-            s.clear();
-            s.extend([a, b]);
-            let Some(l) = single(&s) else { continue };
-            pairs.push((a as u32, b as u32, l as u32));
-            for &c in &letters {
-                s.truncate(a.len_utf8() + b.len_utf8());
-                s.push(c);
-                if let Some(l3) = single(&s) {
-                    pairs.push((l as u32, c as u32, l3 as u32));
-                }
+    for &b in letters {
+        s.clear();
+        s.extend([a, b]);
+        let Some(l) = single(&s) else { continue };
+        pairs.push((a as u32, b as u32, l as u32));
+        for &c in letters {
+            s.truncate(a.len_utf8() + b.len_utf8());
+            s.push(c);
+            if let Some(l3) = single(&s) {
+                pairs.push((l as u32, c as u32, l3 as u32));
             }
         }
     }
-    pairs.sort_unstable();
-    pairs.dedup_by_key(|l| (l.0, l.1));
-    unmapped.sort_unstable();
-    unmapped.dedup();
-    Ligatures { pairs, unmapped }
+    shaped
 }
 
-/// Kerning in font units for every pair of kerned characters, found by shaping
-/// the pair and comparing with the two glyphs' plain advances.
-fn kerning_pairs(shaper: &Shaper, chars: &[char]) -> Vec<(char, char, i32)> {
-    let advance = |s: &str| {
-        let (glyphs, w) = shaper.shape(s);
-        (glyphs.len(), w)
-    };
-    let kc: Vec<char> = chars.iter().copied().filter(|&c| kerned(c)).collect();
-    let single: Vec<i32> = kc.iter().map(|c| advance(&c.to_string()).1).collect();
-    let mut out = Vec::new();
+/// Kerning in font units for the pairs starting with `kerned[i]`, found by
+/// shaping the pair and comparing with the two glyphs' advances alone
+/// (`single`). Adds to `out`.
+fn kerning_row(shaper: &Shaper, kerned: &[char], single: &[i32], i: usize, out: &mut Vec<(char, char, i32)>) {
+    let a = kerned[i];
     let mut s = String::new();
-    for (i, &a) in kc.iter().enumerate() {
-        for (j, &b) in kc.iter().enumerate() {
-            s.clear();
-            s.extend([a, b]);
-            // Skip pairs that became a ligature (e.g. "fi"): not a kerning pair.
-            if let (2, w) = advance(&s) {
-                let k = w - single[i] - single[j];
-                if k != 0 {
-                    out.push((a, b, k));
-                }
+    for (j, &b) in kerned.iter().enumerate() {
+        s.clear();
+        s.extend([a, b]);
+        // Skip pairs that became a ligature (e.g. "fi"): not a kerning pair.
+        if let (glyphs, w) = shaper.shape(&s)
+            && glyphs.len() == 2
+        {
+            let k = w - single[i] - single[j];
+            if k != 0 {
+                out.push((a, b, k));
             }
         }
     }
-    out
 }
 
 /// A glyph image in ink levels (0..=3), positioned like FreeType's bitmaps.

@@ -260,7 +260,39 @@ fn set_axes(lib: &Library, face: &mut freetype::Face, axes: &[([u8; 4], f32)]) -
 #[cfg(test)]
 mod tests {
     use freetype::face::LoadFlag;
-    use inkfall_fontconv::load;
+    use inkfall_fontconv::{Job, Options, Render, load};
+
+    /// Step by step, the job makes what `convert` makes, in small steps,
+    /// with progress that only grows and ends at the total.
+    #[test]
+    fn a_job_in_steps_matches_convert() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fonts-src/AtkinsonHyperlegible-Regular.ttf");
+        let data = std::fs::read(path).unwrap();
+        let lib = freetype::Library::init().unwrap();
+        let opts = Options { render: Render::Aa, sizes: vec![16, 24], ..Options::default() };
+        let mut face = super::Face { lib: &lib, face: lib.new_memory_face(data.clone(), 0).unwrap() };
+        let whole = inkfall_fontconv::convert(&mut face, &data, &opts, |_| {}).unwrap();
+
+        let mut face = super::Face { lib: &lib, face: lib.new_memory_face(data.clone(), 0).unwrap() };
+        let mut job = Job::new(opts).unwrap();
+        let (mut last, mut steps, mut slowest) = (0, 0, std::time::Duration::ZERO);
+        let font = loop {
+            let t = std::time::Instant::now();
+            let out = job.step(&mut face, &data, |_| {}).unwrap();
+            slowest = slowest.max(t.elapsed());
+            steps += 1;
+            let (done, total) = job.progress();
+            assert!(done >= last && done <= total, "{done} after {last}, of {total}");
+            last = done;
+            if let Some(f) = out {
+                assert_eq!(done, total, "all done");
+                break f;
+            }
+        };
+        assert_eq!(font.encode(), whole.encode(), "the same file");
+        assert!(steps > 100, "small steps: {steps}");
+        eprintln!("{steps} steps, slowest {slowest:?}");
+    }
 
     #[test]
     fn load_flags_are_freetype_s() {
