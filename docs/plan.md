@@ -1058,8 +1058,18 @@ The first of our own features built as plugins (step 14).
     rebuilding). Settings and quick settings show "Preparing NAME… 40%"
     with a bar, redrawn every 5%; a failure shows there too. Liberation
     Serif's four styles: 3,007 steps, 327 ms in the simulator, every file
-    identical to add-font.sh's. QEMU has no converter yet: such folders
-    wait.
+    identical to add-font.sh's.
+  - Done: FreeType on the device. `crates/freetype` (freetype-nostd)
+    builds FreeType 2.15.0 (the PC's version) from source for the chip and
+    the PC; fontgen, the simulator and QEMU all use it, so files match
+    everywhere (fontgen `--no-default-features --features system` uses the
+    system's, to compare). Without HarfBuzz the auto-hinter left glyphs
+    only GSUB reaches (ff/ffi/ffl, arrows) unhinted; `fontconv::gsub_styles`
+    ports HarfBuzz's closure into FreeType's glyph-to-style map. Against
+    the system FreeType with HarfBuzz: 22 of 34 fonts byte-identical, the
+    rest differ only in ¹²³ ª º (sups/ordn feature styles, not ported).
+    QEMU converts Liberation Serif Regular in about 2 s (QEMU timing),
+    identical to the PC's file. Next: time it on the chip.
   - FreeType on the device: built for Xtensa (newlib, as Lua) with only
     the modules needed (sfnt, truetype, cff, gxvar, smooth, autofit), a
     `FreeType` impl over it, and a check that its output matches the PC's
