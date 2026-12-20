@@ -2,7 +2,7 @@
 //! test needs, so no test depends on what's on the card.
 
 /// The container file every book here has.
-const CONTAINER: &[u8] = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+pub const CONTAINER: &[u8] = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
 
 /// A stored (uncompressed) zip of `files`.
 pub fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {

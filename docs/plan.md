@@ -773,10 +773,15 @@ about 0.5-1.2 s on the device, with input waiting behind them.
   pieces with laying them out at once. Longest piece: 3.3 ms here (one
   72 KB block in Leaves of Grass), from 25 ms; most books under 1 ms.
   Opening a book for counting is under 1 ms.
-- Still single pieces: decoding a page's images after a document is laid
-  out ahead (`prepare_images`), and reading a TTF whole to convert it.
-  Image decoding in a page turn's handler (the page after next) is
-  foreground work: measure on the device.
+- Still a single piece: reading a TTF whole to convert it.
+- Images of the next page are no longer decoded in the turn (2026-12-20):
+  a turn decodes only the page it shows (`prepare_images`; normally done
+  already), and the next page's, or the next document's first, are decoded
+  by `EpubReader::prepare_next_images` when `App::draw_ahead` draws it,
+  while the panel refreshes. Fairy Tale's first chapter image (852x666
+  JPEG to 424x331) is ~4.5 ms here, about 150-300 ms on the device: it was
+  paid by the turn before the page holding it, and by look-ahead in one
+  piece. Checked: `the_next_pages_images_wait_for_drawing_ahead`.
 
 #### 11d. Smaller wins
 - Firmware size (low priority: 740 KB of code in 16 MB of flash). The

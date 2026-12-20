@@ -1219,8 +1219,11 @@ impl<F: Source> EpubReader<F> {
         true
     }
 
-    /// Decode the images of the page showing and the one after it (so it
-    /// can be drawn ahead), and drop the rest.
+    /// Decode the images of the page showing (it can't be drawn without
+    /// them), and drop the rest but the next page's. The next page's are
+    /// decoded by [`prepare_next_images`](Self::prepare_next_images), once
+    /// this one is on its way to the panel: decoding is slow, and a page
+    /// turn shouldn't wait for the page after.
     fn prepare_images(&mut self) {
         let (page, pages) = (self.page, self.doc.pages.clone());
         let keep = |b: &usize, l: &[TLine]| [page, page + 1].iter().any(|&p| pages.get(p).is_some_and(|r| l[r.clone()].iter().any(|l| l.block == *b)));
@@ -1228,8 +1231,16 @@ impl<F: Source> EpubReader<F> {
         self.doc.images.retain(|(b, _), _| keep(b, &lines));
         self.doc.lines = lines;
         decode_images(&mut self.book, &mut self.doc, page, self.pbox);
-        decode_images(&mut self.book, &mut self.doc, page + 1, self.pbox);
-        if page + 1 >= self.doc.pages.len()
+    }
+
+    /// Decode the images of the page after this one (the next document's
+    /// first, at the end of this one), so it can be drawn ahead: call while
+    /// the page showing refreshes. [`render_next`](Self::render_next) draws
+    /// what's decoded.
+    pub fn prepare_next_images(&mut self) {
+        let page = self.page + 1;
+        decode_images(&mut self.book, &mut self.doc, page, self.pbox);
+        if page >= self.doc.pages.len()
             && let Some(d) = self.ahead.as_mut()
         {
             decode_images(&mut self.book, d, 0, self.pbox);
@@ -1615,7 +1626,9 @@ impl<F: Source> EpubReader<F> {
         render_page(fb, faces, &self.doc, self.page, self.pbox, true);
     }
 
-    /// Draw the page [`next`](Self::next) would show. False if it isn't laid out yet.
+    /// Draw the page [`next`](Self::next) would show, with the images
+    /// [`prepare_next_images`](Self::prepare_next_images) decoded. False if
+    /// it isn't laid out yet.
     pub fn render_next(&self, fb: &mut Framebuffer, faces: &impl Faces) -> bool {
         match self.next_view() {
             Some((d, p)) => {
@@ -2460,5 +2473,65 @@ mod background {
             a.next(&f);
         }
         assert_eq!((c.position(), c.doc.pages.clone()), (a.position(), a.doc.pages.clone()));
+    }
+}
+
+#[cfg(test)]
+mod next_images {
+    use super::*;
+    use crate::testbooks::{gray_png, stored_zip};
+
+    const PBOX: PageBox = PageBox { left: 28, top: 30, width: 424, height: 706, px: 24, leading: crate::typeset::NORMAL_LEADING, images: Depth::Bw, darkness: 0 };
+
+    /// Two chapters: text, then an image a few pages in; the second opens
+    /// with an image.
+    fn book() -> Vec<u8> {
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Figures</dc:title></metadata><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/><item id="p" href="p.png" media-type="image/png"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+        let para = "<p>Some words to fill a page with text, more than one line of them, so pages turn before the picture.</p>".repeat(30);
+        let a = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{para}<p><img src="p.png"/></p>{para}</body></html>"#);
+        let b = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p><img src="p.png"/></p><p>After.</p></body></html>"#;
+        let png = gray_png(600, 300);
+        stored_zip(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", crate::testbooks::CONTAINER), ("content.opf", opf), ("a.xhtml", a.as_bytes()), ("b.xhtml", b.as_bytes()), ("p.png", &png)])
+    }
+
+    fn has_image(doc: &Doc, page: usize) -> bool {
+        doc.pages.get(page).is_some_and(|r| doc.lines[r.clone()].iter().any(|l| l.image.is_some()))
+    }
+
+    /// A turn decodes only the page it shows; the next page's images wait
+    /// for `prepare_next_images` (drawing ahead), and the page drawn ahead
+    /// is the page drawn fresh, across a document boundary too.
+    #[test]
+    fn the_next_pages_images_wait_for_drawing_ahead() {
+        let f = super::speed::test_fonts();
+        let mut r = EpubReader::open(Book::open(book()).unwrap(), Position::default(), &f, PBOX);
+        let mut checked = 0;
+        loop {
+            let next_has = has_image(&r.doc, r.page + 1) || (r.page + 1 >= r.doc.pages.len() && r.ahead.as_ref().is_some_and(|d| has_image(d, 0)));
+            if next_has {
+                // Not decoded by the turn that got here.
+                let decoded = |r: &EpubReader<Vec<u8>>| match r.doc.pages.get(r.page + 1) {
+                    Some(_) => r.doc.images.len() > usize::from(has_image(&r.doc, r.page)),
+                    None => r.ahead.as_ref().is_some_and(|d| !d.images.is_empty()),
+                };
+                assert!(!decoded(&r), "decoded in the turn, at {:?}", r.key());
+                r.prepare_next_images();
+                assert!(decoded(&r), "decoded for drawing ahead");
+                let (mut ahead, mut fresh) = (Framebuffer::new(), Framebuffer::new());
+                assert!(r.render_next(&mut ahead, &f));
+                assert!(r.next(&f));
+                r.render(&mut fresh, &f);
+                assert!(ahead.as_bytes() == fresh.as_bytes() && ahead.gray_plane() == fresh.gray_plane(), "drawn ahead differs at {:?}", r.key());
+                checked += 1;
+                continue;
+            }
+            if r.wants_look_ahead() {
+                r.look_ahead(&f);
+            }
+            if !r.next(&f) {
+                break;
+            }
+        }
+        assert_eq!(checked, 2, "the image in the first document and the one opening the second");
     }
 }

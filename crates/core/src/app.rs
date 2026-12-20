@@ -1056,12 +1056,16 @@ impl<S: Storage> App<S> {
     /// After [`handle`](Self::handle), [`prepared`](Self::prepared) says
     /// whether `spare` holds the new screen: then show it instead of rendering.
     pub fn draw_ahead(&mut self, spare: &mut Framebuffer) -> bool {
-        let Screen::Epub { book, reader } = &self.screen else { return false };
+        let Screen::Epub { book, reader } = &mut self.screen else { return false };
         let Some(key) = reader.next_key() else { return false };
         let key = (*book, key.0, key.1);
         if self.ahead == Some(key) {
             return false;
         }
+        // Its images first: decoded here, while the panel is busy, not in
+        // the turn that showed this page.
+        reader.prepare_next_images();
+        let Screen::Epub { book, reader } = &self.screen else { return false };
         let _ = spare.clear(PAPER);
         if !reader.render_next(spare, &*self.fonts) {
             return false;
