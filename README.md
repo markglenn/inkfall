@@ -15,7 +15,7 @@ GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). 
   <img src="docs/screenshots/detail.png" width="19%" alt="Book details">
   <img src="docs/screenshots/cover.png" width="19%" alt="Cover page">
   <img src="docs/screenshots/reader.png" width="19%" alt="Reading Pride and Prejudice">
-  <img src="docs/screenshots/illustration.png" width="19%" alt="A Hugh Thomson illustration in Pride and Prejudice, in grayscale">
+  <img src="docs/screenshots/illustration.png" width="19%" alt="A fashion plate in an illustrated Pride and Prejudice, in grayscale">
 </p>
 
 <p align="center"><sub>From the desktop simulator, which runs the same core as the firmware.</sub></p>
