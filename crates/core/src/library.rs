@@ -27,8 +27,8 @@ pub const THUMB_BOX: (u32, u32) = (120, 180);
 
 /// Record kinds. Earlier ones are no longer read, and their books are read
 /// again, once: `IKMD` (8-bit covers), `IKM2` and `IKCV` (covers at both
-/// depths, not enhanced).
-const META: &[u8; 4] = b"IKM3";
+/// depths, not enhanced), `IKM3` (descriptions with HTML tags in them).
+const META: &[u8; 4] = b"IKM4";
 const COVER: &[u8; 4] = b"IKC2";
 
 /// Was `b` made for a `bx` box (fits, and fills it one way)? Cached images

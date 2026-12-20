@@ -4,7 +4,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{
     path::{dir_of, resolve},
-    xml::{Event, Reader, attr, collapse, unescape},
+    xml::{Event, Reader, attr, collapse, html_to_text, unescape},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +79,8 @@ impl Package {
                 }
                 Event::End { name } => {
                     if let Some((field, buf)) = capture.take_if(|(f, _)| *f == name) {
-                        let value = collapse(&unescape(&buf));
+                        let value = unescape(&buf);
+                        let value = collapse(&if field == "description" { html_to_text(&value) } else { value });
                         if value.is_empty() {
                             continue;
                         }
