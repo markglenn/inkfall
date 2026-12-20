@@ -11,14 +11,19 @@ E-reader firmware in Rust for the **Xteink X4 Pro** (ESP32-S3, 800x480 e-paper,
 GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). Roadmap and status: [docs/plan.md](docs/plan.md).
 
 <p align="center">
-  <img src="docs/screenshots/library.png" width="19%" alt="Library">
-  <img src="docs/screenshots/detail.png" width="19%" alt="Book details">
-  <img src="docs/screenshots/cover.png" width="19%" alt="Cover page">
-  <img src="docs/screenshots/reader.png" width="19%" alt="Reading Pride and Prejudice">
-  <img src="docs/screenshots/illustration.png" width="19%" alt="A fashion plate in an illustrated Pride and Prejudice, in grayscale">
+  <img src="docs/screenshots/library.png" width="24%" alt="Library, with Pride and Prejudice to continue">
+  <img src="docs/screenshots/detail.png" width="24%" alt="Moby Dick's details">
+  <img src="docs/screenshots/cover.png" width="24%" alt="Moby Dick's cover page">
+  <img src="docs/screenshots/reader.png" width="24%" alt="Reading chapter II of Pride and Prejudice">
+</p>
+<p align="center">
+  <img src="docs/screenshots/quick.png" width="24%" alt="Quick settings over a page">
+  <img src="docs/screenshots/dictionary.png" width="24%" alt="A long press on 'whales' in Moby Dick, looked up in the dictionary">
+  <img src="docs/screenshots/illustration.png" width="24%" alt="A fashion plate in an illustrated Pride and Prejudice, in grayscale">
 </p>
 
-<p align="center"><sub>From the desktop simulator, which runs the same core as the firmware.</sub></p>
+<p align="center"><sub>From the desktop simulator, which runs the same core as the firmware, with
+public-domain books from Project Gutenberg and Standard Ebooks.</sub></p>
 
 ## Layout
 
@@ -26,8 +31,9 @@ GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). 
 |---|---|---|
 | `crates/core` | `no_std` + `alloc` app: framebuffer, input, text layout, UI state machine | stock Rust |
 | `crates/epub` | `no_std` EPUB container reading: zip, OPF metadata/spine/cover, nav/NCX table of contents | stock Rust |
-| `crates/fontconv` | `no_std` TTF/OTF to bitmap font (`.ifnt`) conversion over any FreeType, for the PC tool and later the device | stock Rust |
-| `crates/fontgen` | PC tool: the command line for `fontconv`, over the system's FreeType | stock Rust + system FreeType |
+| `crates/fontconv` | `no_std` TTF/OTF to bitmap font (`.ifnt`) conversion over FreeType, the same on the PC and the device | stock Rust |
+| `crates/freetype` | FreeType 2.15.0 built from source (`vendor/`, unmodified) with a small C glue and a safe `no_std` API; also for Xtensa | stock Rust + a C compiler |
+| `crates/fontgen` | PC tool: the command line for `fontconv`; `examples/ifnt-diff` compares two `.ifnt` files | stock Rust |
 | `crates/sim` | Desktop simulator (SDL2) running the same core; a folder plays the SD card | stock Rust |
 | `firmware/` | ESP32-S3 binary (esp-hal + embassy): hardware drivers + core | Espressif `esp` toolchain (`espup`) |
 
@@ -81,14 +87,29 @@ Or drop the font's files as they come into a folder on the card
 the background, the same way and into the same files, with a progress bar in
 Settings and quick settings, and lists the typeface when it's done. A folder
 waiting for conversion isn't drawn from the outlines meanwhile (that would be
-unhinted). The simulator converts with the system's FreeType; the device will
-with its own (plan step 22). `--background N` stops headless runs' background
-work after N pieces, to see it part-way.
+unhinted). The simulator, `inkfall-fontgen` and the device all convert with
+the same FreeType, built from source in `crates/freetype`, so a font converted
+on the device is byte for byte the one the PC makes. FreeType's auto-hinter
+learns which glyphs a font's ligatures and alternates reach from HarfBuzz;
+without it, `fontconv` works that out from the font's GSUB itself, so those
+glyphs are hinted too. (`inkfall-fontgen --no-default-features --features
+system` builds against the system's FreeType and HarfBuzz instead, to compare
+with `cargo run -p inkfall-fontgen --example ifnt-diff A.ifnt B.ifnt`.)
+`--background N` stops headless runs' background work after N pieces, to see
+it part-way.
 
 `cargo run -p inkfall-sim -- --bw` shows only the black-and-white part, the way
 a fast refresh draws the screen.
 
+**Books.** `sdcard/` holds no books but `welcome.txt`. `scripts/get-books.sh`
+downloads the 28 public-domain books the screenshots show (21 from Project
+Gutenberg, 7 from Standard Ebooks, about 60 MB) into `demo-card/`, a card with
+the repo's fonts and dictionaries linked in; `scripts/screenshots.sh` retakes
+the screenshots above from it.
+
 ```sh
+scripts/get-books.sh                         # once: demo-card/
+cargo run -p inkfall-sim -- --sd demo-card
 cargo test --workspace                       # unit tests (layout, paging, refresh policy)
 cargo run -p inkfall-sim                     # window; books from ./sdcard
 cargo run -p inkfall-sim -- --sd ~/books
