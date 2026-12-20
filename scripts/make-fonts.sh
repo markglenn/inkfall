@@ -14,12 +14,15 @@ out=sdcard/fonts
 cargo build -q --release -p inkfall-fontgen
 gen=target/release/inkfall-fontgen
 mkdir -p "$out"
+# Anti-aliased, coverage sorted into four levels (as CrossPoint and CrossInk
+# do): shapes true to the outline. Pass --render mono for the old hinted
+# black-and-white rendering.
+set -- --render aa "$@"
 
-# Book text: Literata at weight 500 (heavier strokes survive the 1-bit fast
-# refresh), its text optical size, bold at 700.
-"$gen" "$src/Literata[opsz,wght].ttf"        "$out/reader.ifnt"             --axes wght=500,opsz=12 "$@"
+# Book text: Literata at its regular weight and text optical size, bold at 700.
+"$gen" "$src/Literata[opsz,wght].ttf"        "$out/reader.ifnt"             --axes wght=400,opsz=12 "$@"
 "$gen" "$src/Literata[opsz,wght].ttf"        "$out/reader-bold.ifnt"        --axes wght=700,opsz=12 "$@"
-"$gen" "$src/Literata-Italic[opsz,wght].ttf" "$out/reader-italic.ifnt"      --axes wght=500,opsz=12 "$@"
+"$gen" "$src/Literata-Italic[opsz,wght].ttf" "$out/reader-italic.ifnt"      --axes wght=400,opsz=12 "$@"
 "$gen" "$src/Literata-Italic[opsz,wght].ttf" "$out/reader-bold-italic.ifnt" --axes wght=700,opsz=12 "$@"
 # Interface: Atkinson Hyperlegible.
 "$gen" "$src/AtkinsonHyperlegible-Regular.ttf" "$out/ui-regular.ifnt" "$@"

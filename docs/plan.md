@@ -974,10 +974,11 @@ Memory for the BLE stack in internal SRAM is the open question.
 - **Fonts are pre-rendered bitmaps** (`.ifnt`), made on the PC by
   `inkfall-fontgen` with FreeType hinting, at fixed sizes (16-40 px). Outline
   TTF is only a fallback. Rebuild with `scripts/make-fonts.sh` from `fonts-src/`.
-- **Literata 500 for reading** (2 px stems at 24 px), auto-hinted; Atkinson
-  Hyperlegible for the UI. Both SIL OFL.
-- **2-bit glyphs:** levels 2-3 are exactly the hinted black/white rendering, so
-  fast 1-bit refreshes stay crisp; levels 1-2 only add soft edges for grayscale refreshes.
+- **Literata 400 for reading**; Atkinson Hyperlegible for the UI. Both SIL OFL.
+- **2-bit glyphs, anti-aliased:** FreeType's normal rendering, coverage sorted
+  into levels at a quarter, half and three quarters (as CrossInk). Fast 1-bit
+  refreshes show levels 2-3, the pixels at least half covered. The old hinted
+  black-and-white rendering (`--render mono`) bent shapes onto the pixel grid.
 - **Layout:** whole-paragraph line breaking (TeX-like, squared slack plus
   hyphen penalty), 1 em maximum word gap, Liang hyphenation for English.
 - **Scripting is Lua 5.5** through `crates/lua` (`lua-nostd`): the C

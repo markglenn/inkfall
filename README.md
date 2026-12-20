@@ -26,7 +26,7 @@ GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). 
 |---|---|---|
 | `crates/core` | `no_std` + `alloc` app: framebuffer, input, text layout, UI state machine | stock Rust |
 | `crates/epub` | `no_std` EPUB container reading: zip, OPF metadata/spine/cover, nav/NCX table of contents | stock Rust |
-| `crates/fontgen` | PC tool: TTF/OTF to hinted 1-bit bitmap font (`.ifnt`) via FreeType | stock Rust + system FreeType |
+| `crates/fontgen` | PC tool: TTF/OTF to 2-bit anti-aliased bitmap font (`.ifnt`) via FreeType | stock Rust + system FreeType |
 | `crates/sim` | Desktop simulator (SDL2) running the same core; a folder plays the SD card | stock Rust |
 | `firmware/` | ESP32-S3 binary (esp-hal + embassy): hardware drivers + core | Espressif `esp` toolchain (`espup`) |
 
@@ -43,9 +43,10 @@ The simulator reads fonts from the card, as the device will:
 `.ifnt` bitmap font or, failing that, a `.ttf`/`.otf`.
 
 **Bitmap fonts (`.ifnt`)** are what Inkfall uses. `inkfall-fontgen` renders a
-font with FreeType's hinting at fixed sizes (16-40 px), in 2-bit grayscale whose
-black-and-white part is the crisp hinted rendering, so text stays sharp in fast
-1-bit refreshes and gets smooth edges in grayscale ones. To build them all, put
+font with FreeType at fixed sizes (16-40 px), anti-aliased, each pixel's
+coverage sorted into four levels, as CrossPoint and CrossInk do. Fast 1-bit
+refreshes show the pixels at least half covered; grayscale ones the smooth
+edges too. (`--render mono` gives the older hinted black-and-white rendering.) To build them all, put
 the source fonts in `fonts-src/` (not in git; SIL OFL, from
 <https://github.com/google/fonts>: `Literata[opsz,wght].ttf`,
 `Literata-Italic[opsz,wght].ttf`, `AtkinsonHyperlegible-Regular.ttf`,
@@ -60,7 +61,7 @@ scripts/make-fonts.sh                    # Latin; add --charset all for Cyrillic
 For other fonts, run the tool directly; `--axes` picks a variable font's weight:
 
 ```sh
-cargo run --release -p inkfall-fontgen -- MyFont.ttf sdcard/fonts/reader.ifnt --axes wght=500
+cargo run --release -p inkfall-fontgen -- MyFont.ttf sdcard/fonts/reader.ifnt --axes wght=400
 ```
 
 Outline fonts still work without conversion (rendered unhinted by fontdue), but

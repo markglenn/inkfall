@@ -7,6 +7,13 @@
 //! anti-aliased one only adds soft gray edges (levels 1-2). Fast 1-bit
 //! refreshes therefore still show the crisp rendering.
 //!
+//! With `--render aa` it renders anti-aliased only, the way CrossPoint and
+//! CrossInk do, and sorts each pixel's coverage into the four levels at
+//! `--levels` (out of 255; default a quarter, half and three quarters, like
+//! theirs). The black-and-white plane is then levels 2-3: the half-covered
+//! pixels and darker. Shapes stay true to the outline instead of snapping
+//! to whole pixels.
+//!
 //! Kerning comes from shaping each letter pair with rustybuzz, which reads
 //! modern GPOS kerning as well as the old `kern` table.
 //!
@@ -18,7 +25,8 @@
 //! ```text
 //! inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2]
 //!     [--axes wght=500,opsz=12] [--charset latin|latin-ext|cyrillic|greek|all]
-//!     [--chars e06e,e060,...] [--hint auto|native]
+//!     [--chars e06e,e060,...] [--hint auto|native|light|none]
+//!     [--render mono|aa] [--levels 64,128,192]
 //! ```
 //!
 //! `--chars` takes exactly the listed codepoints (hex), for icon fonts.
@@ -67,6 +75,18 @@ enum Hint {
     Auto,
     /// The font's own TrueType hinting instructions, if it has any.
     Native,
+    /// The auto-hinter, vertically only (`--render aa`).
+    Light,
+    /// None (`--render aa`).
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Render {
+    /// Hinted black-and-white, with anti-aliased edges added outside it.
+    Mono,
+    /// Anti-aliased only, coverage sorted into levels.
+    Aa,
 }
 
 struct Args {
@@ -74,6 +94,9 @@ struct Args {
     output: String,
     sizes: Vec<u16>,
     hint: Hint,
+    render: Render,
+    /// Coverage (0-255) where levels 1, 2 and 3 start (`--render aa`).
+    levels: [u8; 3],
     bpp: u8,
     axes: Vec<([u8; 4], f32)>,
     ranges: Vec<(u32, u32)>,
@@ -83,6 +106,8 @@ fn parse_args() -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut sizes = DEFAULT_SIZES.to_vec();
     let mut hint = Hint::Auto;
+    let mut render = Render::Mono;
+    let mut levels = [64, 128, 192];
     let mut bpp = 2;
     let mut axes = Vec::new();
     let mut ranges = charset("latin")?;
@@ -97,7 +122,24 @@ fn parse_args() -> Result<Args, String> {
                 hint = match it.next().as_deref() {
                     Some("auto") => Hint::Auto,
                     Some("native") => Hint::Native,
-                    _ => return Err("--hint takes auto or native".into()),
+                    Some("light") => Hint::Light,
+                    Some("none") => Hint::None,
+                    _ => return Err("--hint takes auto, native, light or none".into()),
+                }
+            }
+            "--render" => {
+                render = match it.next().as_deref() {
+                    Some("mono") => Render::Mono,
+                    Some("aa") => Render::Aa,
+                    _ => return Err("--render takes mono or aa".into()),
+                }
+            }
+            "--levels" => {
+                let v = it.next().ok_or("--levels needs three values")?;
+                let l: Vec<u8> = v.split(',').map(|s| s.trim().parse().map_err(|_| format!("bad level {s:?}"))).collect::<Result<_, _>>()?;
+                levels = <[u8; 3]>::try_from(l).map_err(|_| "--levels needs three values, like 64,128,192".to_string())?;
+                if !(0 < levels[0] && levels[0] < levels[1] && levels[1] < levels[2]) {
+                    return Err("--levels must rise, from above 0".into());
                 }
             }
             "--bpp" => {
@@ -129,7 +171,10 @@ fn parse_args() -> Result<Args, String> {
     let [input, output] = <[String; 2]>::try_from(pos).map_err(|_| "need IN.ttf and OUT.ifnt".to_string())?;
     sizes.sort_unstable();
     sizes.dedup();
-    Ok(Args { input, output, sizes, hint, bpp, axes, ranges })
+    if render == Render::Mono && matches!(hint, Hint::Light | Hint::None) {
+        return Err("--hint light and none are for --render aa".into());
+    }
+    Ok(Args { input, output, sizes, hint, render, levels, bpp, axes, ranges })
 }
 
 fn main() -> ExitCode {
@@ -141,7 +186,8 @@ fn main() -> ExitCode {
             }
             eprintln!(
                 "usage: inkfall-fontgen IN.ttf OUT.ifnt [--sizes 16,20,24] [--bpp 1|2] [--axes wght=500,opsz=12]\n\
-                 \x20      [--charset latin|latin-ext|cyrillic|greek|all] [--chars e06e,e060] [--hint auto|native]"
+                 \x20      [--charset latin|latin-ext|cyrillic|greek|all] [--chars e06e,e060] [--hint auto|native|light|none]\n\
+                 \x20      [--render mono|aa] [--levels 64,128,192]"
             );
             return ExitCode::from(2);
         }
@@ -198,6 +244,13 @@ fn run(args: &Args) -> Result<(), String> {
     // with anti-aliasing: a separately (normally) hinted outline sits up to a
     // pixel off at large sizes, which shows as a gray shadow beside stems.
     let gray = LoadFlag::TARGET_MONO | auto;
+    let aa = LoadFlag::RENDER
+        | match args.hint {
+            Hint::Auto => LoadFlag::FORCE_AUTOHINT,
+            Hint::Native => LoadFlag::empty(),
+            Hint::Light => LoadFlag::TARGET_LIGHT,
+            Hint::None => LoadFlag::NO_HINTING,
+        };
 
     let mut sizes = Vec::new();
     for &px in &args.sizes {
@@ -205,6 +258,15 @@ fn run(args: &Args) -> Result<(), String> {
         let m = face.size_metrics().ok_or("no size metrics")?;
         let mut glyphs = Vec::new();
         for &c in &chars {
+            if args.render == Render::Aa {
+                load(&face, c, aa).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
+                let slot = face.glyph();
+                let mut raster = Raster::coverage(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), args.levels);
+                let advance = ((slot.advance().x + 32) >> 6) as i16;
+                let (w, h, bits) = raster.pack(args.bpp);
+                glyphs.push(Glyph { codepoint: c as u32, advance, left: raster.left as i16, top: raster.top as i16, width: w as u16, height: h as u16, bpp: args.bpp, bits });
+                continue;
+            }
             load(&face, c, mono).map_err(|e| format!("glyph {c:?} at {px}px: {e}"))?;
             let slot = face.glyph();
             let m = Raster::from(&slot.bitmap(), slot.bitmap_left(), slot.bitmap_top(), true);
@@ -425,6 +487,16 @@ impl Raster {
         Self { left, top, width, height, levels }
     }
 
+    /// An anti-aliased bitmap, each pixel's coverage sorted into a level:
+    /// 1, 2 and 3 from `cutoffs` up.
+    fn coverage(bm: &freetype::Bitmap, left: i32, top: i32, cutoffs: [u8; 3]) -> Self {
+        let (width, height) = (bm.width() as usize, bm.rows() as usize);
+        let pitch = bm.pitch().unsigned_abs() as usize;
+        let buf = bm.buffer();
+        let levels = (0..height).flat_map(|y| buf[y * pitch..][..width].iter().map(|&a| level(a, cutoffs))).collect();
+        Self { left, top, width, height, levels }
+    }
+
     fn get(&self, x: i32, y: i32) -> u8 {
         let (cx, cy) = (x - self.left, self.top - y);
         if cx < 0 || cy < 0 || cx as usize >= self.width || cy as usize >= self.height {
@@ -463,6 +535,11 @@ impl Raster {
     }
 }
 
+/// The ink level of coverage `a`: how many of `cutoffs` it reaches.
+fn level(a: u8, cutoffs: [u8; 3]) -> u8 {
+    cutoffs.iter().filter(|&&c| a >= c).count() as u8
+}
+
 /// Combine the black-and-white rendering `m` with the anti-aliased `g`: pixels
 /// black in `m` stay black (3, or 2 where `g` is light), the rest get at most
 /// level 1 from `g`. So levels 2-3 are exactly `m`.
@@ -498,6 +575,13 @@ mod tests {
         let r = merge(&m, &g);
         assert_eq!((r.left, r.width), (0, 4));
         assert_eq!(r.levels, [1, 3, 2, 1], "edges at most 1, black stays >= 2");
+    }
+
+    #[test]
+    fn coverage_sorts_into_levels() {
+        let cut = [64, 128, 192];
+        let got: Vec<u8> = [0, 63, 64, 127, 128, 191, 192, 255].iter().map(|&a| level(a, cut)).collect();
+        assert_eq!(got, [0, 0, 1, 1, 2, 2, 3, 3]);
     }
 
     #[test]
