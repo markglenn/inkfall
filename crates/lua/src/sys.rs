@@ -188,6 +188,7 @@ unsafe extern "C" {
     pub fn lua_nostd_pushcallback(L: *mut lua_State);
     pub fn lua_nostd_msgh(L: *mut lua_State) -> c_int;
     pub fn lua_nostd_harden_base(L: *mut lua_State, keep_files: c_int);
+    pub fn lua_nostd_set_budget(L: *mut lua_State, count: c_int);
 }
 
 // Macros from lua.h

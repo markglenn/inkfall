@@ -212,6 +212,18 @@ pub struct ContentsEntry {
     pub page: Option<usize>,
 }
 
+/// A chapter's text: its paragraphs one to a line, images left out.
+fn chapter_text(ch: &Chapter) -> String {
+    let mut out = String::new();
+    for b in &ch.blocks {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.extend(b.text.chars().filter(|&c| c != inkfall_epub::content::OBJECT && c != '\u{ad}'));
+    }
+    out
+}
+
 /// Where a chapter starting at `block` begins: the first page that starts
 /// at or after it (the page the footer first counts it on).
 fn start_page(lines: &[TLine], pages: &[Range<usize>], block: usize) -> usize {
@@ -995,6 +1007,103 @@ impl<F: Source> EpubReader<F> {
             }
         }
         Some((picked, boxes))
+    }
+
+    /// The page showing, or with `next` the one [`next`](Self::next) would
+    /// show (if it's laid out yet).
+    fn view(&self, next: bool) -> Option<(&Doc, usize)> {
+        if next { self.next_view() } else { Some((&self.doc, self.page)) }
+    }
+
+    /// The text of the page showing (or, with `next`, the one after it):
+    /// each paragraph's part on the page as it is in the book, hyphenation
+    /// and line breaks undone, paragraphs on lines of their own. Images
+    /// leave nothing.
+    pub fn page_text(&self, next: bool) -> Option<String> {
+        let (doc, page) = self.view(next)?;
+        let range = doc.pages.get(page)?.clone();
+        // (block, start, end) of the text on the page, in order.
+        let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+        for l in &doc.lines[range] {
+            for r in doc.pieces(l).iter().filter_map(|p| p.range()) {
+                match parts.last_mut() {
+                    Some((b, s, e)) if *b == l.block => {
+                        *s = (*s).min(r.start);
+                        *e = (*e).max(r.end);
+                    }
+                    _ => parts.push((l.block, r.start, r.end)),
+                }
+            }
+        }
+        let mut out = String::new();
+        for (b, s, e) in parts {
+            let Some(t) = doc.chapter.blocks.get(b).and_then(|blk| blk.text.get(s..e)) else { continue };
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.extend(t.chars().filter(|&c| c != inkfall_epub::content::OBJECT && c != '\u{ad}'));
+        }
+        Some(out)
+    }
+
+    /// Every word on the page showing (or, with `next`, the one after it)
+    /// and where it's drawn: a word hyphenated across lines is two, each
+    /// with the part on its line.
+    pub fn page_words(&self, next: bool, faces: &impl Faces) -> Option<Vec<(String, embedded_graphics::primitives::Rectangle)>> {
+        let (doc, page) = self.view(next)?;
+        let range = doc.pages.get(page)?.clone();
+        let mut out = Vec::new();
+        let mut top = self.pbox.top;
+        for (i, l) in doc.lines[range].iter().enumerate() {
+            if i > 0 {
+                top += l.gap_before;
+            }
+            let text = &doc.chapter.blocks[l.block].text;
+            for p in doc.pieces(l) {
+                let Some(r) = p.range() else { continue };
+                let Some(piece) = text.get(r.clone()) else { continue };
+                let style = faces.face(p.style).style(span_px(l.px, p.style));
+                let x0 = self.pbox.left + p.x as i32;
+                let mut k = 0;
+                while k < piece.len() {
+                    let Some((ws, we)) = word_bounds(piece, k) else {
+                        k += piece[k..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    };
+                    let x = x0 + style.measure(&piece[..ws]);
+                    let w = style.measure(&piece[ws..we]).max(1);
+                    let at = embedded_graphics::prelude::Point::new(x, top);
+                    out.push((piece[ws..we].replace('\u{ad}', ""), embedded_graphics::primitives::Rectangle::new(at, embedded_graphics::prelude::Size::new(w as u32, l.height.max(1) as u32))));
+                    k = we.max(k + 1);
+                }
+            }
+            top += l.height;
+        }
+        Some(out)
+    }
+
+    /// The document showing, as text: its paragraphs one to a line.
+    pub fn chapter_text(&self) -> String {
+        chapter_text(&self.doc.chapter)
+    }
+
+    /// Document `n` of the book (0 is the first in reading order), as
+    /// text; parsed from the book unless it's the one showing.
+    pub fn document_text(&mut self, n: usize) -> Option<String> {
+        if n == self.doc.spine {
+            return Some(self.chapter_text());
+        }
+        self.book.chapter(n).ok().map(|c| chapter_text(&c))
+    }
+
+    /// How many documents the book has, in reading order.
+    pub fn documents(&self) -> usize {
+        self.book.spine_len()
+    }
+
+    /// The document showing: its number in reading order.
+    pub fn document(&self) -> usize {
+        self.doc.spine
     }
 
     /// How many links the current document has (for [`follow`](Self::follow)).

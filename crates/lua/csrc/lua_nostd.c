@@ -80,3 +80,26 @@ void lua_nostd_harden_base(lua_State *L, int keep_files) {
   }
   lua_pop(L, 1);
 }
+
+
+/* Instruction budget: a count hook that stops the code running once it has
+** used its instructions, and keeps stopping it (every instruction) until the
+** budget is lifted, so a script that catches the error with pcall can't run
+** on. The message is LUA_NOSTD_BUDGET (src/lib.rs's BUDGET_EXCEEDED), with
+** no position, so Rust can tell it from other errors. */
+#define LUA_NOSTD_BUDGET "instruction budget exceeded"
+
+static void budget_hook(lua_State *L, lua_Debug *ar) {
+  (void)ar;
+  lua_sethook(L, budget_hook, LUA_MASKCOUNT, 1);
+  lua_pushliteral(L, LUA_NOSTD_BUDGET);
+  lua_error(L);
+}
+
+/* count > 0: stop after that many instructions; else no budget. */
+void lua_nostd_set_budget(lua_State *L, int count) {
+  if (count > 0)
+    lua_sethook(L, budget_hook, LUA_MASKCOUNT, count);
+  else
+    lua_sethook(L, NULL, 0, 0);
+}

@@ -9,6 +9,7 @@
 
 E-reader firmware in Rust for the **Xteink X4 Pro** (ESP32-S3, 800x480 e-paper,
 GT911 touch). Hardware notes: [docs/hardware-x4pro.md](docs/hardware-x4pro.md). Roadmap and status: [docs/plan.md](docs/plan.md).
+Plugins in Lua (the dictionary is one; examples in `sdcard/plugins/`): [docs/plugins.md](docs/plugins.md).
 
 <p align="center">
   <img src="docs/screenshots/library.png" width="24%" alt="Library, with Pride and Prejudice to continue">

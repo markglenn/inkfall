@@ -4,7 +4,8 @@
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
---   "section:<text|controls>", "item:<menu item>",
+--   "section:<text|controls|plugins>", "plugin:<index>", "plugin_settings:<id>",
+--   "item:<menu item>",
 --   "chapter:<index>", "page:<+1|-1>", "turn", "image:<+1|-1>";
 --   the quick menu: "<brightness|warmth|font_size|typeface>:<+1|-1|step>", "light",
 --   "refresh", "settings", "sleep", "close".
@@ -317,7 +318,37 @@ local SETTING_NAMES = {
 local SECTIONS = {
   { id = "text", label = "Text" },
   { id = "controls", label = "Controls" },
+  { id = "plugins", label = "Plugins" },
 }
+
+local PLUGIN_STATES = { on = "On", off = "Off", failed = "Stopped", unusable = "Can't run" }
+
+-- A plugin: its name and version, what it is or why it stopped, and a
+-- switch (tap: on or off; a stopped one starts again). One with settings
+-- of its own has a "›" to them. The focused one is framed.
+local function plugin_row(p)
+  local about = p.why or (p.builtin and "Built in" or "From the card")
+  local on = p.state == "on"
+  return row{ height = 84, pad = { 4, 12 },
+    row{ grow = 1, border = p.selected and 3 or 0, radius = 12, pad = { 0, 12 }, align = "center", gap = 12,
+      column{ grow = 1, gap = 4, tap = "plugin:" .. p.index,
+        row{ gap = 8, align = "end",
+          text{ p.name, font = "ui_bold", size = 24 },
+          p.version and text{ p.version, size = 18 } or false,
+        },
+        text{ about, size = 18, max_lines = 1 },
+      },
+      p.has_settings and row{ width = 44, height = 44, justify = "center", align = "center",
+                              tap = "plugin_settings:" .. p.id,
+        text{ "›", font = "ui_bold", size = 32 },
+      } or false,
+      row{ width = 96, height = 40, radius = 20, border = on and 0 or 2, fill = on and "ink" or nil,
+           justify = "center", align = "center", tap = "plugin:" .. p.index,
+        text{ PLUGIN_STATES[p.state] or p.state, font = "ui_bold", size = 18, color = on and "paper" or "ink" },
+      },
+    },
+  }
+end
 
 local SAMPLE = "It was larger than she had expected. Not a settlement, but a capital: "
   .. "streets and squares, the broken arches of a bridge, and towers catching "
@@ -368,6 +399,9 @@ function screens.settings(s)
   for _, st in ipairs(s.settings) do
     list[#list + 1] = setting_row(st)
   end
+  for _, p in ipairs(s.plugins or {}) do
+    list[#list + 1] = plugin_row(p)
+  end
   local tabs = { height = 44, pad = { 0, SIDE }, gap = 24, align = "end" }
   for _, t in ipairs(SECTIONS) do
     tabs[#tabs + 1] = filter(t, s.section, "section:")
@@ -379,6 +413,9 @@ function screens.settings(s)
   if s.section == "controls" then
     foot = text{ "Holding Power puts the reader to sleep.", size = 20,
                  wrap = true, pad = { 0, SIDE } }
+  elseif s.section == "plugins" then
+    foot = text{ "Plugins add to the reader. Each is a folder in the plugins folder on the card, "
+                 .. "with a plugin.lua in it.", size = 20, wrap = true, pad = { 0, SIDE } }
   else
     foot = text{ SAMPLE, font = "reader", size = s.font_size, leading = s.line_spacing, darkness = s.text_darkness,
                  wrap = true, max_lines = "fit", grow = 1, pad = { 0, s.margin } }
@@ -430,7 +467,7 @@ end
 -- One menu item: its icon and name; the focused one is framed.
 -- (Compact: up to seven fit under a two-line title.)
 local function menu_item(it)
-  local m = MENU_ITEMS[it.key] or { icon = "book", label = it.key }
+  local m = MENU_ITEMS[it.key] or { icon = it.icon or "book", label = it.label or it.key }
   return row{ height = 58, pad = { 2, 12 },
     row{ grow = 1, border = it.selected and 3 or 0, radius = 12, pad = { 0, 14 },
          align = "center", gap = 16, tap = "item:" .. it.key,

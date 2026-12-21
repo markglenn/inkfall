@@ -111,6 +111,8 @@ pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
         } else {
             // Background work (page counts, saving) in slices, so keys stay
             // responsive; with none, the next page drawn ahead.
+            // The clock first: plugins' timers count on it.
+            app.set_time(Instant::now().as_millis());
             let busy = app.busy();
             let t = Instant::now();
             if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {

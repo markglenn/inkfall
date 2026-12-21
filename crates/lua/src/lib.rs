@@ -418,7 +418,12 @@ pub enum ErrorKind {
     Memory,
     /// The error handler itself failed.
     Handler,
+    /// The instruction budget ran out (see [`Lua::set_instruction_limit`]).
+    Budget,
 }
+
+/// The message of an error raised when the instruction budget runs out.
+pub const BUDGET_EXCEEDED: &str = "instruction budget exceeded";
 
 /// A Lua error, with its message (and, for runtime errors, a traceback).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,6 +453,7 @@ impl Error {
                 alloc::format!("(error object is a {} value)", t.name())
             }
         };
+        let kind = if kind == ErrorKind::Runtime && message.starts_with(BUDGET_EXCEEDED) { ErrorKind::Budget } else { kind };
         Error { kind, message }
     }
 }
@@ -921,6 +927,17 @@ impl Lua {
     /// the Rust side (including in callbacks) are not refused.
     pub fn set_memory_limit(&mut self, limit: Option<usize>) {
         unsafe { (*self.heap).limit = limit.unwrap_or(usize::MAX) }
+    }
+
+    /// Caps how many VM instructions Lua code may run before it is stopped
+    /// with [`ErrorKind::Budget`]; `None` lifts the cap. The count starts
+    /// over at each call to this. Once stopped, every further instruction
+    /// fails too (so `pcall` can't carry on) until the cap is set again or
+    /// lifted. Time spent inside Rust callbacks and C library functions
+    /// isn't counted. Coroutines created while a cap is set keep it.
+    pub fn set_instruction_limit(&mut self, limit: Option<u32>) {
+        let count = limit.map_or(0, |n| c_int::try_from(n.max(1)).unwrap_or(c_int::MAX));
+        unsafe { lua_nostd_set_budget(self.l, count) }
     }
 
     /// Runs a full garbage collection.

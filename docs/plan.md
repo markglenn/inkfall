@@ -877,6 +877,13 @@ Look up a word on the page without leaving the book.
   Long entries come in pages (‹ ›, or Next and Prev); Next past the last,
   a tap off the sheet, Close or Home put it away. No dictionaries, or no
   entry: the sheet says so (and where dictionaries go).
+- Since step 14 (2026-12-20) the sheet is a built-in plugin
+  (`crates/core/plugins/dictionary/plugin.lua`): the long press is its
+  `look_up` action, the sheet its view over the page (`screens.define`,
+  the word marked with `fill = "invert"` nodes), its pages split in Lua as
+  before. The search (`dict.rs`: forms, phrases, the sparse index) stays
+  in Rust, as `inkfall.look_up`. Each lookup sends `looked_up` to other
+  plugins (the word list example keeps them).
 - Format (`dict.rs`): StarDict, `.ifo` + `.idx` + `.dict` or dictzip
   `.dict.dz`, in `dictionaries/` on the card, directly or a folder each
   (`Storage::list_dir`, new). Plain, HTML, Pango and XDXF fields are read
@@ -924,10 +931,74 @@ Look up a word on the page without leaving the book.
   (Wiktionary-derived, WordNet, GCIDE, bilingual ones), unpacked into
   `dictionaries/<name>/`; the next lookup finds them.
 
-### 14. Plugins in Lua
+### 14. Plugins in Lua (done 2026-12-20; open below)
 Screens are already Lua (`ui/screens.lua`, which can be replaced from the
 card). Plugins go further: separate scripts that add to the app without
 replacing it.
+- Done. The API is `docs/plugins.md`. Decided (2026-12-20): plugins see as
+  much of the book as they need (the page, the chapter, any document) and
+  may draw on the reading page; the test of the API is whether the
+  dictionary can be one, and it is: its sheet moved from Rust into a
+  built-in plugin (step 13). Built:
+  - Host: `ui/plugins.lua` and `ui/script.rs`, in the screens' Lua state.
+    Each plugin is loaded into its own environment (`load` with an `_ENV`
+    falling back on the shared globals) with its own `inkfall` and `data`;
+    `plugins.<id>` is every plugin's table. Rust calls them one at a time
+    through `__plugin_*` functions; questions come back through one
+    callback (`Host::ask`, answered by the app, or by `Drawing` while a
+    screen is drawn: no card, no changes), requests are queued
+    (`Command`: show, close, refresh, save, emit) and done after the call.
+  - Limits: an instruction budget (a count hook in `lua-nostd`'s C glue:
+    `Lua::set_instruction_limit`; once spent, every instruction fails, so
+    `pcall` can't carry on), 2,000,000 a call and 300,000 for drawing on a
+    page; the memory limit, 2 MiB for all the scripts (173 KB used with
+    the four plugins, on the PC). An error, running long, running out of
+    memory or a broken tree stops the plugin (unloaded, memory collected)
+    with its reason in Settings > Plugins, where a tap loads it again.
+  - Hooks: book opened and closed, page turned (with `forward`), sleep
+    (at once, data written after), wake, a timer (`every`; the runners set
+    the clock before idle, and a due timer counts as background work),
+    and events plugins send each other (`inkfall.emit`). All but sleep
+    are queued and told at idle (after the refresh), each with its time.
+  - Actions on a reading page (next, prev, select, back, menu, bookmark,
+    look_up, tap) are offered to plugins first. Items in the book's menu
+    (before Text settings), views of their own or over the page
+    (`Screen::Plugin`), drawing over every page (`page`, drawn ahead too)
+    and over the sleep screen (`sleep_screen`), settings of their own
+    (Settings > Plugins > ›).
+  - Questions: the book and library, the position, the page's text and
+    words with their boxes, the word at a point, the chapter's text, any
+    document's text, the dictionaries and lookups, time and battery.
+    Reader additions: `EpubReader::page_text`, `page_words`,
+    `chapter_text`, `document_text`.
+  - Nodes: `at = {x, y, w, h}` (out of the flow, placed on the screen) and
+    `fill = "invert"`.
+  - Data: `data`, saved as a Lua literal in `.inkfall/plugin.<id>` on
+    `inkfall.save()` (at idle; before sleep at once); the ones turned off
+    in `.inkfall/plugins`.
+  - Card plugins in `plugins/<id>/plugin.lua`; built-in ones compiled in
+    (`script::BUILTIN_PLUGINS`), replaced by a card folder of the same id.
+  - Examples on the card (`sdcard/plugins/`): `words` (looked-up words,
+    via the dictionary's event and `plugins.dictionary.define`), `stats`
+    (reading statistics, its own screen and settings, this sitting on the
+    page) and `quote` (a sentence from the page on the sleep screen).
+  - Checked: `a_long_press_looks_the_word_up` (the dictionary as a
+    plugin, as before), `plugins_from_the_card_hear_events_keep_data_and_add_to_the_book`,
+    `broken_and_greedy_plugins_are_stopped_and_reading_goes_on` (syntax
+    errors, errors, endless loops with and without `pcall`, a memory hog,
+    card questions while drawing, broken trees, another API version),
+    `the_example_plugins_on_the_card_work`, and `lua-nostd`'s
+    `instruction_limit_stops_endless_loops_even_under_pcall`. In the
+    simulator and QEMU: the dictionary, the word list (data written to the
+    card through QEMU's card link), statistics on the page, the quote.
+- Open:
+  - New actions that can be mapped to buttons (step 12's settings name
+    built-in actions only; plugins can take those on a page).
+  - Items in the quick menu, and a plugin action for Home held.
+  - A wall clock: `inkfall.time()` counts from start, so "pages per day"
+    waits for a real-time clock (step 8 or Wi-Fi time).
+  - Measure the budgets on the chip: 2,000,000 instructions is a guess at
+    about a tenth of a second.
 - Layout: `plugins/<name>/plugin.lua` on the card, which returns a table
   with its name, version and the plugin API version it was written for. A
   plugin for another API version is listed as unusable, not run.
@@ -1198,6 +1269,10 @@ Memory for the BLE stack in internal SRAM is the open question.
 
 ## Decisions
 
+- **Plugins see the whole book and may draw on the page** (2026-12-20):
+  no restriction beyond what keeps reading safe (budgets, the memory
+  limit, no card questions while drawing). The API is judged by whether
+  our own features can be plugins; the dictionary's sheet is one.
 - **Rust, `no_std` core**, shared by the simulator and firmware. The firmware
   uses esp-hal 1.3, embassy and the `esp` toolchain. The workspace excludes `firmware/`.
 - **Runner logic in `core`** (`runner`): input timing (`Gestures`: taps,
@@ -1277,8 +1352,6 @@ hardware yet (QEMU doesn't model timing).
 - Grayscale refresh on each controller variant: how many passes, how long, and whether it ghosts.
 - Rotation direction of the framebuffer (`display.rs` `to_native`): unverified.
 - What the library tabs should become (placeholders for now).
-- Plugins (step 14): how much of the book should the API expose? The
-  page's text only, or the whole book? Can they draw on the reading page?
 - Home button (step 12): is a short press back and a long press the
   library the right split, or should Home always go to the library?
 - Dictionaries (step 13): which free dictionaries to recommend, and whether

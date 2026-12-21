@@ -10,7 +10,7 @@ use alloc::{
 use core::cell::{Cell, RefCell};
 
 use embedded_graphics::{prelude::*, primitives::Rectangle, text::Baseline};
-use lua_nostd::{Integer, Table};
+use lua_nostd::{Integer, Table, Value};
 
 use crate::reader::LinkTarget;
 use crate::{
@@ -32,7 +32,7 @@ use crate::{
     typeset::Faces,
     ui::{
         self, Ctx, Edges, FontId, Node,
-        script::{Origin, Ui},
+        script::{self, Command, Host, Origin, PluginSource, PluginState, Ui},
     },
 };
 use inkfall_epub::{content::Style, css::Family};
@@ -421,54 +421,15 @@ enum Screen<F> {
     Bookmarks { selected: usize, reading: alloc::boxed::Box<Screen<F>> },
     /// A note, over the page its reference is on: its text, and where it is.
     Note { text: String, at: Position, reading: alloc::boxed::Box<Screen<F>> },
-    /// A word looked up, over the page it's on (shown inverted there:
-    /// `boxes`): `pages` of what the dictionaries say, `index` the one
-    /// showing. `top`: the sheet goes over the top of the page, as the word
-    /// is under where it would be.
-    Define { word: String, pages: Vec<DefPage>, index: usize, boxes: Vec<Rectangle>, top: bool, reading: alloc::boxed::Box<Screen<F>> },
+    /// A plugin's view (`inkfall.show`), over `back`: drawn on it if
+    /// `over_page`, else on a screen of its own. It's told the actions.
+    Plugin { id: String, over_page: bool, back: alloc::boxed::Box<Screen<F>> },
     /// The quick menu, pulled down from the top over `back`: the light,
     /// the font size and a few buttons. `focus`: the item the buttons are
     /// on (see [`QUICK_ITEMS`]). `opened`: the settings when it opened (it
     /// saves them on closing if they changed); `laid`: the ones the book
     /// underneath, if any, is laid out with.
     Quick { focus: usize, opened: Settings, laid: Settings, back: alloc::boxed::Box<Screen<F>> },
-}
-
-/// A page of the dictionary sheet: part of an entry.
-struct DefPage {
-    dictionary: String,
-    word: String,
-    text: String,
-    /// It goes on from the page before, mid-paragraph.
-    continued: bool,
-}
-
-/// The most text on a page of the dictionary sheet, in characters.
-const DEF_CHARS: usize = 420;
-
-/// The dictionary sheet's pages: each entry in parts of up to [`DEF_CHARS`],
-/// split between paragraphs where it can, else between words.
-fn def_pages(entries: Vec<dict::Entry>) -> Vec<DefPage> {
-    let mut out = Vec::new();
-    for e in entries {
-        let mut rest = e.text.as_str();
-        let mut continued = false;
-        while !rest.is_empty() {
-            let cut = match rest.char_indices().nth(DEF_CHARS) {
-                None => rest.len(),
-                Some((limit, _)) => {
-                    let head = &rest[..limit];
-                    // A paragraph break past the first third, else a space.
-                    head.rfind('\n').filter(|&i| i > limit / 3).or_else(|| head.rfind(' ')).filter(|&i| i > 0).unwrap_or(limit)
-                }
-            };
-            out.push(DefPage { dictionary: e.dictionary.clone(), word: e.word.clone(), text: String::from(rest[..cut].trim()), continued });
-            // The next page goes on mid-paragraph unless this one ended one.
-            continued = !rest[cut..].starts_with('\n');
-            rest = rest[cut..].trim_start();
-        }
-    }
-    out
 }
 
 /// What the quick menu's items are called, top to bottom, left to right:
@@ -479,10 +440,21 @@ const QUICK_ITEMS: [&str; 8] = ["brightness", "warmth", "font_size", "typeface",
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
+        other => other,
+    }
+}
+
+/// The reading screen under `screen`, as [`underneath`], to look at.
+fn reading_of<F>(screen: &Screen<F>) -> &Screen<F> {
+    match screen {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+            reading_of(reading)
+        }
+        Screen::Settings { reading: Some(reading), .. } => reading_of(reading),
         other => other,
     }
 }
@@ -491,7 +463,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -505,7 +477,7 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
 fn holding_ahead<F: inkfall_epub::Source>(screen: &Screen<F>) -> bool {
     match screen {
         Screen::Epub { reader, .. } => reader.heavy_ahead(),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Define { reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             holding_ahead(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => holding_ahead(reading),
@@ -588,9 +560,9 @@ const CONTENTS_ROWS: usize = 10;
 const SEEK_STEPS: usize = 20;
 
 /// The Settings screen's page the `i`th of [`Setting::LISTED`] is on:
-/// 0 for text, 1 for controls.
+/// 0 for text, 1 for controls; past them, the plugins' page, 2.
 fn settings_page(i: usize) -> usize {
-    (i >= Setting::TEXT.len()) as usize
+    if i >= Setting::LISTED.len() { 2 } else { (i >= Setting::TEXT.len()) as usize }
 }
 
 /// Bump whenever typesetting changes what lands on a page: it invalidates
@@ -845,6 +817,17 @@ pub struct App<S: Storage> {
     /// The percent of it last drawn: Settings and quick settings redraw
     /// when it has moved on.
     font_shown: Option<u8>,
+    /// The plugins found (built in and on the card), in load order: the
+    /// order Settings lists them in.
+    plugin_sources: Vec<PluginSource>,
+    /// Plugins turned off in Settings, by id.
+    plugins_off: BTreeSet<String>,
+    /// What each plugin saved last, by id: loaded with it.
+    plugin_saved: BTreeMap<String, String>,
+    /// Plugins that asked to save their data, not written yet.
+    plugins_unsaved: BTreeSet<String>,
+    /// Events to tell the plugins when idle: (event, what comes with it).
+    pending: VecDeque<(&'static str, Value)>,
 }
 
 /// A typeface folder being converted: the styles to make, and how far.
@@ -881,6 +864,13 @@ impl<S: Storage> App<S> {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|src| Ui::load(fonts.clone(), &src, UI_OVERRIDE, Origin::Card).ok())
             .map_or_else(|| Ui::builtin(fonts.clone()), Ok);
+        let plugin_sources = find_plugins(&mut storage);
+        let plugins_off: BTreeSet<String> =
+            storage.read_cache(PLUGINS_OFF).map(|d| String::from_utf8_lossy(&d).lines().filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default();
+        let plugin_saved: BTreeMap<String, String> = plugin_sources
+            .iter()
+            .filter_map(|p| Some((p.id.clone(), String::from_utf8(storage.read_cache(&plugin_data_key(&p.id))?).ok()?)))
+            .collect();
         let mut progress = BTreeMap::new();
         for b in &books {
             if let Some(p) = storage.read_cache(&cache::key(&b.file, "read")).and_then(|d| Progress::decode(&d)) {
@@ -929,7 +919,20 @@ impl<S: Storage> App<S> {
             font_job: None,
             font_error: None,
             font_shown: None,
+            plugin_sources,
+            plugins_off,
+            plugin_saved,
+            plugins_unsaved: BTreeSet::new(),
+            pending: VecDeque::new(),
         }
+        .loaded()
+    }
+
+    /// With its plugins loaded: they're loaded from what the app found.
+    fn loaded(mut self) -> Self {
+        let ui = core::mem::replace(self.ui.get_mut(), Err(String::new()));
+        *self.ui.get_mut() = self.with_plugins(ui);
+        self
     }
 
     /// Convert typefaces dropped on the card as TTF/OTF with `c`, in the
@@ -1042,7 +1045,8 @@ impl<S: Storage> App<S> {
 
     /// Is background work (page counting, converting typefaces) still pending?
     pub fn busy(&self) -> bool {
-        (self.converter.is_some() && (self.font_job.is_some() || !self.font_queue.is_empty()))
+        self.plugins_busy()
+            || (self.converter.is_some() && (self.font_job.is_some() || !self.font_queue.is_empty()))
             || (self.counting_pending() && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.partial())
@@ -1072,7 +1076,7 @@ impl<S: Storage> App<S> {
         }
         if let Some(f) = reader.next_footer() {
             let marked = self.marks.iter().any(|m| reader.holds(m.at, true));
-            self.render_footer(spare, &self.books[*book], reader, f, marked);
+            self.render_footer(spare, &self.books[*book], reader, f, marked, true);
         }
         self.fonts.trim(GLYPH_BUDGET);
         self.ahead = Some(key);
@@ -1103,6 +1107,10 @@ impl<S: Storage> App<S> {
         if !self.unsaved.is_empty() {
             self.save_progress();
             return None;
+        }
+        // Then the plugins: what happened, timers, their data.
+        if let Some(refresh) = self.plugin_step() {
+            return refresh.map(|m| self.policy.decide(m));
         }
         // A book reopened at a page laid out alone: lay out the rest of
         // its document before anything else needs it.
@@ -1317,7 +1325,7 @@ impl<S: Storage> App<S> {
                 | Screen::GoTo { .. }
                 | Screen::Bookmarks { .. }
                 | Screen::Note { .. }
-                | Screen::Define { .. }
+                | Screen::Plugin { .. }
                 | Screen::Quick { .. }
         )
             .then(|| self.policy.decide(RefreshMode::Fast))
@@ -1409,9 +1417,10 @@ impl<S: Storage> App<S> {
 
     /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
+        let before = self.watch();
         let refresh = self.apply(ev);
         self.load_detail_cover();
-        refresh
+        stronger(refresh, self.notice(before))
     }
 
     /// Have the large cover loaded if the detail page shows (also under the
@@ -1471,9 +1480,20 @@ impl<S: Storage> App<S> {
             }
             _ => {}
         }
-        if let Action::LookUp { x, y } = action {
-            let mode = self.look_up(x, y)?;
-            return Some(self.policy.decide(mode));
+        // On a page, plugins may take the action first (the dictionary
+        // takes a long press: look_up).
+        if matches!(self.screen, Screen::Epub { .. } | Screen::Reader { .. })
+            && let Some((name, arg)) = plugin_action(action)
+            && self.plugin_takes(name)
+        {
+            let took = self.plugins(|ui| ui.action(name, &arg)).unwrap_or(false);
+            let requested = self.obey(0);
+            if took {
+                return requested.map(|m| self.policy.decide(m));
+            }
+        }
+        if let Action::LookUp { .. } = action {
+            return None; // no plugin looks words up
         }
         // A tap on a page: the corners, links and images first, then the
         // tap zones.
@@ -1550,18 +1570,20 @@ impl<S: Storage> App<S> {
                     _ => return None,
                 }
             }
-            Screen::Menu { selected, reading } => {
-                let (sel, items) = (*selected, menu_items(&**reading, &self.marks));
+            Screen::Menu { selected, .. } => {
+                let sel = *selected;
+                let Screen::Menu { reading, .. } = &self.screen else { unreachable!() };
+                let items: Vec<String> = self.menu_entries(reading).into_iter().map(|(key, _, _)| key).collect();
                 match action {
                     Action::Back => self.resume(None),
                     Action::Next => self.focus_item((sel + 1) % items.len()),
                     Action::Prev => self.focus_item((sel + items.len() - 1) % items.len()),
-                    Action::Select => self.menu_choose(items[sel]),
+                    Action::Select => self.menu_choose(&items[sel.min(items.len() - 1)]),
                     Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
                         "back" => self.resume(None),
                         a => {
                             let item = a.strip_prefix("item:")?;
-                            let item = *items.iter().find(|i| **i == item)?;
+                            let item = items.iter().find(|i| *i == item)?;
                             self.menu_choose(item)
                         }
                     },
@@ -1595,29 +1617,9 @@ impl<S: Storage> App<S> {
                 // Anything else puts the note away.
                 _ => self.resume_fast(),
             },
-            Screen::Define { index, pages, .. } => {
-                let (i, n) = (*index, pages.len());
-                let step = match action {
-                    Action::Next => 1,
-                    Action::Prev => -1,
-                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
-                        "next" => 1,
-                        "prev" => -1,
-                        "close" => 0,
-                        _ => return None,
-                    },
-                    _ => 0,
-                };
-                match i as isize + step {
-                    j if step != 0 && (0..n as isize).contains(&j) => {
-                        if let Screen::Define { index, .. } = &mut self.screen {
-                            *index = j as usize;
-                        }
-                        RefreshMode::Fast
-                    }
-                    // Past either end, or anything else, puts it away.
-                    _ => self.resume_fast(),
-                }
+            Screen::Plugin { id, .. } => {
+                let id = id.clone();
+                return self.view_action(&id, action);
             }
             Screen::Bookmarks { selected, .. } => {
                 let (sel, n) = (*selected, self.marks.len());
@@ -1697,11 +1699,14 @@ impl<S: Storage> App<S> {
             }
             Screen::Settings { selected, .. } => {
                 let sel = *selected;
-                let n = Setting::LISTED.len();
+                // The settings, then a row for each plugin.
+                let listed = Setting::LISTED.len();
+                let n = listed + self.plugin_count();
                 match action {
                     Action::Back => self.leave_settings(),
                     Action::Next => self.focus_setting((sel + 1) % n),
                     Action::Prev => self.focus_setting((sel + n - 1) % n),
+                    Action::Select if sel >= listed => self.toggle_plugin(sel - listed),
                     Action::Select => {
                         self.cycle_setting(Setting::LISTED[sel]);
                         self.settings_changed()
@@ -1712,11 +1717,24 @@ impl<S: Storage> App<S> {
                             self.leave_settings()
                         } else if let Some(page) = action.strip_prefix("section:") {
                             // A page's tab: the focus to its first setting.
-                            let first = if page == "controls" { Setting::TEXT.len() } else { 0 };
+                            let first = match page {
+                                "controls" => Setting::TEXT.len(),
+                                "plugins" if n > listed => listed,
+                                "plugins" => return None,
+                                _ => 0,
+                            };
                             if settings_page(first) == settings_page(sel) {
                                 return None;
                             }
                             self.focus_setting(first)
+                        } else if let Some(i) = action.strip_prefix("plugin:") {
+                            let i: usize = i.parse().ok()?;
+                            self.focus_setting(listed + i);
+                            self.toggle_plugin(i)
+                        } else if let Some(id) = action.strip_prefix("plugin_settings:") {
+                            let id = String::from(id);
+                            self.plugins(|ui| ui.hook_one(&id, "settings", &Value::Nil));
+                            self.obey(0).unwrap_or(RefreshMode::Fast)
                         } else {
                             let (key, step) = action.strip_prefix("set:")?.split_once(':')?;
                             let s = Setting::from_key(key)?;
@@ -2102,7 +2120,7 @@ impl<S: Storage> App<S> {
             | Screen::GoTo { reading, .. }
             | Screen::Bookmarks { reading, .. }
             | Screen::Note { reading, .. }
-            | Screen::Define { reading, .. } => Some(*reading),
+            | Screen::Plugin { back: reading, .. } => Some(*reading),
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
                 self.screen = other;
@@ -2143,8 +2161,22 @@ impl<S: Storage> App<S> {
         RefreshMode::Full
     }
 
+    /// The book menu's items: [`menu_items`], and the plugins' before Text
+    /// settings, as (key, label, icon); the built-in ones are named by the
+    /// screens.
+    fn menu_entries(&self, reading: &Screen<S::File>) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut items: Vec<(String, Option<String>, Option<String>)> = menu_items(reading, &self.marks).into_iter().map(|k| (String::from(k), None, None)).collect();
+        let at = items.iter().position(|(k, _, _)| k == "settings").unwrap_or(items.len());
+        let plugins = self.plugin_menu().into_iter().map(|(key, label, icon)| (key, Some(label), icon));
+        items.splice(at..at, plugins);
+        items
+    }
+
     /// Do what a menu item says.
     fn menu_choose(&mut self, item: &str) -> RefreshMode {
+        if item.starts_with("plugin:") {
+            return self.plugin_menu_run(item);
+        }
         let Some(reading) = self.take_reading() else { return RefreshMode::Full };
         match item {
             "contents" => {
@@ -2257,22 +2289,6 @@ impl<S: Storage> App<S> {
         self.turned_at = self.now;
         self.note_progress();
         RefreshMode::Full
-    }
-
-    /// Look up the word under (`x`, `y`) on the page showing (the reader is
-    /// the screen) in the card's dictionaries, and show what they say over
-    /// the page. Nothing happens off the text.
-    fn look_up(&mut self, x: u16, y: u16) -> Option<RefreshMode> {
-        let Screen::Epub { reader, .. } = &self.screen else { return None };
-        let (picked, boxes) = reader.word_at(x as i32, y as i32, &Typeset { fonts: &self.fonts, hyph: &self.hyph })?;
-        let dicts = self.dicts.get_or_insert_with(|| dict::find(&mut self.storage));
-        let entries = dict::look_up(dicts, &mut self.storage, &picked);
-        let pages = def_pages(entries);
-        // The sheet covers about the bottom half: a word there gets it on top.
-        let top = boxes.iter().map(|b| b.top_left.y + b.size.height as i32).max().unwrap_or(0) > HEIGHT as i32 * 9 / 20;
-        let reading = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
-        self.screen = Screen::Define { word: picked.word, pages, index: 0, boxes, top, reading: alloc::boxed::Box::new(reading) };
-        Some(RefreshMode::Fast)
     }
 
     /// From a note to where it is in the book.
@@ -2626,7 +2642,11 @@ impl<S: Storage> App<S> {
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
             Screen::Settings { selected, reading, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected, reading.is_some())),
-            Screen::Sleep { book, .. } => self.draw_screen(fb, "sleep", self.sleep_state(*book)),
+            Screen::Sleep { book, .. } => {
+                let state = self.sleep_state(*book);
+                self.draw_screen(fb, "sleep", state.clone());
+                self.draw_overlays(fb, "sleep_screen", &state, false);
+            }
             Screen::Menu { selected, reading } => self.draw_screen(fb, "menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.draw_screen(fb, "contents", self.contents_state(*selected, reading)),
             Screen::Image { images, index, sideways, .. } => self.draw_screen(fb, "image", self.image_state(images.len(), *index, *sideways)),
@@ -2638,14 +2658,17 @@ impl<S: Storage> App<S> {
                 }
                 self.draw_screen(fb, "note", self.note_state(text));
             }
-            Screen::Define { word, pages, index, boxes, top, reading } => {
-                if let Screen::Epub { book, reader } = &**reading {
-                    self.render_epub(fb, &self.books[*book], reader);
+            Screen::Plugin { id, over_page, back } => {
+                if *over_page {
+                    self.draw(fb, back);
                 }
-                for b in boxes {
-                    fb.invert(*b);
+                match self.view_tree(id) {
+                    Some(tree) => tree.draw(fb, &self.ctx()),
+                    // Drawing it stopped the plugin: the screen under it,
+                    // until the next event takes the view away.
+                    None if !*over_page => self.draw(fb, back),
+                    None => {}
                 }
-                self.draw_screen(fb, "define", self.define_state(word, pages, *index, *top));
             }
             Screen::Quick { focus, back, .. } => {
                 self.draw(fb, back);
@@ -2657,9 +2680,14 @@ impl<S: Storage> App<S> {
     /// Replace the screens with `source` (the simulator's hot reload). If it
     /// doesn't load, its error is what the screen shows until the next load.
     pub fn load_ui(&mut self, source: &str, name: &str) -> Result<(), String> {
-        let ui = Ui::load(self.fonts.clone(), source, name, Origin::Dev);
+        let ui = self.with_plugins(Ui::load(self.fonts.clone(), source, name, Origin::Dev));
         let result = ui.as_ref().map(|_| ()).map_err(String::clone);
         *self.ui.borrow_mut() = ui;
+        // A plugin's view is gone with the scripts it was in.
+        while let Screen::Plugin { id, .. } = &self.screen {
+            let id = id.clone();
+            self.close_view(&id);
+        }
         result
     }
 
@@ -2690,7 +2718,7 @@ impl<S: Storage> App<S> {
         };
         let mut tree = match built {
             Err(_) if matches!(slot.as_ref(), Ok(ui) if ui.origin() == Origin::Card) => {
-                *slot = Ui::builtin(self.fonts.clone());
+                *slot = self.with_plugins(Ui::builtin(self.fonts.clone()));
                 slot.as_mut().map_err(|e| e.clone())?.build(name, state)?
             }
             other => other?,
@@ -2724,7 +2752,7 @@ impl<S: Storage> App<S> {
             Screen::GoTo { value, typing, reading } => self.screen_tree("go_to", self.goto_state(*value, *typing, reading)),
             Screen::Bookmarks { selected, reading } => self.screen_tree("bookmarks", self.bookmarks_state(*selected, reading)),
             Screen::Note { text, .. } => self.screen_tree("note", self.note_state(text)),
-            Screen::Define { word, pages, index, top, .. } => self.screen_tree("define", self.define_state(word, pages, *index, *top)),
+            Screen::Plugin { id, .. } => return self.view_tree(id),
             Screen::Quick { focus, .. } => self.screen_tree("quick", self.quick_state(*focus)),
             _ => return None,
         };
@@ -2807,6 +2835,13 @@ impl<S: Storage> App<S> {
     fn settings_state(&self, selected: usize, from_book: bool) -> Table {
         let mut list = Table::new();
         let page = settings_page(selected);
+        let mut plugins = Table::new();
+        if page == 2 {
+            for (i, mut p) in self.plugin_rows().into_iter().enumerate() {
+                p.set("index", i as Integer).set("selected", Setting::LISTED.len() + i == selected);
+                plugins.push(p);
+            }
+        }
         for (i, &s) in Setting::LISTED.iter().enumerate().filter(|&(i, _)| settings_page(i) == page) {
             let (first, last) = self.at_ends(s);
             let mut t = Table::new();
@@ -2819,7 +2854,8 @@ impl<S: Storage> App<S> {
         }
         let mut t = Table::new();
         t.set("settings", list)
-            .set("section", if page == 0 { "text" } else { "controls" })
+            .set("plugins", plugins)
+            .set("section", ["text", "controls", "plugins"][page])
             .set("back", if from_book { "book" } else { "library" })
             .set("battery", self.battery.map(|b| b as Integer))
             .set("font_size", self.settings.font_px as Integer)
@@ -2857,9 +2893,9 @@ impl<S: Storage> App<S> {
             _ => {}
         }
         let mut items = Table::new();
-        for (i, &key) in menu_items(reading, &self.marks).iter().enumerate() {
+        for (i, (key, label, icon)) in self.menu_entries(reading).into_iter().enumerate() {
             let mut it = Table::new();
-            it.set("key", key).set("selected", i == selected);
+            it.set("key", key).set("label", label).set("icon", icon).set("selected", i == selected);
             items.push(it);
         }
         t.set("items", items);
@@ -2924,23 +2960,6 @@ impl<S: Storage> App<S> {
     fn note_state(&self, text: &str) -> Table {
         let mut t = Table::new();
         t.set("text", text).set("length", text.chars().count() as Integer);
-        t
-    }
-
-    fn define_state(&self, word: &str, pages: &[DefPage], index: usize, top: bool) -> Table {
-        let mut t = Table::new();
-        t.set("word", word)
-            .set("top", top)
-            .set("dictionaries", self.dicts.as_ref().map_or(0, Vec::len) as Integer)
-            .set("page", index as Integer + 1)
-            .set("pages", pages.len() as Integer);
-        if let Some(p) = pages.get(index) {
-            t.set("headword", p.word.as_str())
-                .set("dictionary", p.dictionary.as_str())
-                .set("text", p.text.as_str())
-                .set("length", p.text.chars().count() as Integer)
-                .set("continued", p.continued);
-        }
         t
     }
 
@@ -3010,16 +3029,25 @@ impl<S: Storage> App<S> {
     fn render_epub(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>) {
         reader.render(fb, &*self.fonts);
         let marked = self.marks.iter().any(|m| reader.holds(m.at, false));
-        self.render_footer(fb, b, reader, reader.footer(), marked);
+        self.render_footer(fb, b, reader, reader.footer(), marked, false);
     }
 
-    /// The reading footer, drawn by the `epub_footer` script screen.
-    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer, marked: bool) {
+    /// The reading footer, drawn by the `epub_footer` script screen, then
+    /// what plugins draw on the page (`next`: it's the page after the one
+    /// showing, drawn ahead).
+    fn render_footer(&self, fb: &mut Framebuffer, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer, marked: bool, next: bool) {
+        let mut t = self.footer_state(b, reader, f);
+        t.set("bookmarked", marked);
+        self.draw_screen(fb, "epub_footer", t.clone());
+        self.draw_overlays(fb, "page", &t, next);
+    }
+
+    /// What the footer shows for a page.
+    fn footer_state(&self, b: &BookInfo, reader: &EpubReader<S::File>, f: reader::Footer) -> Table {
         let chapter = if f.chapter.0 == 0 { None } else { reader.chapter_title(f.chapter.0) };
         let mut t = Table::new();
         t.set("title", b.title.as_str())
             .set("chapter", chapter)
-            .set("bookmarked", marked)
             .set("back", self.link_back.is_some_and(|(book, _)| self.books.get(book).is_some_and(|x| core::ptr::eq(x, b))))
             .set("style", self.settings.footer().key())
             .set("page", f.page.map(|p| p.0 as Integer))
@@ -3029,7 +3057,7 @@ impl<S: Storage> App<S> {
         if let Some((n, total)) = f.chapter_page {
             t.set("chapter_page", n as Integer).set("chapter_pages", total as Integer);
         }
-        self.draw_screen(fb, "epub_footer", t);
+        t
     }
 
     fn render_reader(&self, fb: &mut Framebuffer, b: &BookInfo, body: &str, lines: &[Line], page: usize) {
@@ -3065,7 +3093,573 @@ impl<S: Storage> App<S> {
             .set("page", page as Integer + 1)
             .set("pages", pages as Integer)
             .set("percent", percent(page, pages) as Integer);
-        self.draw_screen(fb, "text_footer", t);
+        self.draw_screen(fb, "text_footer", t.clone());
+        self.draw_overlays(fb, "page", &t, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plugins (see docs/plugins.md)
+
+/// Where plugins live on the card: a folder each, `plugins/<id>/plugin.lua`.
+const PLUGINS_DIR: &str = "plugins";
+/// The plugins turned off in Settings, one id a line.
+const PLUGINS_OFF: &str = "plugins";
+
+/// The cache file holding plugin `id`'s data.
+fn plugin_data_key(id: &str) -> String {
+    alloc::format!("plugin.{id}")
+}
+
+/// The plugins to load, in order: the built-in ones (unless a folder on the
+/// card replaces one), then the card's, by folder name.
+fn find_plugins(storage: &mut impl Storage) -> Vec<PluginSource> {
+    let mut card: Vec<PluginSource> = Vec::new();
+    for entry in storage.list_dir(PLUGINS_DIR) {
+        let Some(id) = entry.strip_suffix('/') else { continue };
+        let Some(source) = storage.read(&alloc::format!("{PLUGINS_DIR}/{id}/plugin.lua")).and_then(|b| String::from_utf8(b).ok()) else { continue };
+        card.push(PluginSource { id: id.into(), source, builtin: false });
+    }
+    card.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut out: Vec<PluginSource> = script::BUILTIN_PLUGINS
+        .iter()
+        .map(|&(id, source)| card.iter().position(|c| c.id == id).map_or_else(|| PluginSource { id: id.into(), source: source.into(), builtin: true }, |i| card.remove(i)))
+        .collect();
+    out.extend(card);
+    out
+}
+
+/// What plugins call an action on a page, and what comes with it.
+fn plugin_action(action: Action) -> Option<(&'static str, Value)> {
+    let at = |x: u16, y: u16| {
+        let mut t = Table::new();
+        t.set("x", x as Integer).set("y", y as Integer);
+        Value::Table(t)
+    };
+    let none = || Value::Table(Table::new());
+    Some(match action {
+        Action::Next => ("next", none()),
+        Action::Prev => ("prev", none()),
+        Action::Select => ("select", none()),
+        Action::Back => ("back", none()),
+        Action::Menu => ("menu", none()),
+        Action::Bookmark => ("bookmark", none()),
+        Action::LookUp { x, y } => ("look_up", at(x, y)),
+        Action::Tap { x, y } => ("tap", at(x, y)),
+        _ => return None,
+    })
+}
+
+/// The stronger of two refreshes: a full one wins.
+fn stronger(a: Option<RefreshMode>, b: Option<RefreshMode>) -> Option<RefreshMode> {
+    match (a, b) {
+        (Some(RefreshMode::Full), _) | (_, Some(RefreshMode::Full)) => Some(RefreshMode::Full),
+        (a, b) => a.or(b),
+    }
+}
+
+/// A rectangle as plugins see it: `{x =, y =, w =, h =}` (what `at` takes).
+fn rect_table(r: Rectangle) -> Table {
+    let mut t = Table::new();
+    t.set("x", r.top_left.x as Integer).set("y", r.top_left.y as Integer).set("w", r.size.width as Integer).set("h", r.size.height as Integer);
+    t
+}
+
+/// What a plugin's `inkfall.look_up` was given: a word, or a picked word
+/// (`word_at`'s answer).
+fn picked_from(v: Option<&Value>) -> Option<dict::Picked> {
+    match v? {
+        Value::String(_) => Some(dict::Picked { word: v?.as_str()?.into(), ..Default::default() }),
+        Value::Table(t) => {
+            let get = |k: &str| t.get(k).and_then(Value::as_str).map(String::from);
+            Some(dict::Picked { word: get("word")?, compound: get("compound"), before: get("before"), after: get("after") })
+        }
+        _ => None,
+    }
+}
+
+/// What the plugins watch between events: the book open, its page, sleep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Watch {
+    book: Option<usize>,
+    /// (document, page) of the page showing.
+    page: Option<(usize, usize)>,
+    asleep: bool,
+}
+
+/// The app answering plugins while a screen is drawn: questions that need
+/// the card (or change the reader) can't be asked. `next`: the page being
+/// drawn is the next one, ahead.
+struct Drawing<'a, S: Storage> {
+    app: &'a App<S>,
+    next: bool,
+}
+
+impl<S: Storage> Host for Drawing<'_, S> {
+    fn ask(&mut self, what: &str, args: &[Value]) -> Result<Value, String> {
+        self.app.answer(what, args, self.next)
+    }
+}
+
+impl<S: Storage> Host for App<S> {
+    fn ask(&mut self, what: &str, args: &[Value]) -> Result<Value, String> {
+        match what {
+            "document_text" => {
+                let n = args.first().and_then(Value::as_integer).ok_or("which document? (from 1)")?;
+                let Screen::Epub { reader, .. } = underneath(&mut self.screen) else { return Ok(Value::Nil) };
+                Ok(usize::try_from(n).ok().filter(|&n| n >= 1).and_then(|n| reader.document_text(n - 1)).map_or(Value::Nil, Value::from))
+            }
+            "dictionaries" => {
+                let dicts = self.dicts.get_or_insert_with(|| dict::find(&mut self.storage));
+                let mut t = Table::new();
+                for d in dicts.iter() {
+                    t.push(d.name.as_str());
+                }
+                Ok(Value::Table(t))
+            }
+            "look_up" => {
+                let picked = picked_from(args.first()).ok_or("look up what? (a word, or what word_at gave)")?;
+                let dicts = self.dicts.get_or_insert_with(|| dict::find(&mut self.storage));
+                let mut t = Table::new();
+                for e in dict::look_up(dicts, &mut self.storage, &picked) {
+                    let mut x = Table::new();
+                    x.set("dictionary", e.dictionary).set("word", e.word).set("text", e.text);
+                    t.push(x);
+                }
+                Ok(Value::Table(t))
+            }
+            _ => self.answer(what, args, false),
+        }
+    }
+}
+
+impl<S: Storage> App<S> {
+    /// Run `f` on the plugins, with the app answering their questions. Then
+    /// [`obey`](Self::obey) what they asked. `None` if the scripts failed.
+    fn plugins<R>(&mut self, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let mut slot = core::mem::replace(self.ui.get_mut(), Err(String::new()));
+        let out = match &mut slot {
+            Ok(ui) => Some(ui.with_host(self, f)),
+            Err(_) => None,
+        };
+        *self.ui.get_mut() = slot;
+        out
+    }
+
+    /// Run `f` on the plugins while drawing (see [`Drawing`]).
+    fn plugins_drawing<R>(&self, next: bool, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let mut slot = self.ui.try_borrow_mut().ok()?;
+        let ui = slot.as_mut().ok()?;
+        Some(ui.with_host(&mut Drawing { app: self, next }, f))
+    }
+
+    fn plugin_takes(&self, action: &str) -> bool {
+        self.ui.borrow().as_ref().is_ok_and(|ui| ui.takes(action))
+    }
+
+    fn plugin_on(&self, id: &str) -> bool {
+        self.ui.borrow().as_ref().is_ok_and(|ui| ui.plugin(id).is_some_and(|p| p.on()))
+    }
+
+    /// The screens' scripts with the plugins loaded in them.
+    fn with_plugins(&self, ui: Result<Ui, String>) -> Result<Ui, String> {
+        ui.map(|mut ui| {
+            ui.load_plugins(&self.plugin_sources, &self.plugins_off, &self.plugin_saved);
+            ui
+        })
+    }
+
+    /// Do what the plugins asked for: views shown or closed, data to save,
+    /// events for the other plugins. Returns the refresh it needs.
+    fn obey(&mut self, depth: u8) -> Option<RefreshMode> {
+        let commands = match self.ui.get_mut() {
+            Ok(ui) => ui.take_commands(),
+            Err(_) => return None,
+        };
+        let mut refresh = None;
+        for c in commands {
+            let r = match c {
+                Command::Show { plugin, over_page } => self.show_view(plugin, over_page),
+                Command::Close { plugin } => self.close_view(&plugin),
+                Command::Refresh { full, .. } => Some(if full { RefreshMode::Full } else { RefreshMode::Fast }),
+                Command::Save { plugin } => {
+                    self.plugins_unsaved.insert(plugin);
+                    None
+                }
+                // Events sent from events sent from events…: a few levels.
+                Command::Emit { plugin, event, payload } if depth < 4 => {
+                    self.plugins(|ui| ui.hook(&event, &payload, Some(&plugin)));
+                    self.obey(depth + 1)
+                }
+                Command::Emit { .. } => None,
+            };
+            refresh = stronger(refresh, r);
+        }
+        // A view whose plugin has stopped goes away.
+        if let Screen::Plugin { id, .. } = &self.screen
+            && !self.plugin_on(id)
+        {
+            let id = id.clone();
+            refresh = stronger(refresh, self.close_view(&id));
+        }
+        refresh
+    }
+
+    /// Plugin `id`'s view, over the screen showing (in place of its own
+    /// view, if that's showing).
+    fn show_view(&mut self, id: String, over_page: bool) -> Option<RefreshMode> {
+        if let Screen::Plugin { id: showing, over_page: over, .. } = &mut self.screen
+            && *showing == id
+        {
+            *over = over_page;
+            return Some(RefreshMode::Fast);
+        }
+        let back = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
+        self.screen = Screen::Plugin { id, over_page, back: alloc::boxed::Box::new(back) };
+        Some(if over_page { RefreshMode::Fast } else { RefreshMode::Full })
+    }
+
+    /// Back from plugin `id`'s view, if it's showing.
+    fn close_view(&mut self, id: &str) -> Option<RefreshMode> {
+        if !matches!(&self.screen, Screen::Plugin { id: showing, .. } if showing == id) {
+            return None;
+        }
+        let Screen::Plugin { over_page, back, .. } = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 }) else { unreachable!() };
+        self.screen = *back;
+        Some(if over_page { RefreshMode::Fast } else { RefreshMode::Full })
+    }
+
+    /// `action` on plugin `id`'s view, showing: it's told, and does what it
+    /// does. Back closes a view that doesn't take it.
+    fn view_action(&mut self, id: &str, action: Action) -> Option<RefreshMode> {
+        let mut t = Table::new();
+        let name = match action {
+            Action::Next => "next",
+            Action::Prev => "prev",
+            Action::Select => "select",
+            Action::Back => "back",
+            Action::Menu => "menu",
+            Action::Bookmark => "bookmark",
+            Action::Tap { x, y } => {
+                t.set("x", x as Integer).set("y", y as Integer).set("tap", self.tap_action(x, y));
+                "tap"
+            }
+            _ => return None,
+        };
+        t.set("action", name);
+        let took = self.plugins(|ui| ui.view_action(id, t)).unwrap_or(false);
+        let requested = self.obey(0);
+        let requested = match (took, requested) {
+            (_, Some(r)) => Some(r),
+            (true, None) => Some(RefreshMode::Fast),
+            (false, None) if name == "back" => self.close_view(id),
+            (false, None) => None,
+        };
+        requested.map(|m| self.policy.decide(m))
+    }
+
+    /// Plugin `id`'s view, laid out on the screen.
+    fn view_tree(&self, id: &str) -> Option<Node> {
+        let mut tree = self.plugins_drawing(false, |ui| ui.view(id))??;
+        tree.layout(&self.ctx(), Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
+        Some(tree)
+    }
+
+    /// What plugins draw over `screen` ("page" or "sleep_screen"), drawn.
+    fn draw_overlays(&self, fb: &mut Framebuffer, screen: &str, state: &Table, next: bool) {
+        let page = screen == "page";
+        let any = self.ui.try_borrow().is_ok_and(|ui| ui.as_ref().is_ok_and(|ui| ui.plugins().iter().any(|p| p.on() && if page { p.page } else { p.sleep_screen })));
+        if !any {
+            return;
+        }
+        let trees = self.plugins_drawing(next, |ui| ui.overlays(screen, state)).unwrap_or_default();
+        let ctx = self.ctx();
+        for mut t in trees {
+            t.layout(&ctx, Rectangle::new(Point::zero(), Size::new(WIDTH, HEIGHT)));
+            t.draw(fb, &ctx);
+        }
+    }
+
+    /// Write the data of a plugin that asked (one a call). Whether one was.
+    fn save_plugin_data(&mut self) -> bool {
+        let Some(id) = self.plugins_unsaved.pop_first() else { return false };
+        if let Some(data) = self.ui.get_mut().as_mut().ok().and_then(|ui| ui.plugin_data(&id)) {
+            self.storage.write_cache(&plugin_data_key(&id), data.as_bytes());
+            self.plugin_saved.insert(id, data);
+        }
+        true
+    }
+
+    /// What the plugins watch, now.
+    fn watch(&self) -> Watch {
+        let page = match reading_of(&self.screen) {
+            Screen::Epub { reader, .. } => Some(reader.key()),
+            Screen::Reader { page, .. } => Some((0, *page)),
+            _ => None,
+        };
+        Watch { book: reading_book(&self.screen), page, asleep: matches!(self.screen, Screen::Sleep { .. }) }
+    }
+
+    /// Tell the plugins what changed from `before`: going to sleep now
+    /// (before the sleep screen is drawn), the rest when idle.
+    fn notice(&mut self, before: Watch) -> Option<RefreshMode> {
+        let after = self.watch();
+        if after == before {
+            return None;
+        }
+        // Told later, so each says when it happened.
+        let time = self.now.map(|t| t as Integer);
+        if after.book != before.book {
+            if let Some(b) = before.book {
+                let mut t = self.plugin_book(b);
+                t.set("time", time);
+                self.pending.push_back(("book_closed", Value::Table(t)));
+            }
+            if let Some(b) = after.book {
+                let mut t = self.plugin_book(b);
+                t.set("time", time);
+                self.pending.push_back(("book_opened", Value::Table(t)));
+            }
+        } else if after.page != before.page
+            && let (Some(was), Some(_)) = (before.page, after.page)
+        {
+            let mut t = self.position_state(false);
+            t.set("forward", after.page > Some(was)).set("time", time);
+            self.pending.push_back(("page_turned", Value::Table(t)));
+        }
+        if before.asleep && !after.asleep {
+            let mut t = Table::new();
+            t.set("time", time);
+            self.pending.push_back(("wake", Value::Table(t)));
+        }
+        if after.asleep && !before.asleep {
+            let mut t = Table::new();
+            t.set("time", time);
+            self.plugins(|ui| ui.hook("sleep", &Value::Table(t), None));
+            self.obey(0);
+            // Their data first: the reader may be switched off asleep.
+            while self.save_plugin_data() {}
+        }
+        None
+    }
+
+    /// One piece of the plugins' idle work: an event to tell them, a timer
+    /// due, data to write. `None` if there was none.
+    fn plugin_step(&mut self) -> Option<Option<RefreshMode>> {
+        if let Some((event, arg)) = self.pending.pop_front() {
+            self.plugins(|ui| ui.hook(event, &arg, None));
+            return Some(self.obey(0));
+        }
+        if let Some(now) = self.now
+            && self.ui.get_mut().as_mut().is_ok_and(|ui| ui.timer_due(now))
+        {
+            self.plugins(|ui| ui.timers(now));
+            return Some(self.obey(0));
+        }
+        if self.save_plugin_data() {
+            return Some(None);
+        }
+        None
+    }
+
+    /// Whether the plugins have idle work.
+    fn plugins_busy(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.plugins_unsaved.is_empty()
+            || self.now.is_some_and(|now| self.ui.try_borrow_mut().is_ok_and(|mut ui| ui.as_mut().is_ok_and(|ui| ui.timer_due(now))))
+    }
+
+    /// The plugins, as Settings lists them.
+    fn plugin_rows(&self) -> Vec<Table> {
+        let ui = self.ui.borrow();
+        let Ok(ui) = ui.as_ref() else { return Vec::new() };
+        ui.plugins()
+            .iter()
+            .map(|p| {
+                let (state, why) = match &p.state {
+                    PluginState::On => ("on", None),
+                    PluginState::Off => ("off", None),
+                    PluginState::Failed(why) => ("failed", Some(why.as_str())),
+                    PluginState::Unusable(why) => ("unusable", Some(why.as_str())),
+                };
+                let mut t = Table::new();
+                t.set("id", p.id.as_str())
+                    .set("name", p.name.as_str())
+                    .set("version", p.version.as_deref())
+                    .set("builtin", p.builtin)
+                    .set("state", state)
+                    .set("why", why)
+                    .set("has_settings", p.on() && p.hooks.iter().any(|h| h == "settings"));
+                t
+            })
+            .collect()
+    }
+
+    fn plugin_count(&self) -> usize {
+        self.ui.borrow().as_ref().map_or(0, |ui| ui.plugins().len())
+    }
+
+    /// Turn the `i`th plugin on or off (a stopped or unusable one: on,
+    /// loaded afresh), and remember it.
+    fn toggle_plugin(&mut self, i: usize) -> RefreshMode {
+        let Some(src) = self.plugin_sources.get(i).cloned() else { return RefreshMode::Fast };
+        let on = !self.plugin_on(&src.id);
+        if on {
+            self.plugins_off.remove(&src.id);
+        } else {
+            // What it hasn't written yet, first.
+            if self.plugins_unsaved.remove(&src.id) {
+                self.plugins_unsaved.insert(src.id.clone());
+                while self.save_plugin_data() {}
+            }
+            self.plugins_off.insert(src.id.clone());
+        }
+        let off: Vec<&str> = self.plugins_off.iter().map(String::as_str).collect();
+        self.storage.write_cache(PLUGINS_OFF, off.join("\n").as_bytes());
+        let data = self.plugin_saved.get(&src.id).cloned();
+        if let Ok(ui) = self.ui.get_mut() {
+            ui.set_plugin(&src, on, data.as_deref());
+        }
+        self.obey(0);
+        RefreshMode::Fast
+    }
+
+    /// The book menu's items from plugins: (key, label, icon), the key
+    /// `plugin:<id>:<item>`.
+    fn plugin_menu(&self) -> Vec<(String, String, Option<String>)> {
+        let has = self.ui.try_borrow().is_ok_and(|ui| ui.as_ref().is_ok_and(|ui| ui.plugins().iter().any(|p| p.on() && p.menu)));
+        if !has {
+            return Vec::new();
+        }
+        let items = self.plugins_drawing(false, |ui| ui.menu()).unwrap_or_default();
+        items
+            .into_iter()
+            .map(|(id, n, label, icon)| (alloc::format!("plugin:{id}:{n}"), label, icon.filter(|i| ui::icon_named(i).is_some())))
+            .collect()
+    }
+
+    /// Run a plugin's menu item (`plugin:<id>:<item>`), from the book's
+    /// menu: what it shows goes over the menu; showing nothing, back to
+    /// the book.
+    fn plugin_menu_run(&mut self, key: &str) -> RefreshMode {
+        let Some((id, n)) = key.strip_prefix("plugin:").and_then(|k| k.rsplit_once(':')) else { return RefreshMode::Fast };
+        let (id, n) = (String::from(id), n.parse().unwrap_or(0));
+        self.plugins(|ui| ui.menu_run(&id, n));
+        let requested = self.obey(0);
+        if matches!(self.screen, Screen::Menu { .. }) {
+            return stronger(Some(self.resume(None)), requested).unwrap_or(RefreshMode::Full);
+        }
+        requested.unwrap_or(RefreshMode::Fast)
+    }
+
+    /// A book as plugins see it: as the screens do, and its file.
+    fn plugin_book(&self, i: usize) -> Table {
+        let mut t = self.book_state(i);
+        t.set("file", self.books[i].file.as_str());
+        t
+    }
+
+    /// Where the book open is: as the footer has it, and the document.
+    /// `next`: the page after the one showing.
+    fn position_state(&self, next: bool) -> Table {
+        let mut t = Table::new();
+        match reading_of(&self.screen) {
+            Screen::Epub { book, reader } => {
+                let f = if next { reader.next_footer().unwrap_or(reader.footer()) } else { reader.footer() };
+                t = self.footer_state(&self.books[*book], reader, f);
+                t.set("chapter_number", f.chapter.0 as Integer)
+                    .set("chapters", f.chapter.1 as Integer)
+                    .set("document", (if next { reader.next_key().map_or(reader.document(), |k| k.0) } else { reader.document() }) as Integer + 1)
+                    .set("documents", reader.documents() as Integer);
+            }
+            Screen::Reader { book, lines, page, .. } => {
+                let pages = page_count(lines.len(), text_rows(&page_box(&self.settings)));
+                let page = if next { (*page + 1).min(pages - 1) } else { *page };
+                t.set("title", self.books[*book].title.as_str())
+                    .set("page", page as Integer + 1)
+                    .set("pages", pages as Integer)
+                    .set("percent", percent(page, pages) as Integer);
+            }
+            _ => {}
+        }
+        t
+    }
+
+    /// The answer to a plugin's question that doesn't need the card or to
+    /// change anything: those are [`Host::ask`]'s.
+    fn answer(&self, what: &str, args: &[Value], next: bool) -> Result<Value, String> {
+        let reading = reading_of(&self.screen);
+        let ts = Typeset { fonts: &self.fonts, hyph: &self.hyph };
+        let arg = |i: usize| args.get(i).and_then(Value::as_integer);
+        let reading_any = matches!(reading, Screen::Epub { .. } | Screen::Reader { .. });
+        Ok(match what {
+            "book" => reading_book(&self.screen).map_or(Value::Nil, |i| Value::Table(self.plugin_book(i))),
+            "books" => {
+                let mut t = Table::new();
+                for i in 0..self.books.len() {
+                    t.push(self.plugin_book(i));
+                }
+                Value::Table(t)
+            }
+            "position" if reading_any => Value::Table(self.position_state(next)),
+            "page_text" => match reading {
+                Screen::Epub { reader, .. } => reader.page_text(next).map_or(Value::Nil, Value::from),
+                Screen::Reader { body, lines, page, .. } => {
+                    let rows = text_rows(&page_box(&self.settings));
+                    let page = if next { page + 1 } else { *page };
+                    let on_page = lines.iter().skip(page * rows).take(rows);
+                    let mut text = String::new();
+                    for l in on_page {
+                        if !text.is_empty() {
+                            text.push(if l.indent { '\n' } else { ' ' });
+                        }
+                        text.push_str(body.get(l.range.clone()).unwrap_or("").trim());
+                    }
+                    Value::from(text)
+                }
+                _ => Value::Nil,
+            },
+            "page_words" => match reading {
+                Screen::Epub { reader, .. } => {
+                    let mut t = Table::new();
+                    for (word, r) in reader.page_words(next, &ts).unwrap_or_default() {
+                        let mut w = rect_table(r);
+                        w.set("text", word);
+                        t.push(w);
+                    }
+                    Value::Table(t)
+                }
+                _ => Value::Nil,
+            },
+            "word_at" => {
+                let (Some(x), Some(y)) = (arg(0), arg(1)) else { return Err(String::from("where? (x, y)")) };
+                match reading {
+                    Screen::Epub { reader, .. } if !next => match reader.word_at(x as i32, y as i32, &ts) {
+                        Some((p, boxes)) => {
+                            let mut t = Table::new();
+                            let mut b = Table::new();
+                            for r in boxes {
+                                b.push(rect_table(r));
+                            }
+                            t.set("word", p.word).set("compound", p.compound).set("before", p.before).set("after", p.after).set("boxes", b);
+                            Value::Table(t)
+                        }
+                        None => Value::Nil,
+                    },
+                    _ => Value::Nil,
+                }
+            }
+            "chapter_text" => match reading {
+                Screen::Epub { reader, .. } => Value::from(reader.chapter_text()),
+                Screen::Reader { body, .. } => Value::from(body.as_str()),
+                _ => Value::Nil,
+            },
+            "time" => self.now.map_or(Value::Nil, |t| Value::Integer(t as Integer)),
+            "battery" => self.battery.map_or(Value::Nil, |b| Value::Integer(b as Integer)),
+            "position" => Value::Nil,
+            "document_text" | "dictionaries" | "look_up" => return Err(String::from("can't be asked while drawing")),
+            other => return Err(alloc::format!("no such question \"{other}\"")),
+        })
     }
 }
 
@@ -4169,7 +4763,11 @@ mod tests {
         a.screen = Screen::Library { anchor: 0 };
         let a2 = a.go_settings(0);
         assert_eq!(a2, RefreshMode::Full);
-        // Prev from the first setting wraps round to the last control.
+        // Prev from the first setting wraps round to the last plugin (the
+        // dictionary, built in), then the last control.
+        a.handle(Event::Prev);
+        assert!(matches!(a.screen, Screen::Settings { selected: 15, .. }));
+        assert!(find_tap(&a.current_tree().unwrap(), "plugin:0").is_some(), "the plugins page");
         a.handle(Event::Prev);
         assert!(matches!(a.screen, Screen::Settings { selected: 14, .. }));
         let tree = a.current_tree().unwrap();
@@ -4343,6 +4941,14 @@ mod tests {
         panic!("{word} isn't on the page");
     }
 
+    /// The dictionary sheet's text, and the word's marks on the page.
+    fn sheet(a: &App<Mem>) -> (String, Vec<Rectangle>) {
+        assert!(matches!(&a.screen, Screen::Plugin { id, over_page: true, .. } if id == "dictionary"), "no sheet");
+        let tree = a.current_tree().expect("the sheet draws");
+        let marks = tree.children.iter().filter(|c| c.fill == Some(crate::ui::Fill::Invert)).map(|c| c.rect).collect();
+        (screen_text(&tree), marks)
+    }
+
     #[test]
     fn a_long_press_looks_the_word_up() {
         // No dictionaries on the card: the sheet says where they go.
@@ -4350,12 +4956,13 @@ mod tests {
         let start = reader_of(&a).position();
         let (x, y) = word_point(&a, "lines");
         assert_eq!(a.handle(Event::HoldAt { x, y }), Some(RefreshMode::Fast));
-        let Screen::Define { word, pages, boxes, .. } = &a.screen else { panic!("no sheet") };
-        assert_eq!((word.as_str(), pages.len(), boxes.len()), ("lines", 0, 1));
-        let tree = a.screen_tree("define", a.define_state(word, pages, 0, false)).unwrap();
-        assert!(find_tap(&tree, "close").is_some());
+        let (text, marks) = sheet(&a);
+        assert!(text.starts_with("lines\n") && text.contains("No dictionaries yet"), "{text}");
+        assert_eq!(marks.len(), 1);
+        assert!(find_tap(&a.current_tree().unwrap(), "close").is_some());
         a.render(&mut Framebuffer::new());
         a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
         assert_eq!(reader_of(&a).position(), start);
 
         // A dictionary: "lines" is found as "line", and the word is inverted.
@@ -4367,38 +4974,312 @@ mod tests {
         a.render(&mut before);
         let (x, y) = word_point(&a, "lines");
         a.handle(Event::HoldAt { x, y });
-        let Screen::Define { pages, boxes, .. } = &a.screen else { panic!("no sheet") };
-        assert_eq!(pages.len(), 1);
-        assert_eq!((pages[0].word.as_str(), pages[0].dictionary.as_str(), pages[0].text.as_str()), ("line", "English", "A long thin mark."));
-        let b = boxes[0];
+        let (text, marks) = sheet(&a);
+        assert!(text.contains("line\nEnglish\nA long thin mark.\n"), "{text}");
+        assert!(!text.contains(" of "), "one page: no pager");
+        let b = marks[0];
         let mut fb = Framebuffer::new();
         a.render(&mut fb);
         let mid = (b.top_left.x as u32 + b.size.width / 2, b.top_left.y as u32 + 2);
         assert!(!before.is_ink(mid.0, mid.1) && fb.is_ink(mid.0, mid.1), "the word is inverted");
         // Next past the last page closes it, on the same page.
         assert_eq!(a.handle(Event::Next), Some(RefreshMode::Fast));
+        assert!(matches!(a.screen, Screen::Epub { .. }));
         assert_eq!(reader_of(&a).position(), start);
 
-        // A long entry comes in pages.
+        // A long entry comes in pages, all of it, none too long.
         let (x, y) = word_point(&a, "over");
         a.handle(Event::HoldAt { x, y });
-        let Screen::Define { pages, .. } = &a.screen else { panic!("no sheet") };
-        let n = pages.len();
+        let page_of = |a: &App<Mem>| {
+            let (text, _) = sheet(a);
+            let pager = text.lines().find(|l| l.contains(" of ")).map(String::from).unwrap_or_default();
+            let body = text.lines().nth(2).unwrap_or("").to_owned();
+            (pager, body)
+        };
+        let (pager, _) = page_of(&a);
+        let n: usize = pager.rsplit(' ').next().unwrap().parse().unwrap();
         assert!(n >= 3, "{n} pages");
-        assert!(pages.iter().all(|p| p.text.chars().count() <= DEF_CHARS));
-        assert_eq!(pages.iter().map(|p| p.text.len() + 1).sum::<usize>(), long.len(), "all of it");
-        assert!(!pages[0].continued && pages[1].continued);
-        a.handle(Event::Next);
-        tap(&mut a, "next");
-        assert!(matches!(a.screen, Screen::Define { index: 2, .. }));
+        let mut words = 0;
+        for i in 1..=n {
+            let (pager, body) = page_of(&a);
+            assert_eq!(pager, format!("{i} of {n}"));
+            assert!(body.chars().count() <= 421, "{} chars", body.chars().count());
+            assert_eq!(body.starts_with('…'), i > 1, "later pages go on");
+            words += body.split_whitespace().count();
+            if i < n {
+                a.handle(Event::Next);
+            }
+        }
+        assert_eq!(words, 240, "all of it");
         tap(&mut a, "prev");
         a.handle(Event::Prev);
-        assert!(matches!(a.screen, Screen::Define { index: 0, .. }));
+        assert_eq!(page_of(&a).0, format!("{} of {n}", n - 2));
         tap(&mut a, "close");
+        assert!(matches!(a.screen, Screen::Epub { .. }));
         assert_eq!(reader_of(&a).position(), start);
         // Off the text, nothing happens.
         assert_eq!(a.handle(Event::HoldAt { x: 240, y: 795 }), None);
         assert!(matches!(a.screen, Screen::Epub { .. }));
+    }
+
+    /// A book open, with these plugins on the card: (id, plugin.lua).
+    fn reading_with(plugins: &[(&str, &str)]) -> App<Mem> {
+        let mut files = vec![("c.epub".to_owned(), epub_with_chapters())];
+        files.extend(plugins.iter().map(|(id, src)| (format!("plugins/{id}/plugin.lua"), src.as_bytes().to_vec())));
+        let mut a = App::new(mem(files), fonts());
+        open_book(&mut a, 0);
+        a.handle(Event::Power);
+        settle(&mut a);
+        a
+    }
+
+    fn settle(a: &mut App<Mem>) {
+        while a.busy() {
+            a.tick();
+        }
+    }
+
+    fn plugin_state(a: &App<Mem>, id: &str) -> PluginState {
+        a.ui.borrow().as_ref().unwrap().plugin(id).map(|p| p.state.clone()).expect("listed")
+    }
+
+    const PROBE: &str = r#"
+        local P = { name = "Probe", version = "0.1", api = 1, every = 60 }
+        data.turns = data.turns or 0
+        function P.on_book_opened(b) data.opened = b.title end
+        function P.on_book_closed(b) data.closed = b.title end
+        function P.on_page_turned(p)
+          data.turns = data.turns + 1
+          data.page, data.forward = p.page or -p.percent, p.forward
+          data.text = inkfall.page_text():sub(1, 20)
+          inkfall.save()
+        end
+        function P.on_sleep() data.slept = true; inkfall.save() end
+        function P.on_timer() data.ticks = (data.ticks or 0) + 1 end
+        function P.on_hello(x) data.hello = x.from end
+        P.menu = { { label = "Probe", icon = "compass", run = function()
+          inkfall.show{
+            draw = function() return column{ text{ "Probe view" }, row{ tap = "x", height = 50, text{ "tap me" } } } end,
+            handle = function(a)
+              data.handled = a.action .. ":" .. tostring(a.tap)
+              if a.tap == "x" then inkfall.close() end
+              return true
+            end,
+          }
+        end } }
+        function P.page(p)
+          return column{ space{ grow = 1 }, row{ height = 90, fill = "ink", text{ "probe", size = 16 } } }
+        end
+        return P
+    "#;
+
+    const HELLO: &str = r#"
+        return { api = 1, on_book_opened = function() inkfall.emit("hello", { from = "hello" }) end }
+    "#;
+
+    fn probe_data(a: &App<Mem>) -> String {
+        String::from_utf8(a.storage.1.borrow().get("plugin.probe").cloned().unwrap_or_default()).unwrap()
+    }
+
+    #[test]
+    fn plugins_from_the_card_hear_events_keep_data_and_add_to_the_book() {
+        let mut a = reading_with(&[("probe", PROBE), ("hello", HELLO)]);
+        assert_eq!(plugin_state(&a, "probe"), PluginState::On);
+        // Opening the book was heard (when idle), and the other plugin's event.
+        a.handle(Event::Next);
+        assert!(a.busy(), "the turn waits for idle time");
+        settle(&mut a);
+        let d = probe_data(&a);
+        assert!(d.contains(r#"["turns"]=1"#) && d.contains(r#"["opened"]="#) && d.contains(r#"["hello"]="hello""#), "{d}");
+        assert!(d.contains(r#"["forward"]=true"#) && d.contains(r#"["text"]="#), "{d}");
+        a.handle(Event::Prev);
+        settle(&mut a);
+        assert!(probe_data(&a).contains(r#"["forward"]=false"#));
+
+        // The page has what it draws: the bottom inked.
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        assert!(fb.is_ink(5, HEIGHT - 5), "drawn on the page");
+        // Drawn ahead too: the next page comes with it.
+        let mut spare = Framebuffer::new();
+        assert!(a.draw_ahead(&mut spare));
+        assert!(spare.is_ink(5, HEIGHT - 5));
+
+        // Its menu item, before Text settings, opens its view over the menu.
+        a.handle(Event::Power);
+        let Screen::Menu { reading, .. } = &a.screen else { panic!("no menu") };
+        let items: Vec<String> = a.menu_entries(reading).into_iter().map(|e| e.0).collect();
+        let at = items.iter().position(|i| i == "plugin:probe:1").expect("listed");
+        assert_eq!(items[at + 1], "settings");
+        let tree = a.current_tree().unwrap();
+        assert!(screen_text(&tree).contains("Probe\n"));
+        tap(&mut a, "item:plugin:probe:1");
+        assert!(matches!(&a.screen, Screen::Plugin { id, over_page: false, .. } if id == "probe"));
+        assert!(screen_text(&a.current_tree().unwrap()).contains("Probe view"));
+        a.handle(Event::Next);
+        tap(&mut a, "x");
+        assert!(matches!(a.screen, Screen::Menu { .. }), "closed, back to the menu");
+        // Back on a view it doesn't take closes it.
+        a.handle(Event::Home);
+
+        // A timer, once due.
+        settle(&mut a);
+        a.set_time(1_000);
+        assert!(!a.busy());
+        a.set_time(62_000);
+        assert!(a.busy());
+        settle(&mut a);
+        // Sleep is heard at once, and the data written before sleeping.
+        a.handle(Event::Sleep);
+        let d = probe_data(&a);
+        assert!(d.contains(r#"["slept"]=true"#) && d.contains(r#"["ticks"]=1"#) && d.contains(r#"["handled"]="tap:x""#), "{d}");
+
+        // The data comes back with the plugin after a restart.
+        let a = restart(a);
+        let a = {
+            let mut a = a;
+            settle(&mut a);
+            a
+        };
+        let probe = a.ui.borrow_mut().as_mut().unwrap().plugin_data("probe").unwrap();
+        assert!(probe.contains(r#"["turns"]=2"#), "{probe}");
+    }
+
+    #[test]
+    fn the_example_plugins_on_the_card_work() {
+        let words = include_str!("../../../sdcard/plugins/words/plugin.lua");
+        let stats = include_str!("../../../sdcard/plugins/stats/plugin.lua");
+        let quote = include_str!("../../../sdcard/plugins/quote/plugin.lua");
+        let mut a = reading_with(&[("words", words), ("stats", stats), ("quote", quote)]);
+        for id in ["words", "stats", "quote"] {
+            assert_eq!(plugin_state(&a, id), PluginState::On, "{id}");
+        }
+        a.storage.0.extend(crate::dict::tests::stardict("dictionaries/en/en", "English", &[("line", "A long thin mark.")], "m", Some(500)));
+        a.set_time(10_000);
+        a.handle(Event::Next);
+        a.set_time(70_000);
+        a.handle(Event::Next);
+        settle(&mut a);
+
+        // Word list: a word looked up is listed; tapped, its sheet again.
+        a.handle(Event::Prev);
+        a.handle(Event::Prev);
+        settle(&mut a);
+        let (x, y) = word_point(&a, "lines");
+        a.handle(Event::HoldAt { x, y });
+        a.handle(Event::Home);
+        settle(&mut a);
+        a.handle(Event::Power);
+        tap(&mut a, "item:plugin:words:1");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("Looked-up words") && text.contains("line\nA long thin mark."), "{text}");
+        tap(&mut a, "word:1");
+        assert!(matches!(&a.screen, Screen::Plugin { id, back, .. } if id == "dictionary" && matches!(&**back, Screen::Plugin { id, .. } if id == "words")));
+        a.render(&mut Framebuffer::new());
+        a.handle(Event::Home);
+        assert!(matches!(&a.screen, Screen::Plugin { id, .. } if id == "words"));
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Menu { .. }));
+
+        // Statistics: two pages and a minute read.
+        tap(&mut a, "item:plugin:stats:1");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("Pages read\n2\n") && text.contains("Time reading\n1 min\n"), "{text}");
+        a.handle(Event::Home);
+        a.handle(Event::Home);
+        // Its own settings, from Settings: this sitting on the page.
+        let mut plain = Framebuffer::new();
+        a.render(&mut plain);
+        a.handle(Event::Power);
+        tap(&mut a, "item:settings");
+        tap(&mut a, "section:plugins");
+        tap(&mut a, "plugin_settings:stats");
+        tap(&mut a, "toggle");
+        a.handle(Event::Home);
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        assert!((0..30).any(|y| (0..WIDTH).any(|x| fb.is_ink(x, y) && !plain.is_ink(x, y))), "the sitting at the top");
+
+        // Sleep: a sentence from the page over the sleep screen.
+        a.set_time(123_000);
+        a.handle(Event::Sleep);
+        let mut asleep = Framebuffer::new();
+        a.render(&mut asleep);
+        let state = a.sleep_state(Some(0));
+        let trees = a.plugins_drawing(false, |ui| ui.overlays("sleep_screen", &state)).unwrap();
+        assert_eq!(trees.len(), 1);
+        let text = screen_text(&trees[0]);
+        assert!(text.contains("— Chapters"), "{text}");
+        a.handle(Event::Power);
+        settle(&mut a);
+        let trees = a.plugins_drawing(false, |ui| ui.overlays("sleep_screen", &state)).unwrap();
+        assert!(trees.is_empty(), "gone on waking");
+        for id in ["words", "stats", "quote", "dictionary"] {
+            assert_eq!(plugin_state(&a, id), PluginState::On, "{id}");
+        }
+    }
+
+    #[test]
+    fn broken_and_greedy_plugins_are_stopped_and_reading_goes_on() {
+        let broken = "return { api = 1, on_page_turned = function( end }";
+        let erring = r#"return { api = 1, on_page_turned = function() error("boom") end }"#;
+        let greedy = "return { api = 1, page = function() while true do end end }";
+        let sly = "return { api = 1, on_page_turned = function() for i = 1, 10 do pcall(function() while true do end end) end end }";
+        let hog = r#"return { api = 1, on_book_opened = function() local t = {} for i = 1, 1e7 do t[i] = ("x"):rep(200) .. i end end }"#;
+        let nosy = "return { api = 1, page = function() return inkfall.look_up('x') end }";
+        let bad_tree = "return { api = 1, page = function() return { type = 'blob' } end }";
+        let old = "return { name = 'Old', api = 0 }";
+        let mut a = reading_with(&[("broken", broken), ("erring", erring), ("greedy", greedy), ("sly", sly), ("hog", hog), ("nosy", nosy), ("bad_tree", bad_tree), ("old", old)]);
+        let mut fb = Framebuffer::new();
+        a.render(&mut fb);
+        let start = reader_of(&a).position();
+        a.handle(Event::Next);
+        settle(&mut a);
+        assert_ne!(reader_of(&a).position(), start, "reading goes on");
+        let failed = |a: &App<Mem>, id: &str| match plugin_state(a, id) {
+            PluginState::Failed(why) => why,
+            other => panic!("{id}: {other:?}"),
+        };
+        assert!(failed(&a, "broken").contains("plugin.lua:1"), "{}", failed(&a, "broken"));
+        assert!(failed(&a, "erring").contains("boom"));
+        assert_eq!(failed(&a, "greedy"), "It ran too long and was stopped.");
+        assert_eq!(failed(&a, "sly"), "It ran too long and was stopped.");
+        assert_eq!(failed(&a, "hog"), "It used too much memory and was stopped.");
+        assert!(failed(&a, "nosy").contains("can't be asked while drawing"), "{}", failed(&a, "nosy"));
+        assert!(failed(&a, "bad_tree").contains("unknown node type"));
+        assert!(matches!(plugin_state(&a, "old"), PluginState::Unusable(_)));
+        assert_eq!(plugin_state(&a, "dictionary"), PluginState::On);
+        assert!(a.ui_memory() < script::MEMORY / 2, "the hog's memory is back: {} KB", a.ui_memory() / 1024);
+        // The dictionary still works.
+        let faces = Typeset { fonts: &a.fonts, hyph: &a.hyph };
+        let (_, r) = reader_of(&a).page_words(false, &faces).unwrap().into_iter().next().unwrap();
+        let (x, y) = ((r.top_left.x + 2) as u16, (r.top_left.y + 4) as u16);
+        a.handle(Event::HoldAt { x, y });
+        assert!(matches!(&a.screen, Screen::Plugin { id, .. } if id == "dictionary"));
+        a.handle(Event::Home);
+
+        // Settings lists them, and why; a tap starts one again, or turns it off.
+        a.handle(Event::Power);
+        tap(&mut a, "item:settings");
+        tap(&mut a, "section:plugins");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("Dictionary\n") && text.contains("boom") && text.contains("Written for plugin API 0"), "{text}");
+        let i = a.plugin_sources.iter().position(|p| p.id == "erring").unwrap();
+        tap(&mut a, &format!("plugin:{i}"));
+        assert_eq!(plugin_state(&a, "erring"), PluginState::On);
+        tap(&mut a, &format!("plugin:{i}"));
+        assert_eq!(plugin_state(&a, "erring"), PluginState::Off);
+        let d = a.plugin_sources.iter().position(|p| p.id == "dictionary").unwrap();
+        tap(&mut a, &format!("plugin:{d}"));
+        // Kept off after a restart; no dictionary, no lookups.
+        let mut a = restart(a);
+        assert_eq!(plugin_state(&a, "erring"), PluginState::Off);
+        assert_eq!(plugin_state(&a, "dictionary"), PluginState::Off);
+        open_book(&mut a, 0);
+        a.handle(Event::Power);
+        assert_eq!(a.handle(Event::HoldAt { x, y }), None);
     }
 
     #[test]

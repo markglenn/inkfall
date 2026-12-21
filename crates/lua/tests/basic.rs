@@ -154,6 +154,28 @@ fn memory_limit_is_a_catchable_error() {
 }
 
 #[test]
+fn instruction_limit_stops_endless_loops_even_under_pcall() {
+    let mut lua = lua();
+    lua.set_instruction_limit(Some(100_000));
+    let e = lua.exec("while true do end", "spin").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Budget);
+
+    // Catching it doesn't help: everything after fails too.
+    lua.set_instruction_limit(Some(100_000));
+    let e = lua.exec("for i = 1, 3 do pcall(function() while true do end end) end done = true", "sly").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Budget);
+    assert_eq!(lua.global("done"), Value::Nil);
+
+    // Lifted, or set again, code runs.
+    lua.set_instruction_limit(None);
+    lua.exec("n = 0 for i = 1, 1e6 do n = n + 1 end", "t").unwrap();
+    lua.set_instruction_limit(Some(1_000));
+    lua.exec("m = 1 + 1", "t").unwrap();
+    assert_eq!(lua.global("m"), Value::Integer(2));
+    lua.set_instruction_limit(None);
+}
+
+#[test]
 fn only_source_text_loads() {
     let mut lua = lua();
     lua.exec(

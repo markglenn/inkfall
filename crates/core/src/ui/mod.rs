@@ -16,6 +16,11 @@
 //!   centred on its ink (ascent and descent), not its line box.
 //! - Centring rounds like `center - size / 2` everywhere.
 //!
+//! - A node with `at = {x, y, w, h}` is out of the flow: it takes no room
+//!   in its parent and is placed at that rectangle of the screen (marks
+//!   over words on a page, say). It is drawn in its place among its
+//!   siblings, so earlier siblings are under it and later ones over it.
+//!
 //! Text is one line, ellipsized to fit, unless `wrap` is set; wrapped text
 //! stops at `max_lines` (a number, or `"fit"` for as many as fit) and ends
 //! the last line with " …" when there is more.
@@ -102,6 +107,9 @@ pub enum Fill {
     Paper,
     /// 50% checkerboard: the 1-bit stand-in for a light tone.
     Gray,
+    /// What's drawn under it, ink and paper swapped (a word marked on the
+    /// page).
+    Invert,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +189,8 @@ pub struct Node {
     pub radius: u32,
     /// What a tap on this node means, for the app to act on.
     pub tap: Option<String>,
+    /// Out of the flow, at this rectangle of the screen.
+    pub at: Option<Rectangle>,
     pub children: Vec<Node>,
     /// Where layout put it.
     pub rect: Rectangle,
@@ -202,6 +212,7 @@ impl Node {
             border: 0,
             radius: 0,
             tap: None,
+            at: None,
             children: Vec::new(),
             rect: Rectangle::zero(),
         }
@@ -260,7 +271,7 @@ fn kind_name(k: &Kind) -> &'static str {
 }
 
 const COMMON: &[&str] =
-    &["type", "width", "height", "grow", "pad", "gap", "align", "self_align", "justify", "fill", "border", "radius", "tap"];
+    &["type", "width", "height", "grow", "pad", "gap", "align", "self_align", "justify", "fill", "border", "radius", "tap", "at"];
 
 impl Node {
     /// Builds a tree from what a UI script returned. Errors name the node
@@ -290,32 +301,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
         "text" => Kind::Text(text_from(t)?),
         "icon" => {
             let name = t.index(1).and_then(Value::as_str).ok_or("icon needs a name")?;
-            let icon = match name {
-                "back" => Icon::Back,
-                "bookmark" => Icon::Bookmark,
-                "book" => Icon::Book,
-                "compass" => Icon::Compass,
-                "folder" => Icon::Folder,
-                "settings" => Icon::Settings,
-                "contents" => Icon::Contents,
-                "text" => Icon::Text,
-                "info" => Icon::Info,
-                "library" => Icon::Library,
-                "image" => Icon::Image,
-                "hash" => Icon::Hash,
-                "bookmark_add" => Icon::BookmarkAdd,
-                "bookmark_remove" => Icon::BookmarkRemove,
-                "bookmarks" => Icon::Bookmarks,
-                "delete" => Icon::Delete,
-                "sun" => Icon::Sun,
-                "sun_dim" => Icon::SunDim,
-                "flame" => Icon::Flame,
-                "refresh" => Icon::Refresh,
-                "moon" => Icon::Moon,
-                "light" => Icon::Light,
-                "light_off" => Icon::LightOff,
-                _ => return Err(format!("unknown icon \"{name}\"")),
-            };
+            let icon = icon_named(name).ok_or_else(|| format!("unknown icon \"{name}\""))?;
             Kind::Icon {
                 icon,
                 size: opt_int(t, "size")?.unwrap_or(24).clamp(1, 255) as u16,
@@ -398,7 +384,19 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
         Some("ink") => Some(Fill::Ink),
         Some("paper") => Some(Fill::Paper),
         Some("gray") => Some(Fill::Gray),
-        Some(o) => return Err(format!("fill \"{o}\": use ink, paper or gray")),
+        Some("invert") => Some(Fill::Invert),
+        Some(o) => return Err(format!("fill \"{o}\": use ink, paper, gray or invert")),
+    };
+    n.at = match t.get("at") {
+        None | Some(Value::Nil) => None,
+        Some(Value::Table(r)) => {
+            let get = |k: &str, i| r.get(k).or_else(|| r.index(i)).map(|v| int(v, "at")).transpose();
+            match (get("x", 1)?, get("y", 2)?, get("w", 3)?, get("h", 4)?) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some(Rectangle::new(Point::new(x, y), Size::new(w.max(0) as u32, h.max(0) as u32))),
+                _ => return Err(String::from("at needs {x, y, w, h}")),
+            }
+        }
+        Some(v) => return Err(format!("at must be {{x, y, w, h}}, got {}", describe(v))),
     };
     n.border = opt_int(t, "border")?.unwrap_or(0).max(0) as u32;
     n.radius = opt_int(t, "radius")?.unwrap_or(0).max(0) as u32;
@@ -419,6 +417,36 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
     }
     path.pop();
     Ok(n)
+}
+
+/// The icon a script names (`icon{"book"}`).
+pub fn icon_named(name: &str) -> Option<Icon> {
+    Some(match name {
+        "back" => Icon::Back,
+        "bookmark" => Icon::Bookmark,
+        "book" => Icon::Book,
+        "compass" => Icon::Compass,
+        "folder" => Icon::Folder,
+        "settings" => Icon::Settings,
+        "contents" => Icon::Contents,
+        "text" => Icon::Text,
+        "info" => Icon::Info,
+        "library" => Icon::Library,
+        "image" => Icon::Image,
+        "hash" => Icon::Hash,
+        "bookmark_add" => Icon::BookmarkAdd,
+        "bookmark_remove" => Icon::BookmarkRemove,
+        "bookmarks" => Icon::Bookmarks,
+        "delete" => Icon::Delete,
+        "sun" => Icon::Sun,
+        "sun_dim" => Icon::SunDim,
+        "flame" => Icon::Flame,
+        "refresh" => Icon::Refresh,
+        "moon" => Icon::Moon,
+        "light" => Icon::Light,
+        "light_off" => Icon::LightOff,
+        _ => return None,
+    })
 }
 
 fn text_from(t: &Table) -> Result<Text, String> {
@@ -583,7 +611,7 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
         Kind::Column | Kind::Row => {
             let row = n.kind == Kind::Row;
             let (mut main, mut cross) = (0, 0);
-            for (i, c) in n.children.iter().enumerate() {
+            for (i, c) in n.children.iter().filter(|c| c.at.is_none()).enumerate() {
                 let (cw, ch) = child_size(c, ctx, inner, row);
                 let (m, x) = if row { (cw, ch) } else { (ch, cw) };
                 main += m + if i > 0 { n.gap } else { 0 };
@@ -647,6 +675,12 @@ fn place(n: &mut Node, ctx: &Ctx<'_>, rect: Rectangle) {
     if !matches!(n.kind, Kind::Column | Kind::Row) {
         return;
     }
+    // Out of the flow: where they say.
+    for c in n.children.iter_mut() {
+        if let Some(r) = c.at {
+            c.layout(ctx, r);
+        }
+    }
     let row = n.kind == Kind::Row;
     let (x0, y0) = (rect.top_left.x + n.pad.left, rect.top_left.y + n.pad.top);
     let cw = rect.size.width as i32 - n.pad.left - n.pad.right;
@@ -654,16 +688,17 @@ fn place(n: &mut Node, ctx: &Ctx<'_>, rect: Rectangle) {
     let (main_len, cross_len) = if row { (cw, ch) } else { (ch, cw) };
 
     // Sizes along the axis, then the room left for growing children.
-    let sizes: Vec<(i32, i32)> = n.children.iter().map(|c| child_size(c, ctx, cw, row)).collect();
+    let flow = n.children.iter().filter(|c| c.at.is_none()).count();
+    let sizes: Vec<(i32, i32)> = n.children.iter().filter(|c| c.at.is_none()).map(|c| child_size(c, ctx, cw, row)).collect();
     let mut mains: Vec<i32> = sizes.iter().map(|&(w, h)| if row { w } else { h }).collect();
-    let gaps = n.gap * (n.children.len() as i32 - 1).max(0);
+    let gaps = n.gap * (flow as i32 - 1).max(0);
     let left = main_len - mains.iter().sum::<i32>() - gaps;
-    let total_grow: i32 = n.children.iter().map(|c| c.grow).sum();
+    let total_grow: i32 = n.children.iter().filter(|c| c.at.is_none()).map(|c| c.grow).sum();
     let (mut pos, mut between) = (0, n.gap);
     if total_grow > 0 && left > 0 {
         let mut given = 0;
-        let last = n.children.iter().rposition(|c| c.grow > 0).unwrap_or(0);
-        for (i, c) in n.children.iter().enumerate() {
+        let last = n.children.iter().filter(|c| c.at.is_none()).enumerate().filter(|(_, c)| c.grow > 0).last().map_or(0, |(i, _)| i);
+        for (i, c) in n.children.iter().filter(|c| c.at.is_none()).enumerate() {
             if c.grow > 0 {
                 let share = if i == last { left - given } else { left * c.grow / total_grow };
                 mains[i] += share;
@@ -678,14 +713,14 @@ fn place(n: &mut Node, ctx: &Ctx<'_>, rect: Rectangle) {
             Justify::Start => {}
             Justify::Center => pos = main_len / 2 - used / 2,
             Justify::End => pos = left,
-            Justify::Between if n.children.len() > 1 && left > 0 => {
-                between = n.gap + left / (n.children.len() as i32 - 1);
+            Justify::Between if flow > 1 && left > 0 => {
+                between = n.gap + left / (flow as i32 - 1);
             }
             Justify::Between => {}
         }
     }
 
-    for (i, c) in n.children.iter_mut().enumerate() {
+    for (i, c) in n.children.iter_mut().filter(|c| c.at.is_none()).enumerate() {
         let main = mains[i];
         let natural_cross = if row { sizes[i].1 } else { sizes[i].0 };
         let fixed_cross = if row { c.height } else { c.width };
@@ -726,6 +761,7 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
     let corners = Size::new(n.radius, n.radius);
     match n.fill {
         Some(Fill::Gray) => gray_fill(fb, r),
+        Some(Fill::Invert) => fb.invert(r),
         Some(f) => {
             let c = if f == Fill::Ink { INK } else { PAPER };
             let _ = RoundedRectangle::with_equal_corners(r, corners).into_styled(PrimitiveStyle::with_fill(c)).draw(fb);

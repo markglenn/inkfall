@@ -434,6 +434,8 @@ fn main() -> ExitCode {
             let _ = panel.present(frames.shown(), RefreshMode::Fast);
         }
         // Idle: background work in small slices, so input stays responsive.
+        // The clock first: plugins' timers count on it.
+        app.set_time(now());
         let t = Instant::now();
         if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
             let _ = panel.present(frames.shown(), mode);
