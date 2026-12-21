@@ -57,7 +57,9 @@ pub fn run(qemu: &[String], bw_only: bool, sd: PathBuf, script: Option<Script>) 
     };
     let mut qemu_cmd = Command::new(program);
     // SAFETY: prctl only, between fork and exec. If this window dies without
-    // stopping QEMU (killed, crashed), the kernel stops QEMU too.
+    // stopping QEMU (killed, crashed), the kernel stops QEMU too. Linux only:
+    // elsewhere QEMU is stopped when the window closes, not when it is killed.
+    #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::process::CommandExt;
         qemu_cmd.pre_exec(|| {
