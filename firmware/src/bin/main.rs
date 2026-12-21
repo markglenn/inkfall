@@ -76,7 +76,7 @@ async fn main(spawner: Spawner) -> ! {
     let _ = spawner;
 
     #[cfg(feature = "qemu")]
-    firmware::qemu::run(peripherals.UART1).await;
+    firmware::qemu::run(peripherals.UART0, peripherals.UART1).await;
 
     #[cfg(not(feature = "qemu"))]
     loop {

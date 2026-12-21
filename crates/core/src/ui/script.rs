@@ -503,6 +503,13 @@ impl Ui {
         due
     }
 
+    /// When the next plugin's timer is due (ms), if any runs. One not set
+    /// going yet (see [`timer_due`](Self::timer_due)) is due at once: it is
+    /// then.
+    pub fn next_timer(&self) -> Option<u64> {
+        self.plugins.iter().filter(|p| p.on() && p.every.is_some()).map(|p| p.due.unwrap_or(0)).min()
+    }
+
     /// `on_timer()` for each plugin whose timer is due at `now` (ms).
     pub fn timers(&mut self, now: u64) {
         let ids: Vec<String> = self.plugins.iter().filter(|p| p.on() && p.every.is_some() && p.due.is_some_and(|d| now >= d)).map(|p| p.id.clone()).collect();

@@ -18,7 +18,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use embassy_time::{Duration, Instant};
-use esp_hal::Blocking;
+use esp_hal::Async;
 use esp_hal::peripherals::UART1;
 use esp_hal::uart::{Config, Uart};
 use inkfall_core::display::{Framebuffer, RefreshMode};
@@ -33,7 +33,7 @@ const BAUD: u32 = 5_000_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Port {
-    uart: Uart<'static, Blocking>,
+    uart: Uart<'static, Async>,
     /// The header of the next message from the window (an event, or a
     /// reply's), as far as it has arrived.
     head: [u8; EVENT_LEN],
@@ -52,7 +52,7 @@ impl Port {
     /// FIFO changes it).
     pub fn new(uart1: UART1<'static>) -> Self {
         let config = Config::default().with_baudrate(BAUD);
-        let uart = Uart::new(uart1, config).expect("UART1 at the link's baud rate");
+        let uart = Uart::new(uart1, config).expect("UART1 at the link's baud rate").into_async();
         Self { uart, head: [0; EVENT_LEN], got: 0, pending: VecDeque::new() }
     }
 
@@ -84,6 +84,17 @@ impl Port {
             }
         }
         None
+    }
+
+    /// Sleep until something arrives from the window (or did while waiting
+    /// for a reply): then [`Self::poll`]. Nothing is lost if this is dropped.
+    pub async fn wait(&mut self) {
+        // A header is taken once whole, so there's always room in `head`.
+        if self.pending.is_empty()
+            && let Ok(n) = self.uart.read_async(&mut self.head[self.got..]).await
+        {
+            self.got += n;
+        }
     }
 
     fn write_all(&mut self, mut data: &[u8]) {

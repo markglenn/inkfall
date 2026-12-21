@@ -18,12 +18,13 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
+use embassy_futures::select::select3;
 use embassy_time::{Duration, Instant, Timer};
 use inkfall_core::app::{App, Fonts};
 use inkfall_core::display::{Framebuffer, RefreshMode};
 use inkfall_core::link::RemoteCard;
 use inkfall_core::storage::Storage;
-use inkfall_core::runner::Frames;
+use inkfall_core::runner::{Frames, Wait};
 use log::{info, warn};
 
 use link::Port;
@@ -31,7 +32,8 @@ use link::Port;
 /// The card: the window's folder.
 type Card = RemoteCard<Port>;
 
-pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
+#[allow(clippy::await_holding_refcell_ref, reason = "the port's other user, the card, is only used by this task, never while it waits")]
+pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::peripherals::UART1<'static>) -> ! {
     paint_stack();
     let port = Rc::new(RefCell::new(Port::new(uart1)));
     // Lua's print, as is (it arrives in pieces: text, tabs, the newline).
@@ -70,8 +72,10 @@ pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
     port.borrow_mut().send_frame(frames.shown(), RefreshMode::Full, app.frontlight());
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
-    let mut keys = keys::Keys::new();
+    let mut keys = keys::Keys::new(uart0);
     let mut converting: Option<(String, Instant)> = None;
+    // Since the last event: how often the loop slept, to notice polling.
+    let (mut sleeps, mut since) = (0u32, Instant::now());
     loop {
         // Log each typeface's conversion: start, and time taken.
         let now = app.font_progress().map(|(name, _)| String::from(name));
@@ -87,6 +91,8 @@ pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
         }
         let ev = port.borrow_mut().poll();
         if let Some(ev) = ev.or_else(|| keys.poll()) {
+            info!("qemu: slept {sleeps} times in {} ms since the last event", since.elapsed().as_millis());
+            (sleeps, since) = (0, Instant::now());
             app.set_time(Instant::now().as_millis());
             let t = Instant::now();
             let Some(mode) = app.handle(ev) else {
@@ -122,9 +128,23 @@ pub async fn run(uart1: esp_hal::peripherals::UART1<'static>) -> ! {
                 info!("qemu: background work done");
                 heap_stats();
             }
-            if !app.busy() {
-                Timer::after(Duration::from_millis(20)).await;
-            }
+            // Nothing left: sleep until the window or the console sends
+            // something, or the app's next timer. The UARTs' interrupts
+            // stand in for the device's buttons and touch. (Holds are timed
+            // in the window.)
+            let timer = match frames.wait(&app, None) {
+                Wait::No => continue,
+                Wait::Until(ms) => Some(Instant::from_millis(ms)),
+                Wait::Forever => None,
+            };
+            let timer = async {
+                match timer {
+                    Some(at) => Timer::at(at).await,
+                    None => core::future::pending().await,
+                }
+            };
+            sleeps += 1;
+            select3(port.borrow_mut().wait(), keys.wait(), timer).await;
         }
     }
 }

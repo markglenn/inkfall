@@ -2,6 +2,10 @@
 //! count on its second core.
 
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::host::DirStorage;
 
@@ -14,8 +18,9 @@ pub struct ThreadCounting {
 }
 
 impl ThreadCounting {
-    /// Start the thread, counting books in card folder `sd`.
-    pub fn spawn(sd: PathBuf) -> Self {
+    /// Start the thread, counting books in card folder `sd`. It sets `wake`
+    /// when a result is ready, as the second core will signal the first.
+    pub fn spawn(sd: PathBuf, wake: Arc<AtomicBool>) -> Self {
         use std::sync::mpsc::{TryRecvError, channel};
         use std::time::{Duration, Instant};
         let (to, inbox) = channel();
@@ -42,9 +47,11 @@ impl ThreadCounting {
                     // In slices, so a cancel or pause is heard soon.
                     let t = Instant::now();
                     if let Some(done) = worker.step(&mut || t.elapsed() >= Duration::from_millis(20))
-                        && outbox.send(done).is_err()
                     {
-                        return;
+                        if outbox.send(done).is_err() {
+                            return;
+                        }
+                        wake.store(true, Ordering::Release);
                     }
                 }
             })

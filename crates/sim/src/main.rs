@@ -34,6 +34,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -285,8 +289,9 @@ fn main() -> ExitCode {
     // In a window, pages are counted on a thread of their own, as the
     // device counts on its second core. Headless, here, between steps, so
     // screenshots don't depend on timing.
+    let counted = Arc::new(AtomicBool::new(false));
     if !headless {
-        app.set_count_service(Box::new(ThreadCounting::spawn(sd)));
+        app.set_count_service(Box::new(ThreadCounting::spawn(sd, counted.clone())));
     }
     // Typefaces dropped on the card as TTF/OTF: made in the background with
     // the FreeType the device runs, so the files come out the same.
@@ -379,7 +384,11 @@ fn main() -> ExitCode {
     // Idle costs next to nothing: the window is redrawn only when the
     // picture changed (and once a second, in case the desktop lost it), the
     // screens file is looked at twice a second, and between events the loop
-    // sleeps, as the device will (it waits on its buttons instead).
+    // sleeps. SDL has to be asked for its events, so that is every 30 ms;
+    // the app itself is left alone until what would wake the device: input,
+    // a worker's result, the web server, or the time `Frames::wait` gave.
+    // So a wake-up forgotten there shows here too.
+    let mut woken = true;
     let mut shown_at = Instant::now();
     let mut checked_ui = Instant::now();
     // Keys and the mouse as the device's buttons and touch.
@@ -393,6 +402,7 @@ fn main() -> ExitCode {
             shown_at = Instant::now();
         }
         let events: Vec<_> = window.events().collect();
+        woken |= counted.swap(false, Ordering::Acquire);
         for e in events {
             let raw = match e {
                 SimulatorEvent::Quit
@@ -405,6 +415,7 @@ fn main() -> ExitCode {
                     Some(Key::Event(ev)) => {
                         app.set_time(now());
                         step(&mut app, &mut frames, &mut panel, ev);
+                        woken = true;
                         None
                     }
                     None => None,
@@ -430,12 +441,14 @@ fn main() -> ExitCode {
             if let Some(ev) = raw.and_then(|r| gestures.feed(r, now())) {
                 app.set_time(now());
                 step(&mut app, &mut frames, &mut panel, ev);
+                woken = true;
             }
         }
         // A hold whose time is up, still pressed.
         if let Some(ev) = gestures.poll(now()) {
             app.set_time(now());
             step(&mut app, &mut frames, &mut panel, ev);
+            woken = true;
         }
         // Hot reload: a saved screens file redraws the screen.
         if let Some(p) = &ui_path
@@ -448,21 +461,27 @@ fn main() -> ExitCode {
             ui_stamp = load_ui(&mut app, p);
             frames.render(&app);
             let _ = panel.present(frames.shown(), RefreshMode::Fast);
+            woken = true;
         }
         // Idle: background work in small slices, so input stays responsive.
         // The clock first: plugins' timers count on it.
-        app.set_time(now());
-        let t = Instant::now();
-        if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
-            let _ = panel.present(frames.shown(), mode);
+        if woken || frames.wait(&app, None).left(now()) == Some(0) {
+            woken = false;
+            app.set_time(now());
+            let t = Instant::now();
+            if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
+                let _ = panel.present(frames.shown(), mode);
+            }
         }
-        // Wake for the next window event check, or sooner for a hold.
-        let wait = if app.busy() { 0 } else { gestures.deadline().map_or(30, |d| d.saturating_sub(now()).min(30)) };
+        // Until the next look at the window, or sooner for a hold or a timer.
+        let wait = frames.wait(&app, gestures.deadline()).left(now()).map_or(30, |ms| ms.min(30));
         let wait = Duration::from_millis(wait);
         match &web {
             // What the web server asks meanwhile, as much as fits a slice.
             Some(w) => {
-                if let Some(mode) = w.answer(&mut app, wait, Duration::from_millis(30)) {
+                let (asked, refresh) = w.answer(&mut app, wait, Duration::from_millis(30));
+                woken |= asked;
+                if let Some(mode) = refresh {
                     frames.render(&app);
                     let _ = panel.present(frames.shown(), mode);
                 }

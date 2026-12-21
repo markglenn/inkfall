@@ -5,30 +5,48 @@
 //! releases, so holds are their own keys: P holds Power (sleep), H holds
 //! Home.
 
+use esp_hal::Async;
+use esp_hal::peripherals::UART0;
+use esp_hal::uart::{Config, UartRx};
 use inkfall_core::input::{Button, Event};
 
-/// UART0, which QEMU connects to its stdio.
-const UART0: usize = 0x6000_0000;
-const FIFO: usize = UART0;
-const STATUS: usize = UART0 + 0x1C;
-
 pub struct Keys {
+    /// UART0's receiving half, which QEMU connects to its stdio. The logger
+    /// writes to the other half without a driver.
+    uart: UartRx<'static, Async>,
+    /// A byte [`Self::wait`] woke for.
+    next: Option<u8>,
     /// Bytes of an escape sequence seen so far.
     escape: u8,
 }
 
 impl Keys {
-    pub fn new() -> Self {
-        Self { escape: 0 }
+    pub fn new(uart0: UART0<'static>) -> Self {
+        let uart = UartRx::new(uart0, Config::default()).expect("UART0 at its usual settings").into_async();
+        Self { uart, next: None, escape: 0 }
     }
 
     pub fn poll(&mut self) -> Option<Event> {
-        while let Some(b) = read_byte() {
+        while let Some(b) = self.next.take().or_else(|| self.read_byte()) {
             if let Some(ev) = self.feed(b) {
                 return Some(ev);
             }
         }
         None
+    }
+
+    /// Sleep until a key arrives: then [`Self::poll`]. Nothing is lost if
+    /// this is dropped.
+    pub async fn wait(&mut self) {
+        let mut b = [0];
+        if self.next.is_none() && matches!(self.uart.read_async(&mut b).await, Ok(1)) {
+            self.next = Some(b[0]);
+        }
+    }
+
+    fn read_byte(&mut self) -> Option<u8> {
+        let mut b = [0];
+        matches!(self.uart.read_buffered(&mut b), Ok(1)).then_some(b[0])
     }
 
     fn feed(&mut self, b: u8) -> Option<Event> {
@@ -55,14 +73,5 @@ impl Keys {
     fn end(&mut self, ev: Event) -> Option<Event> {
         self.escape = 0;
         Some(ev)
-    }
-}
-
-fn read_byte() -> Option<u8> {
-    // SAFETY: UART0's status and FIFO registers; reading the FIFO pops a byte.
-    // Logging only writes to the TX side.
-    unsafe {
-        let count = core::ptr::read_volatile(STATUS as *const u32) & 0x3FF;
-        (count > 0).then(|| core::ptr::read_volatile(FIFO as *const u32) as u8)
     }
 }

@@ -1060,6 +1060,17 @@ impl<S: Storage> App<S> {
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.wants_look_ahead())
     }
 
+    /// When the app next has something to do by itself (a plugin's timer),
+    /// on [`set_time`](Self::set_time)'s clock: with nothing else to do,
+    /// the runner may sleep until then, or until input. None on the sleep
+    /// screen: timers don't wake a sleeping reader.
+    pub fn deadline(&self) -> Option<u64> {
+        if matches!(self.screen, Screen::Sleep { .. }) {
+            return None;
+        }
+        self.ui.borrow().as_ref().ok()?.next_timer()
+    }
+
     /// Draw the screen the next page turn will show into `spare`, while the
     /// panel is busy with this one. Returns false if there's nothing to draw
     /// (not reading, already drawn, or the next page isn't laid out yet).
@@ -5156,10 +5167,11 @@ pub(crate) mod tests {
         // Back on a view it doesn't take closes it.
         a.handle(Event::Home);
 
-        // A timer, once due.
+        // A timer, once due; the runner is told when to wake for it.
         settle(&mut a);
         a.set_time(1_000);
         assert!(!a.busy());
+        assert_eq!(a.deadline(), Some(61_000));
         a.set_time(62_000);
         assert!(a.busy());
         settle(&mut a);
@@ -5177,6 +5189,46 @@ pub(crate) mod tests {
         };
         let probe = a.ui.borrow_mut().as_mut().unwrap().plugin_data("probe").unwrap();
         assert!(probe.contains(r#"["turns"]=2"#), "{probe}");
+    }
+
+    /// Idle until the runner may sleep; how long it may.
+    fn idle_out(a: &mut App<Mem>, frames: &mut crate::runner::Frames) -> crate::runner::Wait {
+        for _ in 0..100_000 {
+            frames.idle(a, || false);
+            let wait = frames.wait(a, None);
+            if wait != crate::runner::Wait::No {
+                return wait;
+            }
+        }
+        panic!("never settled");
+    }
+
+    #[test]
+    fn a_runner_sleeps_until_the_next_timer_with_the_next_page_drawn() {
+        use crate::runner::{Frames, Wait};
+        let frames = || Frames::new(Box::new(Framebuffer::new()), Box::new(Framebuffer::new()));
+        // No timers: until something wakes it, and only once all is done.
+        let mut a = reading_with(&[]);
+        let mut f = frames();
+        a.set_time(1_000);
+        assert_eq!(f.wait(&a, None), Wait::No, "not before the first idle");
+        assert_eq!(idle_out(&mut a, &mut f), Wait::Forever);
+        assert_eq!(f.wait(&a, Some(1_600)), Wait::Until(1_600), "a hold");
+        assert!(a.handle(Event::Next).is_some());
+        assert!(f.update(&mut a), "drawn ahead before sleeping");
+
+        // A plugin's timer: until it's due, then again a minute on.
+        let mut a = reading_with(&[("probe", PROBE)]);
+        let mut f = frames();
+        a.set_time(1_000);
+        assert_eq!(idle_out(&mut a, &mut f), Wait::Until(61_000));
+        assert_eq!(f.wait(&a, Some(1_600)), Wait::Until(1_600), "whichever is first");
+        a.set_time(61_000);
+        assert_eq!(f.wait(&a, None), Wait::No, "due");
+        assert_eq!(idle_out(&mut a, &mut f), Wait::Until(121_000));
+        // Asleep, timers don't wake it.
+        assert!(a.handle(Event::Sleep).is_some());
+        assert_eq!(idle_out(&mut a, &mut f), Wait::Forever);
     }
 
     #[test]

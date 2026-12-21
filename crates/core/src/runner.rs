@@ -11,9 +11,11 @@
 //!
 //! ```text
 //! loop {
-//!     wait for input, or until gestures.deadline(), or not at all if app.busy()
+//!     wait for input or a worker's result, at most as long as
+//!         frames.wait(&app, gestures.deadline()) says
 //!     for each raw input: if let Some(ev) = gestures.feed(raw, now) { show(ev) }
 //!     if let Some(ev) = gestures.poll(now) { show(ev) }
+//!     app.set_time(now)
 //!     if let Some(mode) = frames.idle(&mut app, out_of_time) { present(frames.shown(), mode) }
 //! }
 //! show(ev): app.set_time(now); if let Some(mode) = app.handle(ev) {
@@ -163,17 +165,42 @@ fn far(x0: u16, y0: u16, x1: u16, y1: u16) -> bool {
     x0.abs_diff(x1).max(y0.abs_diff(y1)) >= SWIPE_MIN
 }
 
+/// How long a runner may sleep: see [`Frames::wait`]. Input, and results
+/// from work done elsewhere, wake it in any case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Not at all: there's work to do.
+    No,
+    /// Until this time, on the clock given to [`App::set_time`].
+    Until(u64),
+    /// Until something wakes it.
+    Forever,
+}
+
+impl Wait {
+    /// The milliseconds left at `now`; `None` is forever.
+    pub fn left(self, now: u64) -> Option<u64> {
+        match self {
+            Wait::No => Some(0),
+            Wait::Until(t) => Some(t.saturating_sub(now)),
+            Wait::Forever => None,
+        }
+    }
+}
+
 /// The frame on screen and a spare, where the next page is drawn ahead
 /// while the panel refreshes. The runner allocates both (on the device, in
 /// PSRAM) and presents [`Self::shown`] on its panel.
 pub struct Frames {
     shown: Box<Framebuffer>,
     spare: Box<Framebuffer>,
+    /// The last [`Self::idle`] found nothing left to do.
+    settled: bool,
 }
 
 impl Frames {
     pub fn new(shown: Box<Framebuffer>, spare: Box<Framebuffer>) -> Self {
-        Self { shown, spare }
+        Self { shown, spare, settled: false }
     }
 
     /// The frame to present.
@@ -213,9 +240,10 @@ impl Frames {
     /// Idle time: the app's background work in slices until `out_of_time`
     /// says stop, or, with none, the next page drawn ahead. Returns a
     /// refresh to present when the work changed the screen (already drawn
-    /// in [`Self::shown`]). When `app.busy()` is still true afterwards, call
-    /// again soon, after checking for input; else wait for input.
+    /// in [`Self::shown`]). Call it after every wake-up and event, then ask
+    /// [`Self::wait`] how long to sleep.
     pub fn idle<S: Storage>(&mut self, app: &mut App<S>, mut out_of_time: impl FnMut() -> bool) -> Option<RefreshMode> {
+        self.settled = false;
         // Page counts from another core or thread, if it counts there.
         if let Some(mode) = app.collect() {
             app.render(&mut self.shown);
@@ -223,6 +251,7 @@ impl Frames {
         }
         if !app.busy() {
             app.draw_ahead(&mut self.spare);
+            self.settled = true;
             return None;
         }
         while app.busy() && !out_of_time() {
@@ -231,7 +260,20 @@ impl Frames {
                 return Some(mode);
             }
         }
-        None
+        None // not settled: the next page is drawn ahead next time
+    }
+
+    /// How long the runner may sleep after [`Self::idle`]: not at all while
+    /// there's work left, else until the app's next timer or `hold`
+    /// ([`Gestures::deadline`]), whichever is first.
+    pub fn wait<S: Storage>(&self, app: &App<S>, hold: Option<u64>) -> Wait {
+        if !self.settled || app.busy() {
+            return Wait::No;
+        }
+        match (app.deadline(), hold) {
+            (Some(a), Some(b)) => Wait::Until(a.min(b)),
+            (a, b) => a.or(b).map_or(Wait::Forever, Wait::Until),
+        }
     }
 }
 

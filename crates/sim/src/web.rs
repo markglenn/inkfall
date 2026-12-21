@@ -83,11 +83,13 @@ impl Web {
     }
 
     /// Wait up to `wait` for the server to ask something, then answer for
-    /// about `time` as long as it keeps asking. Returns the refresh to
+    /// about `time` as long as it keeps asking. Returns whether it
+    /// asked anything (the app may have work since), and the refresh to
     /// perform, if the screen changed.
-    pub fn answer<S: Storage>(&self, app: &mut App<S>, wait: Duration, time: Duration) -> Option<RefreshMode> {
+    pub fn answer<S: Storage>(&self, app: &mut App<S>, wait: Duration, time: Duration) -> (bool, Option<RefreshMode>) {
         let mut refresh = None;
         let mut next = self.asked.recv_timeout(wait).ok();
+        let asked = next.is_some();
         let start = Instant::now();
         while let Some((ask, to)) = next {
             let (answer, r) = inkfall_web::answer(app, ask);
@@ -100,7 +102,7 @@ impl Web {
             // An upload's next piece is a moment behind.
             next = (start.elapsed() < time).then(|| self.asked.recv_timeout(Duration::from_millis(1)).ok()).flatten();
         }
-        refresh
+        (asked, refresh)
     }
 }
 

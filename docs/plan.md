@@ -572,7 +572,8 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
     footnotes, corners), swipes (page turns, the quick menu pulled down
     from the top edge and pushed back up) and long touches (Look up,
     Bookmark), the long touch firing while the finger is still down. The
-    loop wakes at `Gestures::deadline()` (an embassy timer) to send it.
+    loop wakes at `Gestures::deadline()` (given to `Frames::wait`; an
+    embassy timer) to send it.
     Check the GT911's report rate is enough for moves to cancel holds.
   - Frames: `runner::Frames` as in the simulator and QEMU, with
     `after_present` running while the panel's BUSY line is high, so the
@@ -601,16 +602,22 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
 - The device build links `inkfall-core` and Lua like the QEMU one (newlib,
   `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
 - Concurrency (see below): the background worker on core 1.
-- An event loop that waits, never polls: button and touch interrupts
-  (`Input::wait_for_*`, the GT911's INT line) and timers are awaited with
-  embassy, so the CPU only wakes for input, for background work the app
-  says it has (`App::busy`), or for a timer (battery, idle sleep). The QEMU
-  loop polls today (serial keys and a 20 ms timer, ~50 wake-ups a second
-  when idle; it reads UART0's registers directly because the logger shares
-  the UART): move it to the same shape (UART RX interrupt, or a longer idle
-  timer if QEMU's UART raises none) so it stays a model of the device loop.
-  The simulator already idles near zero (window redrawn only on change: 0.3%
-  of a core, from 13%).
+- An event loop that waits, never polls (done in QEMU and the simulator,
+  2026-12-21; the device's drivers left). After each idle call,
+  `runner::Frames::wait` says how long the runner may sleep: not at all
+  (work left, or the next page not drawn ahead yet), until a time (a
+  plugin's timer from `App::deadline`, or a hold from
+  `Gestures::deadline`), or until something wakes it.
+  - QEMU's loop awaits its two UARTs' receive interrupts and that time with
+    embassy (`select3`), in place of a 20 ms timer (~50 wake-ups a second).
+    Measured: one wake-up in 11 s on the sleep screen. It logs how often it
+    slept since the last event, so polling creeping back in shows.
+  - The simulator still asks SDL for events every 30 ms (it has no other
+    way), but leaves the app alone until something that would wake the
+    device does, so a wake-up forgotten there shows on the PC too.
+  - Left for the device: await the button and touch interrupts
+    (`Input::wait_for_*`, the GT911's INT line) and the panel's BUSY line
+    in the same place, and add the battery and idle sleep timers.
 - Measure on the device: page draw, layout, refresh times (step 4's numbers
   are the simulator's and QEMU's).
 
@@ -749,7 +756,10 @@ competing with page turns on core 0. Moving it to core 1 is the plan in
 - Left for step 8: start core 1 (embassy on the app core) running a
   `Worker`, with a `Storage` that asks core 0's card task over a channel
   (the shape of `link::RemoteCard`), and wake core 0's loop when a result
-  comes (an embassy `Signal`, not polling). QEMU still counts in-process.
+  comes (an embassy `Signal`, one more thing for its loop to await; the
+  simulator's thread sets a flag for the same purpose). QEMU still counts
+  in-process. Not all of this needs the device: QEMU has both cores, so the
+  worker, its channels and the card's sharing can be built and checked there.
 
 #### 11e. Background work in small pieces (done)
 Every piece of background work was a whole document: parsed, its images
@@ -1305,6 +1315,20 @@ Memory for the BLE stack in internal SRAM is the open question.
 
 ## Decisions
 
+- **One way to run async work: embassy** (2026-12-21). On the device, one
+  executor per core: core 0 for what mostly waits (app, input, panel, web
+  server), core 1 for one worker doing heavy jobs one at a time, with
+  `embassy-sync` channels between them carrying owned messages. Tasks sleep
+  until an event; nothing polls. Not tokio (it needs an OS and `std`), and
+  no work-stealing or general `spawn`: placement is fixed, so background
+  work can't hold up a page turn. Embassy runs on a PC too, so the
+  simulator should move to the same tasks, a thread standing in for each
+  core; tokio stays only as its web server's sockets, or goes if picoserve
+  sits easily on something else. Order: the event-driven loop (done), page
+  counting on core 1 with the card shared between cores, typeface
+  conversion there (first check newlib's single `REENT` in
+  `firmware/src/libc.rs`: FreeType and Lua would run at once), then sleep
+  and measured current on the device (step 10).
 - **The web interface is Svelte 5** (2026-12-21; step 15), in TypeScript,
   built by Vite: it will grow past uploads into settings and third-party
   services, mostly forms, and Svelte has scoped CSS, state and form bindings
@@ -1396,6 +1420,8 @@ hardware yet (QEMU doesn't model timing).
   - Cut allocations in the layout path: the heap lock gets contended when both
     cores allocate.
   - Let core 1 idle (sleep) when it has no work, to save power.
+  - One place decides on light sleep: only with both cores, the panel and
+    the card idle.
 - **Design consequence:** the layout cache (step 2) is a job that runs
   elsewhere and reports progress, not something the UI waits for.
 
