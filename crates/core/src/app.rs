@@ -1237,6 +1237,18 @@ impl<S: Storage> App<S> {
         self.counted(i, (*counter).finish())
     }
 
+    /// Have counting elsewhere pause while an event is handled and its screen
+    /// drawn: the cores share the heap's lock, the card and PSRAM, and the
+    /// reader is waiting. [`collect`](Self::collect), when idle, lets it go on.
+    fn hush_count(&mut self) {
+        if let Counting::Away { service, asked: Some(_), paused } = &mut self.counting
+            && !*paused
+        {
+            *paused = true;
+            service.send(ToWorker::Pause(true));
+        }
+    }
+
     /// Take what counting elsewhere has finished, and tell it to pause while
     /// the heap is short. Returns a refresh if what's on screen changed.
     /// Nothing to do when counting runs here.
@@ -1435,6 +1447,7 @@ impl<S: Storage> App<S> {
 
     /// Apply an event. Returns the refresh to perform, or `None` if nothing changed.
     pub fn handle(&mut self, ev: Event) -> Option<RefreshMode> {
+        self.hush_count();
         let before = self.watch();
         let refresh = self.apply(ev);
         self.load_detail_cover();
@@ -5906,36 +5919,63 @@ pub(crate) mod tests {
         assert_eq!(a.pages["m.epub"], fresh, "counted with the new page shape");
     }
 
-    /// The worker needs nothing of the app's: started on a thread of its
-    /// own, as the simulator does (and the device will, on its other core).
+    /// The worker needs nothing of the app's: on a thread of its own (the
+    /// second core, on the device), over a [`CountLine`].
     #[test]
     fn a_worker_runs_on_another_thread() {
-        let books = vec![("m.epub".to_owned(), long_book())];
-        let app = App::new(stamped(books.clone()), fonts());
+        use crate::count::{CountLine, Worker};
+        let books = vec![("m.epub".to_owned(), long_book()), ("n.epub".to_owned(), epub_with_chapters())];
+        let line: &'static CountLine = alloc::boxed::Box::leak(alloc::boxed::Box::new(CountLine::new()));
         let card = Card::with(&books);
-        let (to, inbox) = std::sync::mpsc::channel::<ToWorker>();
-        let (outbox, from) = std::sync::mpsc::channel::<Counted>();
-        let t = std::thread::spawn(move || {
-            let mut w = crate::count::Worker::with_fonts(card, fonts());
-            w.handle(inbox.recv().unwrap());
-            while w.busy() {
-                if let Some(c) = w.step(&mut || false) {
-                    outbox.send(c).unwrap();
-                }
+        std::thread::spawn(move || embassy_futures::block_on(line.work(&mut Worker::with_fonts(card, fonts()))));
+
+        let mut a = App::new(stamped(books.clone()), fonts());
+        a.set_count_service(alloc::boxed::Box::new(line));
+        a.tick(); // asked for the first
+        assert!(a.counting_book().is_some());
+        // Withdrawn and asked again, with another page shape, whatever the
+        // worker has got to; and paused a while.
+        let mut service = line;
+        service.send(ToWorker::Pause(true));
+        a.settings.step(Setting::FontSize, 1);
+        assert!(a.use_layout());
+        a.tick();
+        service.send(ToWorker::Pause(false));
+        let start = std::time::Instant::now();
+        while a.busy() || a.counting_book().is_some() {
+            a.tick();
+            if a.counting_book().is_some() {
+                embassy_futures::block_on(line.ready()); // sleeps, not polls
             }
-        });
-        let mut app = app;
-        to.send(ToWorker::Count(app.count_request(0))).unwrap();
-        let c = from.recv().unwrap();
-        t.join().unwrap();
+            a.collect();
+            assert!(start.elapsed().as_secs() < 60, "counting never ends");
+        }
+
         let mut here = App::new(stamped(books), fonts());
+        here.settings = a.settings;
+        assert!(here.use_layout());
         while here.busy() {
             here.tick();
         }
-        let mut counts = c.counts.expect("counted");
-        assert_eq!(counts.starts.len(), counts.total(), "every page's start");
-        counts.starts.clear(); // the app keeps them for the open book only
-        assert_eq!(counts, here.pages["m.epub"]);
+        assert_eq!(a.pages, here.pages);
+    }
+
+    /// Counting elsewhere stands aside for an event, until idle again.
+    #[test]
+    fn a_worker_pauses_while_an_event_is_handled() {
+        let books = vec![("m.epub".to_owned(), long_book())];
+        let mut a = App::new(stamped(books.clone()), fonts());
+        let sent = alloc::rc::Rc::new(RefCell::new(Vec::new()));
+        let worker = crate::count::Worker::with_fonts(Card::with(&books), fonts());
+        a.set_count_service(alloc::boxed::Box::new(Inline { worker, sent: sent.clone() }));
+        a.handle(Event::Next);
+        assert!(sent.borrow().is_empty(), "nothing being counted");
+        a.tick(); // asked for m.epub
+        a.handle(Event::Next);
+        a.handle(Event::Prev);
+        assert_eq!(sent.borrow()[1..], [ToWorker::Pause(true)], "once");
+        a.collect();
+        assert_eq!(sent.borrow()[2..], [ToWorker::Pause(false)]);
     }
 
     /// Background work in the smallest slices (always out of time) ends

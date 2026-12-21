@@ -4,11 +4,17 @@
 //! the app's fonts), or hands it to another thread or core ([`Worker`]),
 //! which owns everything counting needs (its own card access, fonts and
 //! hyphenator) and talks to the app only in messages: [`ToWorker`] in,
-//! [`Counted`] out. Nothing is shared, so on the device it can run on the
-//! second core while the first turns pages; the simulator runs it on a
-//! thread of its own.
+//! [`Counted`] out, over a [`CountLine`]. Nothing else is shared, so the
+//! firmware runs it on the second core while the first turns pages, and the
+//! simulator on a thread of its own.
 
 use alloc::{boxed::Box, string::String};
+use core::cell::RefCell;
+
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    signal::Signal,
+};
 
 use inkfall_epub::{Book, Source};
 
@@ -64,6 +70,100 @@ pub struct Counted {
 pub trait CountService {
     fn send(&mut self, msg: ToWorker);
     fn poll(&mut self) -> Option<Counted>;
+}
+
+/// A [`CountService`] between two threads or cores: a `static` that the app
+/// sends through and a [`Worker`] serves ([`work`](Self::work)) on the
+/// other. Both sides sleep until told something.
+///
+/// Nothing queues, so nothing overflows: a request or cancel replaces one
+/// not yet taken, as it would when taken, and so does a result (one left
+/// there is for a request since withdrawn).
+pub struct CountLine {
+    mail: Mutex<CriticalSectionRawMutex, RefCell<Mail>>,
+    /// There's mail.
+    told: Signal<CriticalSectionRawMutex, ()>,
+    result: Signal<CriticalSectionRawMutex, Counted>,
+    /// There's a result: wakes the app's loop, which takes it when idle.
+    ready: Signal<CriticalSectionRawMutex, ()>,
+}
+
+/// What the worker has yet to be told.
+struct Mail {
+    /// The book to count, or none (`Some(None)`: a cancel).
+    count: Option<Option<CountRequest>>,
+    pause: Option<bool>,
+}
+
+impl Mail {
+    const NONE: Self = Self { count: None, pause: None };
+}
+
+impl CountLine {
+    #[allow(clippy::new_without_default, reason = "made in a static")]
+    pub const fn new() -> Self {
+        Self { mail: Mutex::new(RefCell::new(Mail::NONE)), told: Signal::new(), result: Signal::new(), ready: Signal::new() }
+    }
+
+    /// Sleep until a result is ready. Then [`App::collect`] (the runner's
+    /// idle) takes it.
+    ///
+    /// [`App::collect`]: crate::app::App::collect
+    pub async fn ready(&self) {
+        self.ready.wait().await;
+    }
+
+    /// Has a result come since last asked? For a runner that can't await
+    /// [`ready`](Self::ready).
+    pub fn take_ready(&self) -> bool {
+        self.ready.try_take().is_some()
+    }
+
+    /// Be the worker: count what's asked for, sleep in between, forever.
+    /// Counting stops for new mail within a small piece, so there are no
+    /// time slices.
+    pub async fn work<S: Storage>(&self, worker: &mut Worker<S>) {
+        loop {
+            if !worker.busy() {
+                self.told.wait().await;
+            }
+            // Before the mail: what's sent after is told again.
+            self.told.reset();
+            let mail = self.mail.lock(|m| m.replace(Mail::NONE));
+            if let Some(p) = mail.pause {
+                worker.handle(ToWorker::Pause(p));
+            }
+            match mail.count {
+                Some(Some(req)) => worker.handle(ToWorker::Count(req)),
+                Some(None) => worker.handle(ToWorker::Cancel),
+                None => {}
+            }
+            if let Some(done) = worker.step(&mut || self.told.signaled()) {
+                self.result.signal(done);
+                self.ready.signal(());
+            }
+            // Whatever else runs on this core.
+            embassy_futures::yield_now().await;
+        }
+    }
+}
+
+impl CountService for &CountLine {
+    fn send(&mut self, msg: ToWorker) {
+        self.mail.lock(|m| {
+            let mut m = m.borrow_mut();
+            match msg {
+                ToWorker::Count(req) => m.count = Some(Some(req)),
+                ToWorker::Cancel => m.count = Some(None),
+                ToWorker::Pause(p) => m.pause = Some(p),
+            }
+        });
+        self.told.signal(());
+    }
+
+    fn poll(&mut self) -> Option<Counted> {
+        self.result.try_take()
+    }
 }
 
 /// Fonts plus the hyphenator: everything book typesetting needs.

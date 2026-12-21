@@ -583,7 +583,8 @@ fn kern_pairs(r: &mut Reader, n: usize, unit: i16) -> Result<Vec<(u32, u32, i16)
 static CLOCK: AtomicU32 = AtomicU32::new(0);
 
 fn now() -> u32 {
-    // Load and store, not `fetch_add`: fonts are used from one core at a time.
+    // Load and store, not `fetch_add`: if both cores ask at once they may get
+    // the same time, and `trim` then picks either size first.
     let t = CLOCK.load(Ordering::Relaxed).wrapping_add(1);
     CLOCK.store(t, Ordering::Relaxed);
     t

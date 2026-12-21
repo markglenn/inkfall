@@ -9,6 +9,9 @@ embedded-graphics.workspace = true
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 inkfall-epub = { path = "../epub" }
 lua-nostd = { path = "../lua" }
+# Messages to a worker on another thread or core; no executor comes with them.
+embassy-futures = "0.1.2"
+embassy-sync = "0.8"
 # f32 math (trig, sqrt) for the SVG rasterizer.
 libm = "0.2"
 # Streaming inflate for PNGs decoded a row at a time.
@@ -19,4 +22,5 @@ zune-jpeg = { version = "=0.5.16-rc3", default-features = false }
 zune-png = { version = "0.5", default-features = false }
 
 [dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
 png = "0.18"

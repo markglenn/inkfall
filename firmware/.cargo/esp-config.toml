@@ -1,3 +1,9 @@
 # Keep user/runtime configuration values in this file.
 [env]
 ESP_LOG="info"
+# The heap: both cores wait for its lock, so allocating takes bounded time
+# (TLSF), not a search of the free list (LLFF, the default). It costs a few
+# KB of internal RAM for each region: ours are internal RAM and PSRAM.
+ESP_ALLOC_CONFIG_HEAP_ALGORITHM="TLSF"
+ESP_ALLOC_CONFIG_TLSF_MAX_ALLOCATION="8388608"
+ESP_ALLOC_CONFIG_MAX_REGIONS="2"

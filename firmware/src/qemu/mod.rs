@@ -11,15 +11,15 @@
 //! Timings are logged, but QEMU is not cycle-accurate: they show the order of
 //! magnitude, not the device's speed.
 
+mod core1;
 mod keys;
 mod link;
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::RefCell;
-use embassy_futures::select::select3;
+use embassy_futures::select::select4;
 use embassy_time::{Duration, Instant, Timer};
+use esp_hal::peripherals::{CPU_CTRL, FROM_CPU_INTR2, UART0, UART1};
 use inkfall_core::app::{App, Fonts};
 use inkfall_core::display::{Framebuffer, RefreshMode};
 use inkfall_core::link::RemoteCard;
@@ -27,15 +27,10 @@ use inkfall_core::storage::Storage;
 use inkfall_core::runner::{Frames, Wait};
 use log::{info, warn};
 
-use link::Port;
 
-/// The card: the window's folder.
-type Card = RemoteCard<Port>;
-
-#[allow(clippy::await_holding_refcell_ref, reason = "the port's other user, the card, is only used by this task, never while it waits")]
-pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::peripherals::UART1<'static>) -> ! {
+pub async fn run(uart0: UART0<'static>, uart1: UART1<'static>, interrupt: FROM_CPU_INTR2<'static>, cpu: CPU_CTRL<'static>) -> ! {
     paint_stack();
-    let port = Rc::new(RefCell::new(Port::new(uart1)));
+    link::start(uart1, interrupt);
     // Lua's print, as is (it arrives in pieces: text, tabs, the newline).
     inkfall_core::lua::set_output(|_, bytes| esp_println::print!("{}", String::from_utf8_lossy(bytes)));
 
@@ -49,19 +44,22 @@ pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::pe
     // headers are read here; a size's metrics are copied to RAM when it is
     // first measured, its glyph images when it is first drawn.
     let t = Instant::now();
-    let fonts = match Fonts::load(&mut Card::new(port.clone())) {
+    let fonts = match Fonts::load(&mut RemoteCard::new(link::Card::new())) {
         Ok(f) => f,
         Err(e) => halt(&e),
     };
     info!("qemu: fonts parsed in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();
-    let mut card = Card::new(port.clone());
+    let mut card = RemoteCard::new(link::Card::new());
     info!("qemu: the card is the window's folder: {} books", card.list_books().len());
     let mut app = App::new(card, fonts);
     app.set_battery(80);
     // Typefaces on the card as TTF/OTF, converted in the background.
     app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
+    // Pages are counted on the other core.
+    core1::start(cpu);
+    app.set_count_service(Box::new(core1::Counting::default()));
     info!("qemu: app ready in {} ms (screens' Lua state {} KB)", t.elapsed().as_millis(), app.ui_memory() / 1024);
     heap_stats();
 
@@ -69,7 +67,7 @@ pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::pe
     let t = Instant::now();
     frames.render(&app);
     info!("qemu: library rendered in {} ms", t.elapsed().as_millis());
-    port.borrow_mut().send_frame(frames.shown(), RefreshMode::Full, app.frontlight());
+    link::send_frame(frames.shown(), RefreshMode::Full, app.frontlight());
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new(uart0);
@@ -89,21 +87,24 @@ pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::pe
                 converting = Some((name, Instant::now()));
             }
         }
-        let ev = port.borrow_mut().poll();
+        let ev = link::EVENTS.try_receive().ok();
         if let Some(ev) = ev.or_else(|| keys.poll()) {
             info!("qemu: slept {sleeps} times in {} ms since the last event", since.elapsed().as_millis());
             (sleeps, since) = (0, Instant::now());
             app.set_time(Instant::now().as_millis());
+            link::card_use(); // from here on
             let t = Instant::now();
             let Some(mode) = app.handle(ev) else {
                 info!("{ev:?}: nothing to redraw");
                 continue;
             };
             let handled = t.elapsed().as_millis();
+            let (calls, waited, card) = link::card_use();
+            info!("qemu: {calls} card requests in {card} ms, {waited} ms of it waiting for core 1's");
             let t = Instant::now();
             let how = if frames.update(&mut app) { "drawn ahead" } else { "rendered" };
             let drawn = t.elapsed().as_millis();
-            port.borrow_mut().send_frame(frames.shown(), mode, app.frontlight());
+            link::send_frame(frames.shown(), mode, app.frontlight());
             let t = Instant::now();
             let ahead = frames.after_present(&mut app, || t.elapsed() >= Duration::from_millis(300));
             info!(
@@ -122,14 +123,15 @@ pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::pe
             let busy = app.busy();
             let t = Instant::now();
             if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
-                port.borrow_mut().send_frame(frames.shown(), mode, app.frontlight());
+                link::send_frame(frames.shown(), mode, app.frontlight());
             }
             if busy && !app.busy() {
                 info!("qemu: background work done");
                 heap_stats();
             }
             // Nothing left: sleep until the window or the console sends
-            // something, or the app's next timer. The UARTs' interrupts
+            // something, the other core has counted a book, or the app's
+            // next timer. The UARTs' interrupts
             // stand in for the device's buttons and touch. (Holds are timed
             // in the window.)
             let timer = match frames.wait(&app, None) {
@@ -144,7 +146,7 @@ pub async fn run(uart0: esp_hal::peripherals::UART0<'static>, uart1: esp_hal::pe
                 }
             };
             sleeps += 1;
-            select3(port.borrow_mut().wait(), keys.wait(), timer).await;
+            select4(link::EVENTS.ready_to_receive(), keys.wait(), core1::LINE.ready(), timer).await;
         }
     }
 }
@@ -185,16 +187,19 @@ fn lua_self_test() -> Result<(), String> {
     }
 }
 
-/// Fill the unused part of the stack with a pattern, so [`stack_peak`] can
-/// tell how deep it has been. Call once, early.
+/// Fill the unused part of this core's stack with a pattern, so
+/// [`stack_peak`] can tell how deep it has been. Call once, early.
 fn paint_stack() {
-    let (low, sp) = (stack_end(), stack_pointer());
-    // Clear of esp-hal's guard word near the bottom (watched for writes),
-    // and of this frame.
-    let (from, to) = (low + GUARD_ZONE, sp.saturating_sub(512));
-    let mut a = from;
+    // Clear of this frame.
+    paint(stack_end(), stack_pointer().saturating_sub(512));
+}
+
+/// Fill unused stack from its bottom, `low`, up to `to`.
+fn paint(low: usize, to: usize) {
+    // Clear of esp-hal's guard word near the bottom (watched for writes).
+    let mut a = low + GUARD_ZONE;
     while a < to {
-        // SAFETY: unused stack below the current frame, word aligned.
+        // SAFETY: the callers' unused stack, word aligned.
         unsafe { (a as *mut u32).write_volatile(STACK_PAINT) };
         a += 4;
     }
@@ -204,19 +209,22 @@ const STACK_PAINT: u32 = 0x5AC5_5AC5;
 /// Bottom bytes of the stack left alone: the guard word is 60 bytes in.
 const GUARD_ZONE: usize = 256;
 
-/// (deepest stack use so far, stack size), in bytes.
-fn stack_peak() -> (usize, usize) {
-    unsafe extern "C" {
-        static _stack_start_cpu0: u8;
-    }
-    let low = stack_end();
-    let high = (&raw const _stack_start_cpu0) as usize;
+/// (deepest use so far, size) of a painted stack from `low` to `high`.
+fn painted_peak(low: usize, high: usize) -> (usize, usize) {
     let mut a = low + GUARD_ZONE;
     // SAFETY: inside the stack; reads only.
     while a < high && unsafe { (a as *const u32).read_volatile() } == STACK_PAINT {
         a += 4;
     }
     (high - a, high - low)
+}
+
+/// (deepest stack use so far, stack size) of this core, in bytes.
+fn stack_peak() -> (usize, usize) {
+    unsafe extern "C" {
+        static _stack_start_cpu0: u8;
+    }
+    painted_peak(stack_end(), (&raw const _stack_start_cpu0) as usize)
 }
 
 fn stack_end() -> usize {
@@ -236,6 +244,8 @@ fn stack_pointer() -> usize {
 fn heap_stats() {
     let (peak, size) = stack_peak();
     info!("qemu: stack peak {} KB of {} KB", peak / 1024, size / 1024);
+    let (peak, size) = core1::stack_peak();
+    info!("qemu: core 1's stack peak {} KB of {} KB", peak / 1024, size / 1024);
     info!("qemu: heap {}", esp_alloc::HEAP.stats());
     info!("qemu: glyph RAM {}", crate::glyph_ram::stats());
 }

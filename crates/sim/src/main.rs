@@ -34,10 +34,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -66,7 +62,6 @@ mod web;
 /// Background work right after a turn stops after this long (about a
 /// fast refresh on the panel), so input never waits much longer.
 const AFTER_TURN_MS: u64 = 300;
-use counting::ThreadCounting;
 use host::{DirStorage, load_fonts};
 
 /// Simulated panel: copies the framebuffer to a simulator display and keeps
@@ -289,9 +284,9 @@ fn main() -> ExitCode {
     // In a window, pages are counted on a thread of their own, as the
     // device counts on its second core. Headless, here, between steps, so
     // screenshots don't depend on timing.
-    let counted = Arc::new(AtomicBool::new(false));
     if !headless {
-        app.set_count_service(Box::new(ThreadCounting::spawn(sd, counted.clone())));
+        counting::start(sd);
+        app.set_count_service(Box::new(&counting::LINE));
     }
     // Typefaces dropped on the card as TTF/OTF: made in the background with
     // the FreeType the device runs, so the files come out the same.
@@ -402,7 +397,7 @@ fn main() -> ExitCode {
             shown_at = Instant::now();
         }
         let events: Vec<_> = window.events().collect();
-        woken |= counted.swap(false, Ordering::Acquire);
+        woken |= counting::LINE.take_ready();
         for e in events {
             let raw = match e {
                 SimulatorEvent::Quit

@@ -13,6 +13,9 @@ inkfall-web = { path = "../web" }
 # The web server on this PC's sockets (--web); the device will use embassy's.
 picoserve = { version = "0.21", features = ["tokio"] }
 tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+# The counting worker's executor, as in the firmware, on a thread.
+embassy-executor = { version = "0.10", features = ["platform-std", "executor-thread"] }
+critical-section = { version = "1.2", features = ["std"] }
 embedded-graphics.workspace = true
 embedded-graphics-simulator = "0.8"
 # QEMU (--qemu) dies with the window: prctl(PR_SET_PDEATHSIG).

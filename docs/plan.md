@@ -601,7 +601,8 @@ Only checkable on the real X4 Pro, so it waits until steps 5-7 are done.
     device.
 - The device build links `inkfall-core` and Lua like the QEMU one (newlib,
   `libc.rs` stubs, our `setjmp`), with the glyph heap and stack peak logging.
-- Concurrency (see below): the background worker on core 1.
+- Concurrency (see below): the background worker on core 1 (runs in QEMU,
+  11c), with the device's card shared between the cores.
 - An event loop that waits, never polls (done in QEMU and the simulator,
   2026-12-21; the device's drivers left). After each idle call,
   `runner::Frames::wait` says how long the runner may sleep: not at all
@@ -733,33 +734,49 @@ about 0.5-1.4 s on the device.
   every one of 77,343 pages laid out alone and matching (48 minutes in
   release).
 
-#### 11c. Counting on core 1 (split done; core 1 itself waits for step 8)
-Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, now
-competing with page turns on core 0. Moving it to core 1 is the plan in
-"Concurrency on the device" (step 8); 11a and 11b shrink what it must do.
+#### 11c. Counting on core 1 (done in QEMU; the device needs its card driver, step 8)
+Counting SE Gibbon takes 958 ms here, about 20-50 s on the device, where it
+would compete with page turns on core 0. 11a and 11b shrink what it must do.
 - Done (2026-12-20): counting is its own job, `inkfall_core::count`. A
   `Counter` counts one book a document at a time; a `Worker` owns everything
   counting needs (its own `Storage`, `Fonts` loaded from it, a
   `Hyphenator`) and talks to the app only in messages (`ToWorker::Count`,
   `Cancel`, `Pause` in; `Counted` out, with the request id, layout and file
-  stamp). The app either counts here, in idle time, with its own fonts (QEMU,
+  stamp). The app either counts here, in idle time, with its own fonts (the
   headless sim, tests), or hands books to a `CountService`
   (`App::set_count_service`) and takes results in `App::collect`, which the
   runner's idle calls. Stale results (a request withdrawn, a page shape
   changed) are dropped; the worker is told to pause while the reader holds
   two big chapters (`holding_ahead`), as counting here waits. The app still
   writes the caches: one owner of the card.
-- The simulator's window counts on a thread of its own (`crates/sim/src/
-  counting.rs`); its caches match counting in-process byte for byte (the 5
-  sdcard books). Tests: `a_worker_counts_what_counting_here_does`,
-  `a_workers_stale_counts_are_dropped`, `a_worker_runs_on_another_thread`.
-- Left for step 8: start core 1 (embassy on the app core) running a
-  `Worker`, with a `Storage` that asks core 0's card task over a channel
-  (the shape of `link::RemoteCard`), and wake core 0's loop when a result
-  comes (an embassy `Signal`, one more thing for its loop to await; the
-  simulator's thread sets a flag for the same purpose). QEMU still counts
-  in-process. Not all of this needs the device: QEMU has both cores, so the
-  worker, its channels and the card's sharing can be built and checked there.
+- Core 1 (2026-12-21): `firmware/src/qemu/core1.rs` starts it with a 64 KB
+  stack (peak 20 KB) and an embassy executor running the worker. The loop is
+  shared, `CountLine::work` in `core`: the simulator's window runs the same
+  one on a thread. A `CountLine` is a mailbox each way, not a queue (the
+  newest request replaces one not yet taken), so it can't overflow. Both
+  sides sleep until told something, and new mail stops counting within a
+  small piece, without time slices.
+- The card, from both cores: QEMU's link is split by direction. One task,
+  in an interrupt on core 0, reads everything that arrives and passes on
+  events and replies; senders hold a lock for one message, and card requests
+  go one at a time. A caller spins until its reply comes. The device's card
+  driver should sleep there instead (DMA's interrupt).
+- **Core 1 stands aside for input.** `App::handle` pauses the worker and the
+  next idle lets it go on (`App::hush_count`). Without it, opening a book in
+  QEMU while counting took 4-6 s, not 1.7 s: some of it queueing for the
+  card, most of it core 0 computing up to 5x slower. Pure arithmetic on core
+  1 cost it 1.5x (QEMU itself), taking the heap's lock 2.3x; the rest is
+  unexplained, and QEMU's timing can't say what the chip would do. Measure
+  on the device (the log has each event's card requests and waits).
+- The heap is TLSF now (bounded time under the lock both cores share), not a
+  first-fit search: counting went about 15% faster in QEMU
+  (`firmware/.cargo/esp-config.toml`).
+- Checked: Moby Dick's caches counted on core 1 match the simulator's byte
+  for byte. Tests: `a_worker_counts_what_counting_here_does`,
+  `a_workers_stale_counts_are_dropped`, `a_worker_runs_on_another_thread`,
+  `a_worker_pauses_while_an_event_is_handled`.
+- Next: typefaces converted there too. First give each core its own newlib
+  state (`REENT` in `firmware/src/libc.rs`).
 
 #### 11e. Background work in small pieces (done)
 Every piece of background work was a whole document: parsed, its images
@@ -1325,7 +1342,7 @@ Memory for the BLE stack in internal SRAM is the open question.
   simulator should move to the same tasks, a thread standing in for each
   core; tokio stays only as its web server's sockets, or goes if picoserve
   sits easily on something else. Order: the event-driven loop (done), page
-  counting on core 1 with the card shared between cores, typeface
+  counting on core 1 with the card shared between cores (done), typeface
   conversion there (first check newlib's single `REENT` in
   `firmware/src/libc.rs`: FreeType and Lua would run at once), then sleep
   and measured current on the device (step 10).
@@ -1412,7 +1429,8 @@ hardware yet (QEMU doesn't model timing).
   layout cache, decoding covers, typesetting the next chapter ahead. Keeps
   button presses responsive and roughly doubles background throughput.
 - **Rules:**
-  - One task owns the SD card; other tasks ask it through a channel.
+  - One card request at a time, whichever core asks (QEMU: a lock held for
+    the request and its reply, which one task receives).
   - Share only `Sync` data between cores. Bitmap fonts can be shared; the
     outline-font cache uses `RefCell`, so it can't.
   - Keep hot data, such as the glyphs for the size in use (~40 KB), in internal
