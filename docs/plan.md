@@ -1094,16 +1094,29 @@ implements with the PC's network, so it can be checked there first.
       the card again (`rescan`), renumbering whatever refers to books by
       number. The book being read is never replaced or deleted; a deleted
       book's place and bookmarks are kept, for when it comes back.
-    - Done (2026-12-21), the server: `crates/web`, `no_std` and apart from
-      the network (bytes in, bytes out; the requests are listed in its
-      `lib.rs`), so the device needs only sockets. Lists, receives and
-      deletes books and sends covers. Refuses other sites' requests (by
-      `Origin`, and `Host` names that aren't the reader's). The simulator
-      serves it with `--web PORT`, on this PC only.
-    - Next: the Svelte page (a placeholder now), then the "Send books"
-      screen that turns the server on. To decide before it's on a network:
-      a code shown on the reader and asked for in the browser; without one,
-      anyone on the network can send and delete books.
+    - Done (2026-12-21), the server: `crates/web`, `no_std`, its routes on
+      `picoserve` (see Decisions). It lists, receives and deletes books and
+      sends covers, and refuses other sites' requests (by `Origin`, and
+      `Host` names that aren't the reader's). What it asks of the app are
+      messages (`Link`, `Ask`), answered between frames. The simulator
+      serves it with `--web PORT`, on this PC only, with tokio on a thread
+      of its own; the device needs a `Link` over an embassy channel, and
+      `picoserve`'s `embassy` feature (it compiles for the S3).
+    - Done (2026-12-21), the page and the code. `crates/web/ui` (Svelte 5):
+      the books with their covers, sending by drop or picker with progress,
+      replacing (asked first), deleting. 23 KB compressed, in
+      `crates/web/dist`, which is committed so that building the firmware
+      needs no Node: run `npm run build` after changing the page. The API's
+      types are written from the Rust ones by `cargo test -p inkfall-web`.
+      Everything but the page needs the code the reader shows (six digits,
+      new each time the server starts; five wrong ones make everyone wait
+      half a minute); a browser that gave it keeps a key
+      (`.inkfall/web-key`), so it's asked once. The key travels over plain
+      HTTP: fine at home, not on a network one doesn't trust.
+    - Next: the "Send books" screen, which turns the server on and shows the
+      address, the code and a QR code; the simulator prints the code in the
+      terminal until then. Later: forgetting the browsers that signed in (a
+      new key).
     - On the device (step 8): FAT's rename doesn't replace, so the driver
       deletes first; and it must not delete or replace a file the counting
       worker still has open (it's told to cancel, but not waited for).
@@ -1301,6 +1314,13 @@ Memory for the BLE stack in internal SRAM is the open question.
   with a small hash router, not SvelteKit; runes only; versions pinned. The
   browser does the drawing; the reader serves the built files, compressed,
   from flash, and a JSON API.
+- **HTTP is `picoserve`'s** (2026-12-21), rather than our own server, which
+  the first version had: made for embassy and `no_std`, and it runs on tokio
+  in the simulator. Worked around in `crates/web/src/server.rs`: its path
+  parameters stop at 128 bytes (book names are longer), its read timeout is
+  for the whole request (an upload's is for each piece), it takes a length
+  it can't read for none (refused first), and it has no `Expect:
+  100-continue` (`curl` waits a second before sending a big file).
 - **Plugins see the whole book and may draw on the page** (2026-12-20):
   no restriction beyond what keeps reading safe (budgets, the memory
   limit, no card questions while drawing). The API is judged by whether

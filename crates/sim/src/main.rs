@@ -278,16 +278,6 @@ fn main() -> ExitCode {
         }
     };
     let headless = keys.is_some() || shot.is_some();
-    let mut web = match web_port.filter(|_| !headless).map(web::Web::listen).transpose() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("inkfall-sim: --web: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(w) = &web {
-        eprintln!("web server at http://localhost:{}", w.port());
-    }
     inkfall_core::lua::set_output(|_, bytes| eprint!("[lua] {}", String::from_utf8_lossy(bytes)));
     let clock = Instant::now();
     let t = Instant::now();
@@ -302,6 +292,16 @@ fn main() -> ExitCode {
     // the FreeType the device runs, so the files come out the same.
     app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
     app.set_battery(battery);
+    let web = match web_port.filter(|_| !headless).map(|p| web::Web::listen(p, &mut app)).transpose() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("inkfall-sim: --web: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(w) = &web {
+        eprintln!("web server at http://localhost:{}, code {}", w.port(), w.code());
+    }
     eprintln!("library ready in {:?}", t.elapsed());
     // While developing, the screens come from the repo's file, not the copy
     // compiled in, so edits show without rebuilding.
@@ -456,20 +456,18 @@ fn main() -> ExitCode {
         if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
             let _ = panel.present(frames.shown(), mode);
         }
-        // The web server: as much as it can do in a slice.
-        let mut serving = false;
-        if let Some(w) = &mut web {
-            let (refresh, worked) = w.serve(&mut app, Duration::from_millis(30));
-            serving = worked;
-            if let Some(mode) = refresh {
-                frames.render(&app);
-                let _ = panel.present(frames.shown(), mode);
+        // Wake for the next window event check, or sooner for a hold.
+        let wait = if app.busy() { 0 } else { gestures.deadline().map_or(30, |d| d.saturating_sub(now()).min(30)) };
+        let wait = Duration::from_millis(wait);
+        match &web {
+            // What the web server asks meanwhile, as much as fits a slice.
+            Some(w) => {
+                if let Some(mode) = w.answer(&mut app, wait, Duration::from_millis(30)) {
+                    frames.render(&app);
+                    let _ = panel.present(frames.shown(), mode);
+                }
             }
-        }
-        if !app.busy() && !serving {
-            // Wake for the next window event check, or sooner for a hold.
-            let wait = gestures.deadline().map_or(30, |d| d.saturating_sub(now()).min(30));
-            thread::sleep(Duration::from_millis(wait));
+            None => thread::sleep(wait),
         }
     }
 }

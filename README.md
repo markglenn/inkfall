@@ -128,6 +128,17 @@ mouse; in its terminal, P and H (capitals) hold Power and Home. A full
 refresh flashes the window the way the panel flashes, and the frontlight
 tints the paper.
 
+The web page (`crates/web/ui`, Svelte) is committed built, in
+`crates/web/dist`; Node is needed only to change it. With the simulator
+running with `--web 8080`, which prints the code to sign in with:
+
+```sh
+cd crates/web/ui
+npm install
+npm run dev                                  # the page, reloading as it's edited
+npm run build                                # type-check it, and build crates/web/dist
+```
+
 ## Path to hardware
 
 1. **Simulator** for all UI and reader work (this repo, today).

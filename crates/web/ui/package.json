@@ -1,0 +1,17 @@
+{
+  "name": "inkfall-web-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "svelte-check --fail-on-warnings",
+    "build": "svelte-check --fail-on-warnings && vite build"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.5"
+  }
+}

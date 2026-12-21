@@ -20,6 +20,8 @@ use crate::{
 /// Where a book is written until it has all arrived.
 pub(super) const PART: &str = ".inkfall/upload.part";
 
+const WEB_KEY: &str = "web-key";
+
 /// A book's files in `.inkfall/` that are made from it. Where it was left
 /// and its bookmarks aren't: they stay, for when the book comes back.
 const MADE_FROM_BOOK: [&str; 5] = ["meta", "cover", "pages", "starts", "page"];
@@ -95,6 +97,18 @@ fn renumber<F>(screen: &mut Screen<F>, same: &dyn Fn(usize) -> Option<usize>, ne
 }
 
 impl<S: Storage> App<S> {
+    /// The key browsers are given once they've shown the web server's code,
+    /// kept on the card so they needn't again: made from `random` the first
+    /// time.
+    pub fn web_key(&mut self, random: [u8; 16]) -> String {
+        let kept = self.storage.read_cache(WEB_KEY).and_then(|d| String::from_utf8(d).ok());
+        kept.filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_else(|| {
+            let key = format!("{:032x}", u128::from_le_bytes(random));
+            self.storage.write_cache(WEB_KEY, key.as_bytes());
+            key
+        })
+    }
+
     /// Bytes free on the card, if known.
     pub fn free_space(&mut self) -> Option<u64> {
         self.storage.free_space()
@@ -495,6 +509,16 @@ mod tests {
         a.cancel_upload();
         assert_eq!(a.storage.read_cache("upload.part"), None);
         assert_eq!(files(&a), ["a.txt", "b.txt", "broken.epub"]);
+    }
+
+    #[test]
+    fn the_web_key_is_made_once() {
+        let mut a = app();
+        let key = a.web_key([7; 16]);
+        assert_eq!(key.len(), 32);
+        assert_eq!(a.web_key([8; 16]), key);
+        a.storage.write_cache(WEB_KEY, b"broken");
+        assert_ne!(a.web_key([8; 16]), key);
     }
 
     #[test]
