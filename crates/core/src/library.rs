@@ -64,6 +64,8 @@ pub struct BookInfo {
     /// The shelf's cover, ready to draw. A book has a large cover
     /// ([`cover`]) only if it has this.
     pub thumb: Option<Bitmap>,
+    /// The file's stamp when this was read (see [`Storage::stamp`]).
+    pub stamp: Option<u64>,
     /// Why the book couldn't be read, if it couldn't.
     pub problem: Option<String>,
 }
@@ -98,6 +100,7 @@ pub fn info<S: Storage>(storage: &mut S, file: String) -> BookInfo {
         }
     }
     b.thumb = covers.map(|(thumb, _)| thumb);
+    b.stamp = stamp;
     b
 }
 
@@ -143,6 +146,7 @@ fn decode(data: &[u8], stamp: u64, file: &str) -> Option<BookInfo> {
         author: r.opt_str()?,
         chapters: r.u32()? as usize,
         description: r.opt_str()?,
+        stamp: Some(stamp),
         problem: r.opt_str()?,
         thumb: read_cover(&mut r, THUMB_BOX)?,
     };
@@ -181,6 +185,7 @@ fn read_info<S: Storage>(storage: &mut S, file: String) -> (BookInfo, Option<(Bi
         chapters: 0,
         description: None,
         thumb: None,
+        stamp: None,
         problem: None,
     };
     if b.kind == Kind::Text {

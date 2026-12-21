@@ -30,6 +30,31 @@ pub trait Storage {
         false
     }
 
+    /// Write `data` at `offset` of a file on the card (a path from its
+    /// root), for files too big to hold whole: at 0 the file (and its
+    /// folder) is made, or emptied first; after that `offset` is where the
+    /// last piece ended. Returns false if it couldn't.
+    fn write_at(&mut self, _name: &str, _offset: u64, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Rename a file on the card, replacing `to` if there is one. Never
+    /// leaves `to` half-written. Returns false if it couldn't.
+    fn rename(&mut self, _from: &str, _to: &str) -> bool {
+        false
+    }
+
+    /// Delete a file on the card (Inkfall's own are in `.inkfall/`).
+    /// Returns false if it couldn't, or there's no such file.
+    fn delete(&mut self, _name: &str) -> bool {
+        false
+    }
+
+    /// Bytes free on the card, if known.
+    fn free_space(&mut self) -> Option<u64> {
+        None
+    }
+
     /// Something that changes whenever the book file does (size and
     /// modification time), so caches built from it can be checked.
     fn stamp(&mut self, _name: &str) -> Option<u64> {

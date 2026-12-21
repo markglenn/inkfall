@@ -37,6 +37,9 @@ use crate::{
 };
 use inkfall_epub::{content::Style, css::Family};
 
+mod books;
+pub use books::BooksError;
+
 /// One typeface for book text. Without bold or italic faces, those styles
 /// fall back to the nearest one there is.
 pub struct BookFaces {
@@ -828,6 +831,8 @@ pub struct App<S: Storage> {
     plugins_unsaved: BTreeSet<String>,
     /// Events to tell the plugins when idle: (event, what comes with it).
     pending: VecDeque<(&'static str, Value)>,
+    /// A book being received (see [`start_upload`](Self::start_upload)).
+    upload: Option<books::Upload>,
 }
 
 /// A typeface folder being converted: the styles to make, and how far.
@@ -851,6 +856,7 @@ impl<S: Storage> App<S> {
         // one that has gone from the card, or none saved: the default.
         settings.typeface = saved.as_deref().and_then(crate::settings::saved_typeface).and_then(|n| fonts.find_typeface(&n)).unwrap_or(fonts.default_typeface());
         fonts.set_typeface(settings.typeface);
+        storage.delete(books::PART); // an upload the power went off on
         let books = library::scan(&mut storage);
         let layout = layout_fingerprint(&fonts, &page_box(&settings));
         // Book text is most of what's drawn: its glyphs get the fast memory.
@@ -924,6 +930,7 @@ impl<S: Storage> App<S> {
             plugin_saved,
             plugins_unsaved: BTreeSet::new(),
             pending: VecDeque::new(),
+            upload: None,
         }
         .loaded()
     }
@@ -1909,8 +1916,7 @@ impl<S: Storage> App<S> {
         if !self.favorites.remove(file) {
             self.favorites.insert(file.clone());
         }
-        let list: Vec<&str> = self.favorites.iter().map(String::as_str).collect();
-        self.storage.write_cache(FAVORITES, list.join("\n").as_bytes());
+        self.save_favorites();
         RefreshMode::Fast
     }
 
@@ -3687,6 +3693,12 @@ fn page_count(lines: usize, rows: usize) -> usize {
     lines.div_ceil(rows).max(1)
 }
 
+/// A book's page counts from the card's cache, if they match `layout`.
+fn cached_counts<S: Storage>(storage: &mut S, b: &BookInfo, layout: u64) -> Option<PageCounts> {
+    let st = storage.stamp(&b.file)?;
+    cache::read_pages(&storage.read_cache(&cache::key(&b.file, "pages"))?, st, layout)
+}
+
 /// Page counts for every EPUB from the card's caches, where they match
 /// `layout`; the books without one, to count.
 fn load_page_counts<S: Storage>(storage: &mut S, books: &[BookInfo], layout: u64) -> (BTreeMap<String, PageCounts>, VecDeque<usize>) {
@@ -3695,11 +3707,7 @@ fn load_page_counts<S: Storage>(storage: &mut S, books: &[BookInfo], layout: u64
         if b.kind != Kind::Epub || b.problem.is_some() {
             continue;
         }
-        let cached = storage
-            .stamp(&b.file)
-            .and_then(|st| Some((st, storage.read_cache(&cache::key(&b.file, "pages"))?)))
-            .and_then(|(st, data)| cache::read_pages(&data, st, layout));
-        match cached {
+        match cached_counts(storage, b, layout) {
             Some(c) => {
                 pages.insert(b.file.clone(), c);
             }
@@ -3745,7 +3753,7 @@ pub(crate) fn layout_fingerprint(fonts: &Fonts, b: &PageBox) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::font::tests::TEST_FONT;
     use crate::input::Button;
@@ -3758,11 +3766,11 @@ mod tests {
     /// restart is a new app on the same card).
     /// With `stamped`, books have stamps, so caches built from them are
     /// kept and read back.
-    struct Mem(Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>, bool);
+    pub(crate) struct Mem(pub Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>, bool);
     fn mem(books: Vec<(String, Vec<u8>)>) -> Mem {
         Mem(books, Default::default(), false)
     }
-    fn stamped(books: Vec<(String, Vec<u8>)>) -> Mem {
+    pub(crate) fn stamped(books: Vec<(String, Vec<u8>)>) -> Mem {
         Mem(books, Default::default(), true)
     }
     impl Storage for Mem {
@@ -3795,9 +3803,35 @@ mod tests {
             self.0.push((name.to_owned(), data.to_vec()));
             true
         }
+        // Books are kept apart from `.inkfall/`; books stay sorted.
+        fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+            let Some(key) = name.strip_prefix(".inkfall/") else { return false };
+            let mut c = self.1.borrow_mut();
+            let f = c.entry(key.to_owned()).or_default();
+            f.truncate(offset as usize);
+            f.extend_from_slice(data);
+            true
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            let Some(data) = from.strip_prefix(".inkfall/").and_then(|k| self.1.borrow_mut().remove(k)) else { return false };
+            self.write(to, &data);
+            self.0.sort();
+            true
+        }
+        fn delete(&mut self, name: &str) -> bool {
+            if let Some(key) = name.strip_prefix(".inkfall/") {
+                return self.1.borrow_mut().remove(key).is_some();
+            }
+            let n = self.0.len();
+            self.0.retain(|(f, _)| f != name);
+            self.0.len() < n
+        }
+        fn free_space(&mut self) -> Option<u64> {
+            Some(10_000_000)
+        }
     }
 
-    fn fonts() -> Fonts {
+    pub(crate) fn fonts() -> Fonts {
         let f = || Font::from_bytes(TEST_FONT).unwrap();
         Fonts::new(f(), f(), BookFaces::regular(f()))
     }
@@ -3860,7 +3894,7 @@ mod tests {
         report(&a, "whole book counted");
     }
 
-    fn app() -> App<Mem> {
+    pub(crate) fn app() -> App<Mem> {
         let long = "word ".repeat(40 * text_rows(&page_box(&Settings::default())) * 3); // several pages
         App::new(
             mem(vec![
@@ -4582,7 +4616,7 @@ mod tests {
 
     /// Open book `i` from the library: tap its cover (nothing is selected
     /// there for Power to open).
-    fn open_book(a: &mut App<Mem>, i: usize) -> Option<RefreshMode> {
+    pub(crate) fn open_book(a: &mut App<Mem>, i: usize) -> Option<RefreshMode> {
         tap(a, &format!("book:{i}"))
     }
 

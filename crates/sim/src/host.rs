@@ -75,7 +75,44 @@ impl Storage for DirStorage {
         ok.is_ok()
     }
 
-        fn stamp(&mut self, name: &str) -> Option<u64> {
+    fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+        use std::os::unix::fs::FileExt;
+        let path = self.0.join(name);
+        let file = if offset == 0 {
+            path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| fs::File::create(&path))
+        } else {
+            fs::OpenOptions::new().write(true).open(&path)
+        };
+        let ok = file.and_then(|f| f.write_all_at(data, offset));
+        if let Err(e) = &ok {
+            eprintln!("writing {name}: {e}");
+        }
+        ok.is_ok()
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> bool {
+        fs::rename(self.0.join(from), self.0.join(to)).is_ok()
+    }
+
+    fn delete(&mut self, name: &str) -> bool {
+        fs::remove_file(self.0.join(name)).is_ok()
+    }
+
+    fn free_space(&mut self) -> Option<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(self.0.as_os_str().as_bytes()).ok()?;
+        let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` is a C string, and `s` is read only once filled in.
+        let s = unsafe {
+            if libc::statvfs(path.as_ptr(), s.as_mut_ptr()) != 0 {
+                return None;
+            }
+            s.assume_init()
+        };
+        Some(s.f_bavail as u64 * s.f_frsize as u64)
+    }
+
+    fn stamp(&mut self, name: &str) -> Option<u64> {
         let m = fs::metadata(self.0.join(name)).ok()?;
         let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
         Some(m.len() ^ mtime.rotate_left(32))
@@ -104,3 +141,27 @@ pub fn load_fonts(sd: &std::path::Path) -> Result<Fonts, String> {
     Fonts::load(&mut DirStorage(sd.to_path_buf()))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_in_pieces_renamed_and_deleted() {
+        let dir = std::env::temp_dir().join(format!("inkfall-host-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "old").unwrap();
+        let mut card = DirStorage(dir.clone());
+        let part = ".inkfall/upload.part";
+        assert!(card.write_at(part, 0, b"left over from before"));
+        assert!(card.write_at(part, 0, b"one "), "emptied first");
+        assert!(card.write_at(part, 4, b"two"));
+        assert_eq!(card.list_books(), ["a.txt"]);
+        assert!(card.rename(part, "a.txt"), "replaces it");
+        assert_eq!(card.read("a.txt").as_deref(), Some(&b"one two"[..]));
+        assert!(!card.write_at("none.txt", 4, b"x"), "no first piece");
+        assert!(card.free_space().is_some_and(|n| n > 0));
+        assert!(card.delete("a.txt") && !card.delete("a.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -134,6 +134,10 @@ const OPEN: u8 = b'O';
 const READ_AT: u8 = b'A';
 const LIST_DIR: u8 = b'D';
 const WRITE: u8 = b'W';
+const WRITE_AT: u8 = b'P';
+const RENAME: u8 = b'N';
+const DELETE: u8 = b'X';
+const FREE_SPACE: u8 = b'F';
 const STAMP: u8 = b'T';
 const READ_CACHE: u8 = b'c';
 const WRITE_CACHE: u8 = b'C';
@@ -197,6 +201,16 @@ pub fn serve<S: Storage>(card: &mut S, req: &[u8]) -> Vec<u8> {
         }
         STAMP => reply_of(card.stamp(path).map(u64::to_le_bytes).as_ref().map(|b| &b[..])),
         WRITE => reply_of(card.write(path, args).then_some(&[][..])),
+        WRITE_AT => {
+            let Some(offset) = u64_at(args, 0) else { return none() };
+            reply_of(card.write_at(path, offset, &args[8..]).then_some(&[][..]))
+        }
+        RENAME => {
+            let Ok(to) = core::str::from_utf8(args) else { return none() };
+            reply_of(card.rename(path, to).then_some(&[][..]))
+        }
+        DELETE => reply_of(card.delete(path).then_some(&[][..])),
+        FREE_SPACE => reply_of(card.free_space().map(u64::to_le_bytes).as_ref().map(|b| &b[..])),
         WRITE_CACHE => {
             card.write_cache(path, args);
             some(&[])
@@ -303,6 +317,25 @@ impl<T: Transport + 'static> Storage for RemoteCard<T> {
         self.call(WRITE, name, data).is_some()
     }
 
+    fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+        let mut args = Vec::with_capacity(8 + data.len());
+        args.extend_from_slice(&offset.to_le_bytes());
+        args.extend_from_slice(data);
+        self.call(WRITE_AT, name, &args).is_some()
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> bool {
+        self.call(RENAME, from, to.as_bytes()).is_some()
+    }
+
+    fn delete(&mut self, name: &str) -> bool {
+        self.call(DELETE, name, &[]).is_some()
+    }
+
+    fn free_space(&mut self) -> Option<u64> {
+        u64_at(&self.call(FREE_SPACE, "", &[])?, 0)
+    }
+
     fn stamp(&mut self, name: &str) -> Option<u64> {
         u64_at(&self.call(STAMP, name, &[])?, 0)
     }
@@ -368,6 +401,21 @@ mod tests {
             self.0.insert(name.into(), data.to_vec());
             true
         }
+        fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+            let f = self.0.entry(name.into()).or_default();
+            f.truncate(offset as usize);
+            f.extend_from_slice(data);
+            true
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            self.0.remove(from).map(|d| self.0.insert(to.into(), d)).is_some()
+        }
+        fn delete(&mut self, name: &str) -> bool {
+            self.0.remove(name).is_some()
+        }
+        fn free_space(&mut self) -> Option<u64> {
+            Some(5_000_000_000)
+        }
         fn stamp(&mut self, name: &str) -> Option<u64> {
             self.0.get(name).map(|d| d.len() as u64)
         }
@@ -425,6 +473,14 @@ mod tests {
 
         assert!(remote.write("fonts/new.ifnt", b"made"));
         assert_eq!(remote.read("fonts/new.ifnt").as_deref(), Some(&b"made"[..]));
+        assert!(remote.write_at("up.part", 0, b"one "));
+        assert!(remote.write_at("up.part", 4, b"two"));
+        assert!(remote.rename("up.part", "b.epub"));
+        assert!(!remote.rename("up.part", "c.epub"), "moved already");
+        assert_eq!(remote.read("b.epub").as_deref(), Some(&b"one two"[..]));
+        assert!(remote.delete("b.epub"));
+        assert!(!remote.delete("b.epub"));
+        assert_eq!(remote.free_space(), Some(5_000_000_000));
         remote.write_cache("pos", b"42");
         assert_eq!(remote.read_cache("pos").as_deref(), Some(&b"42"[..]));
         assert_eq!(remote.read_cache("none"), None);

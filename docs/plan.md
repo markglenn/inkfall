@@ -1084,6 +1084,20 @@ implements with the PC's network, so it can be checked there first.
   - Getting books onto the card (the open question): a small web server
     on the device, so a browser on the same network can upload, list and
     delete books. No cable or card reader.
+    The page is a Svelte 5 app (see Decisions), to grow into settings and
+    setting up third-party services.
+    - Done (2026-12-21), the groundwork: `Storage` writes a file in pieces
+      (`write_at`), renames, deletes and tells the free space, in the
+      simulator and over QEMU's link. `app/books.rs` receives a book into
+      `.inkfall/upload.part` and renames it once whole (`start_upload`,
+      `upload`, `finish_upload`), deletes one (`delete_book`) and looks at
+      the card again (`rescan`), renumbering whatever refers to books by
+      number. The book being read is never replaced or deleted; a deleted
+      book's place and bookmarks are kept, for when it comes back.
+    - Next: the web server, on `localhost` in the simulator.
+    - On the device (step 8): FAT's rename doesn't replace, so the driver
+      deletes first; and it must not delete or replace a file the counting
+      worker still has open (it's told to cancel, but not waited for).
   - The time, by NTP (a clock, reading statistics).
   - OPDS catalogs (Standard Ebooks, Project Gutenberg, a calibre server):
     browse and download, as a Discover screen.
@@ -1269,6 +1283,15 @@ Memory for the BLE stack in internal SRAM is the open question.
 
 ## Decisions
 
+- **The web interface is Svelte 5** (2026-12-21; step 15), in TypeScript,
+  built by Vite: it will grow past uploads into settings and third-party
+  services, mostly forms, and Svelte has scoped CSS, state and form bindings
+  built in. Chosen over Preact 11 (close: slower to change, React's model),
+  React and Vue (larger, no gain here), and pushing the interface from Rust
+  (each browser's state and an open connection on the reader). Plain Svelte
+  with a small hash router, not SvelteKit; runes only; versions pinned. The
+  browser does the drawing; the reader serves the built files, compressed,
+  from flash, and a JSON API.
 - **Plugins see the whole book and may draw on the page** (2026-12-20):
   no restriction beyond what keeps reading safe (budgets, the memory
   limit, no card questions while drawing). The API is judged by whether
