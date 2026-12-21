@@ -9,6 +9,7 @@
 //!   cargo run -p inkfall-sim -- --background 500 --keys pull --shot q.png   # stop background work after 500 pieces
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
+//!   cargo run -p inkfall-sim -- --web 8080            # its web server too, at http://localhost:8080
 //!   inkfall-sim --qemu -- qemu-system-xtensa ...      # the window for the firmware in QEMU (qemu.sh)
 //!   inkfall-sim --keys tap:80:230 --shot q.png --qemu -- qemu-system-xtensa ...   # QEMU, headless
 //!
@@ -56,6 +57,7 @@ use inkfall_core::{
 mod counting;
 mod host;
 mod qemu;
+mod web;
 
 /// Background work right after a turn stops after this long (about a
 /// fast refresh on the panel), so input never waits much longer.
@@ -228,6 +230,9 @@ fn main() -> ExitCode {
     // The firmware in QEMU instead of the app here: QEMU's command line.
     let mut qemu: Option<Vec<String>> = None;
 
+    // The port to run the reader's web server on (window only).
+    let mut web_port: Option<u16> = None;
+
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let r: Result<(), String> = (|| {
@@ -239,13 +244,14 @@ fn main() -> ExitCode {
                 "--background" => background = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--background needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--ui" => ui_path = Some(args.next().ok_or("--ui needs a path")?.into()),
+                "--web" => web_port = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--web needs a port")?),
                 "--qemu" => qemu = Some(args.by_ref().skip_while(|a| a == "--").collect()),
                 "--keys" => {
                     let list = args.next().ok_or("--keys needs a list")?;
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw]\n       inkfall-sim [--sd DIR] [--bw] [--keys ...] [--shot out.png] --qemu -- QEMU_COMMAND...");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw] [--web PORT]\n       inkfall-sim [--sd DIR] [--bw] [--keys ...] [--shot out.png] --qemu -- QEMU_COMMAND...");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -272,6 +278,16 @@ fn main() -> ExitCode {
         }
     };
     let headless = keys.is_some() || shot.is_some();
+    let mut web = match web_port.filter(|_| !headless).map(web::Web::listen).transpose() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("inkfall-sim: --web: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(w) = &web {
+        eprintln!("web server at http://localhost:{}", w.port());
+    }
     inkfall_core::lua::set_output(|_, bytes| eprint!("[lua] {}", String::from_utf8_lossy(bytes)));
     let clock = Instant::now();
     let t = Instant::now();
@@ -440,7 +456,17 @@ fn main() -> ExitCode {
         if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
             let _ = panel.present(frames.shown(), mode);
         }
-        if !app.busy() {
+        // The web server: as much as it can do in a slice.
+        let mut serving = false;
+        if let Some(w) = &mut web {
+            let (refresh, worked) = w.serve(&mut app, Duration::from_millis(30));
+            serving = worked;
+            if let Some(mode) = refresh {
+                frames.render(&app);
+                let _ = panel.present(frames.shown(), mode);
+            }
+        }
+        if !app.busy() && !serving {
             // Wake for the next window event check, or sooner for a hold.
             let wait = gestures.deadline().map_or(30, |d| d.saturating_sub(now()).min(30));
             thread::sleep(Duration::from_millis(wait));

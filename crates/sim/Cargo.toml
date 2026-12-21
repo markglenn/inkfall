@@ -9,6 +9,7 @@ default-run = "inkfall-sim"
 inkfall-core = { path = "../core" }
 inkfall-epub = { path = "../epub" }
 inkfall-fontconv = { path = "../fontconv", features = ["vendored"] }
+inkfall-web = { path = "../web" }
 embedded-graphics.workspace = true
 embedded-graphics-simulator = "0.8"
 # QEMU (--qemu) dies with the window: prctl(PR_SET_PDEATHSIG).

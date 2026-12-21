@@ -1,0 +1,15 @@
+[package]
+name = "inkfall-web"
+version = "0.1.0"
+description = "Inkfall's web server, apart from the network: bytes in, bytes out"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+httparse = { version = "1.10", default-features = false }
+inkfall-core = { path = "../core" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+png = "0.18"

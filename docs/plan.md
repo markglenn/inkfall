@@ -1094,7 +1094,16 @@ implements with the PC's network, so it can be checked there first.
       the card again (`rescan`), renumbering whatever refers to books by
       number. The book being read is never replaced or deleted; a deleted
       book's place and bookmarks are kept, for when it comes back.
-    - Next: the web server, on `localhost` in the simulator.
+    - Done (2026-12-21), the server: `crates/web`, `no_std` and apart from
+      the network (bytes in, bytes out; the requests are listed in its
+      `lib.rs`), so the device needs only sockets. Lists, receives and
+      deletes books and sends covers. Refuses other sites' requests (by
+      `Origin`, and `Host` names that aren't the reader's). The simulator
+      serves it with `--web PORT`, on this PC only.
+    - Next: the Svelte page (a placeholder now), then the "Send books"
+      screen that turns the server on. To decide before it's on a network:
+      a code shown on the reader and asked for in the browser; without one,
+      anyone on the network can send and delete books.
     - On the device (step 8): FAT's rename doesn't replace, so the driver
       deletes first; and it must not delete or replace a file the counting
       worker still has open (it's told to cancel, but not waited for).

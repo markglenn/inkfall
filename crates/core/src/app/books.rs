@@ -12,7 +12,8 @@ use super::{App, Counting, Progress, Screen, FAVORITES, RECENT, cached_counts, r
 use crate::{
     cache,
     display::RefreshMode,
-    library::{self, Kind},
+    image::Bitmap,
+    library::{self, BookInfo, Kind},
     storage::Storage,
 };
 
@@ -110,9 +111,7 @@ impl<S: Storage> App<S> {
         if !valid_name(name) {
             return Err(BooksError::Name);
         }
-        let lower = name.to_lowercase();
-        let file = self.books.iter().find(|b| b.file.to_lowercase() == lower).map_or(name, |b| &b.file);
-        let file = String::from(file);
+        let file = String::from(self.find_book(name).map_or(name, |b| &b.file));
         if self.is_reading(&file) {
             return Err(BooksError::Reading);
         }
@@ -243,7 +242,28 @@ impl<S: Storage> App<S> {
         self.books.iter().map(|b| b.file.clone()).collect()
     }
 
-    fn is_reading(&self, file: &str) -> bool {
+    /// The book in file `name`, in any case, as on FAT.
+    pub fn find_book(&self, name: &str) -> Option<&BookInfo> {
+        let lower = name.to_lowercase();
+        self.books.iter().find(|b| b.file.to_lowercase() == lower)
+    }
+
+    /// How far a book has been read, in percent, if it's been opened.
+    pub fn percent_read(&self, file: &str) -> Option<u8> {
+        self.progress.get(file).map(|p| p.percent)
+    }
+
+    pub fn is_favorite(&self, file: &str) -> bool {
+        self.favorites.contains(file)
+    }
+
+    /// A book's large cover, if it has one.
+    pub fn cover(&mut self, file: &str) -> Option<Bitmap> {
+        library::cover(&mut self.storage, self.books.iter().find(|b| b.file == file)?)
+    }
+
+    /// Is this the book open?
+    pub fn is_reading(&self, file: &str) -> bool {
         reading_book(&self.screen).is_some_and(|i| self.books[i].file == file)
     }
 
