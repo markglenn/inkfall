@@ -39,7 +39,9 @@ use crate::{
 use inkfall_epub::{content::Style, css::Family};
 
 mod books;
+mod wifi;
 pub use books::BooksError;
+pub use wifi::{Login, Network, Refused, Secrets, WifiNews, WifiWanted};
 
 /// One typeface for book text. Without bold or italic faces, those styles
 /// fall back to the nearest one there is.
@@ -407,6 +409,9 @@ enum Screen<F> {
     /// Send books: the web server's address and code. It's on while this
     /// screen is up ([`App::wants_server`]). `library`: as in Settings.
     Send { library: usize },
+    /// The Wi-Fi networks, or a password for one, over `back` (Settings or
+    /// Send books).
+    Wifi { step: wifi::Step, back: alloc::boxed::Box<Screen<F>> },
     /// Search the library by title and author: what's typed on `board`, the
     /// books found, `page` by page. `typing`: the keyboard is up. `library`:
     /// as in Settings.
@@ -452,7 +457,7 @@ const QUICK_ITEMS: [&str; 8] = ["brightness", "warmth", "font_size", "typeface",
 /// contents, settings or sleep screen was opened over.
 fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Wifi { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             underneath(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => underneath(reading),
@@ -463,7 +468,7 @@ fn underneath<F>(screen: &mut Screen<F>) -> &mut Screen<F> {
 /// The reading screen under `screen`, as [`underneath`], to look at.
 fn reading_of<F>(screen: &Screen<F>) -> &Screen<F> {
     match screen {
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Wifi { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             reading_of(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_of(reading),
@@ -475,7 +480,7 @@ fn reading_of<F>(screen: &Screen<F>) -> &Screen<F> {
 fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
     match screen {
         Screen::Reader { book, .. } | Screen::Epub { book, .. } => Some(*book),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Wifi { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             reading_book(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => reading_book(reading),
@@ -489,7 +494,7 @@ fn reading_book<F>(screen: &Screen<F>) -> Option<usize> {
 fn holding_ahead<F: inkfall_epub::Source>(screen: &Screen<F>) -> bool {
     match screen {
         Screen::Epub { reader, .. } => reader.heavy_ahead(),
-        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
+        Screen::Menu { reading, .. } | Screen::Contents { reading, .. } | Screen::Image { reading, .. } | Screen::GoTo { reading, .. } | Screen::Bookmarks { reading, .. } | Screen::Note { reading, .. } | Screen::Plugin { back: reading, .. } | Screen::Wifi { back: reading, .. } | Screen::Sleep { back: reading, .. } | Screen::Quick { back: reading, .. } => {
             holding_ahead(reading)
         }
         Screen::Settings { reading: Some(reading), .. } => holding_ahead(reading),
@@ -877,6 +882,8 @@ pub struct App<S: Storage> {
     upload: Option<books::Upload>,
     /// The web server, if the runner can run one.
     server: Option<Server>,
+    /// Wi-Fi, if the runner has a radio.
+    wifi: Option<wifi::Wifi>,
     /// Titles of the books received since Send books was opened.
     received: Vec<String>,
 }
@@ -964,6 +971,7 @@ impl<S: Storage> App<S> {
             pending: VecDeque::new(),
             upload: None,
             server: None,
+            wifi: None,
             received: Vec::new(),
         }
         .loaded()
@@ -1422,6 +1430,7 @@ impl<S: Storage> App<S> {
                 | Screen::Detail { .. }
                 | Screen::Settings { .. }
                 | Screen::Send { .. }
+                | Screen::Wifi { .. }
                 | Screen::Search { .. }
                 | Screen::Menu { .. }
                 | Screen::Contents { .. }
@@ -1496,11 +1505,17 @@ impl<S: Storage> App<S> {
     /// it says (`screens.library_page_size`); 6 if it can't.
     fn shelf_page_size(&self, anchor: usize) -> usize {
         let state = self.library_state(anchor);
+        self.page_size_of("library_page_size", state, 6)
+    }
+
+    /// How many fit on a page, as the screens' script says (`or`, if it
+    /// doesn't).
+    fn page_size_of(&self, f: &str, state: Table, or: usize) -> usize {
         let n = match self.ui.borrow_mut().as_mut() {
-            Ok(ui) => ui.call_screen("library_page_size", state).ok().and_then(|v| v.as_integer()),
+            Ok(ui) => ui.call_screen(f, state).ok().and_then(|v| v.as_integer()),
             Err(_) => None,
         };
-        n.filter(|&n| n > 0).map_or(6, |n| n as usize)
+        n.filter(|&n| n > 0).map_or(or, |n| n as usize)
     }
 
     /// Show `tab`, on the page holding `selected` if it's listed there.
@@ -1683,11 +1698,16 @@ impl<S: Storage> App<S> {
                 }
             }
             Screen::Search { .. } => self.search_event(action)?,
+            Screen::Wifi { .. } => self.wifi_event(action)?,
             Screen::Send { library } => {
                 let library = *library;
                 match action {
                     Action::Back => self.go_library(library),
-                    Action::Tap { x, y } if self.tap_action(x, y)? == "back" => self.go_library(library),
+                    Action::Tap { x, y } => match self.tap_action(x, y)?.as_str() {
+                        "back" => self.go_library(library),
+                        "nav:wifi" => self.go_wifi()?,
+                        _ => return None,
+                    },
                     _ => return None,
                 }
             }
@@ -1840,6 +1860,8 @@ impl<S: Storage> App<S> {
                         let action = self.tap_action(x, y)?;
                         if action == "back" {
                             self.leave_settings()
+                        } else if action == "nav:wifi" {
+                            self.go_wifi()?
                         } else if let Some(page) = action.strip_prefix("section:") {
                             // A page's tab: the focus to its first setting.
                             let first = match page {
@@ -2071,11 +2093,7 @@ impl<S: Storage> App<S> {
     fn search_page_size(&self, typing: bool) -> usize {
         let mut t = Table::new();
         t.set("typing", typing);
-        let n = match self.ui.borrow_mut().as_mut() {
-            Ok(ui) => ui.call_screen("search_page_size", t).ok().and_then(|v| v.as_integer()),
-            Err(_) => None,
-        };
-        n.filter(|&n| n > 0).map_or(4, |n| n as usize)
+        self.page_size_of("search_page_size", t, 4)
     }
 
     fn search_event(&mut self, action: Action) -> Option<RefreshMode> {
@@ -2203,6 +2221,7 @@ impl<S: Storage> App<S> {
     fn go_send(&mut self, library: usize) -> Option<RefreshMode> {
         self.server.as_ref()?;
         self.received.clear();
+        self.need_wifi();
         self.screen = Screen::Send { library };
         Some(RefreshMode::Full)
     }
@@ -2215,12 +2234,13 @@ impl<S: Storage> App<S> {
         }
     }
 
-    /// Should the web server be on? While Send books is up; not asleep.
+    /// Should the web server be on? While Send books is up, once on a
+    /// network; not asleep.
     /// Look after each event, turn it on or off, and say so with
     /// [`set_server`](Self::set_server). A book half received when it's
     /// turned off is given up with [`cancel_upload`](Self::cancel_upload).
     pub fn wants_server(&self) -> bool {
-        self.sending()
+        self.sending() && self.wifi.as_ref().is_none_or(|w| w.joined().is_some())
     }
 
     /// How the web server is. The first call, with [`Server::Off`], says
@@ -2323,6 +2343,11 @@ impl<S: Storage> App<S> {
             }
             "settings" => {
                 self.close_quick();
+                // From Wi-Fi, what's under it: the settings already, or Send books.
+                if let Screen::Wifi { back, .. } = &mut self.screen {
+                    let back = core::mem::replace(&mut **back, Screen::Library { anchor: 0 });
+                    self.screen = back;
+                }
                 if matches!(self.screen, Screen::Settings { .. }) {
                     return Some(self.policy.decide(RefreshMode::Fast));
                 }
@@ -2433,6 +2458,7 @@ impl<S: Storage> App<S> {
             | Screen::GoTo { reading, .. }
             | Screen::Bookmarks { reading, .. }
             | Screen::Note { reading, .. }
+            | Screen::Wifi { back: reading, .. }
             | Screen::Plugin { back: reading, .. } => Some(*reading),
             Screen::Settings { reading: Some(reading), .. } => Some(*reading),
             other => {
@@ -2957,6 +2983,7 @@ impl<S: Storage> App<S> {
             Screen::Settings { selected, reading, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected, reading.is_some())),
             Screen::Search { board, typing, page, .. } => self.draw_screen(fb, "search", self.search_state(board, *typing, *page)),
             Screen::Plugin { typing: Some(t), .. } => self.draw_screen(fb, "typing", self.typing_state(t)),
+            Screen::Wifi { step, back } => self.draw_screen(fb, "wifi", self.wifi_state(step, back)),
             Screen::Send { .. } => self.draw_screen(fb, "send", self.send_state()),
             Screen::Sleep { book, .. } => {
                 let state = self.sleep_state(*book);
@@ -3064,6 +3091,7 @@ impl<S: Storage> App<S> {
             Screen::Settings { selected, reading, .. } => self.screen_tree("settings", self.settings_state(*selected, reading.is_some())),
             Screen::Search { board, typing, page, .. } => self.screen_tree("search", self.search_state(board, *typing, *page)),
             Screen::Plugin { typing: Some(t), .. } => self.screen_tree("typing", self.typing_state(t)),
+            Screen::Wifi { step, back } => self.screen_tree("wifi", self.wifi_state(step, back)),
             Screen::Send { .. } => self.screen_tree("send", self.send_state()),
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
@@ -3138,6 +3166,7 @@ impl<S: Storage> App<S> {
         t.set("battery", self.battery.map(|b| b as Integer))
             .set("received", self.received.len() as Integer)
             .set("last", self.received.last().map(String::as_str));
+        self.link_state(&mut t);
         match &self.server {
             Some(Server::On { address, name, code }) => {
                 t.set("address", address.as_str()).set("name", name.as_deref()).set("code", code.as_str());
@@ -3196,6 +3225,7 @@ impl<S: Storage> App<S> {
         t.set("settings", list)
             .set("plugins", plugins)
             .set("section", ["text", "controls", "plugins"][page])
+            .set("wifi", self.wifi.as_ref().map(|w| w.joined().unwrap_or("Wi-Fi")))
             .set("back", if from_book { "book" } else { "library" })
             .set("battery", self.battery.map(|b| b as Integer))
             .set("font_size", self.settings.font_px as Integer)
@@ -4104,7 +4134,7 @@ pub(crate) mod tests {
     /// restart is a new app on the same card).
     /// With `stamped`, books have stamps, so caches built from them are
     /// kept and read back.
-    pub(crate) struct Mem(pub Vec<(String, Vec<u8>)>, alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>, bool);
+    pub(crate) struct Mem(pub Vec<(String, Vec<u8>)>, pub alloc::rc::Rc<core::cell::RefCell<BTreeMap<String, Vec<u8>>>>, bool);
     fn mem(books: Vec<(String, Vec<u8>)>) -> Mem {
         Mem(books, Default::default(), false)
     }
@@ -4959,7 +4989,7 @@ pub(crate) mod tests {
     }
 
     /// Tap what the screen showing labels `tap`.
-    fn tap(a: &mut App<Mem>, tap: &str) -> Option<RefreshMode> {
+    pub(crate) fn tap(a: &mut App<Mem>, tap: &str) -> Option<RefreshMode> {
         let tree = a.current_tree().expect("a script screen");
         let at = find_tap(&tree, tap).unwrap_or_else(|| panic!("nothing to tap for {tap:?}"));
         a.handle(Event::Tap { x: at.0, y: at.1 })

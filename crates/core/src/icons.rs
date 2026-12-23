@@ -70,10 +70,12 @@ pub enum Icon {
     Search,
     /// A broad arrow up (the keyboard's shift).
     Shift,
+    /// Wi-Fi's arcs.
+    Wifi,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 26] = [
+    pub const ALL: [Icon; 27] = [
         Icon::Back,
         Icon::Bookmark,
         Icon::Book,
@@ -100,6 +102,7 @@ impl Icon {
         Icon::Receive,
         Icon::Search,
         Icon::Shift,
+        Icon::Wifi,
     ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
@@ -133,6 +136,7 @@ impl Icon {
             Icon::Receive => '\u{e3ee}',        // book-down
             Icon::Search => '\u{e151}',         // search
             Icon::Shift => '\u{e1e4}',          // arrow-big-up
+            Icon::Wifi => '\u{e1ae}',           // wifi
         }
     }
 

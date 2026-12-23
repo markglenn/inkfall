@@ -483,6 +483,7 @@ pub fn icon_named(name: &str) -> Option<Icon> {
         "receive" => Icon::Receive,
         "search" => Icon::Search,
         "shift" => Icon::Shift,
+        "wifi" => Icon::Wifi,
         _ => return None,
     })
 }

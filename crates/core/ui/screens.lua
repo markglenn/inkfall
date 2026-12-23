@@ -2,7 +2,8 @@
 -- a tree of nodes (see prelude.lua); Rust lays it out and draws it.
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
---   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send", "nav:search",
+--   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send", "nav:search", "nav:wifi",
+-- "net:<index>", "forget:<index>" and "scan" (Wi-Fi),
 -- "type" (the search field), the keyboard's (crates/core/src/keyboard.rs),
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
 --   "section:<text|controls|plugins>", "plugin:<index>", "plugin_settings:<id>",
@@ -329,6 +330,101 @@ function screens.typing(s)
   }
 end
 
+-- Wi-Fi ----------------------------------------------------------------------
+
+local NET_H = 72
+local WIFI_TOP = 64 + 56 + 48   -- the back bar, the title, what's going on
+
+-- How many networks fit; the app turns the pages.
+function screens.wifi_page_size()
+  return (ui.height - WIFI_TOP - 60) // NET_H
+end
+
+-- How strong: four bars, those it lacks only a line.
+local function bars(n)
+  local out = { width = 32, height = 24, gap = 3, align = "end" }
+  for i = 1, 4 do
+    out[i] = column{ width = 5, height = i <= n and 6 * i or 2, fill = "ink" }
+  end
+  return row(out)
+end
+
+local function network_row(n)
+  local about = n.joined and "Connected"
+    or n.bars == 0 and "Not in range"
+    or n.saved and "Saved"
+    or n.secure and "Needs a password"
+    or "Open: no password"
+  return column{ height = NET_H,
+    row{ grow = 1, align = "center", gap = 14,
+      row{ grow = 1, height = NET_H - 1, align = "center", gap = 14, tap = "net:" .. n.index,
+        bars(n.bars),
+        column{ grow = 1, gap = 2,
+          text{ n.name, font = "ui_bold", size = 22, max_lines = 1 },
+          text{ about, size = 18, color = not n.joined and "gray" or nil },
+        },
+      },
+      n.saved and row{ height = 44, pad = { 0, 14 }, radius = 8, border = not n.forget and 2 or nil,
+                       fill = n.forget and "ink" or nil, align = "center", tap = "forget:" .. n.index,
+        text{ n.forget and "Forget it?" or "Forget", size = 18, color = n.forget and "paper" or nil },
+      },
+    },
+    rule{ fill = "gray" },
+  }
+end
+
+function screens.wifi(s)
+  if s.asking then
+    return column{
+      back_bar(s, "Networks"),
+      column{ grow = 1, pad = { 12, SIDE }, gap = 14,
+        text{ "Password for " .. s.asking, font = "ui_bold", size = 28, wrap = true, max_lines = 3 },
+        field(s.text, true),
+        s.note and text{ s.note, size = 20, wrap = true },
+      },
+      keyboard(s, "Join"),
+    }
+  end
+  local list = column{ grow = 1, pad = { 0, SIDE } }
+  for _, n in ipairs(s.networks) do
+    list[#list + 1] = network_row(n)
+  end
+  local now
+  if s.joining then
+    now = "Connecting to " .. s.joining .. "…"
+  elseif s.looking then
+    now = "Looking for networks…"
+  elseif s.refused then
+    now = "Couldn't connect to " .. s.refused .. ". " .. s.why
+  elseif s.count == 0 then
+    now = "No networks found."
+  elseif s.network then
+    now = "Connected to " .. s.network .. "."
+  else
+    now = "Choose a network to connect to."
+  end
+  return column{
+    back_bar(s, s.back == "send" and "Send books" or "Settings"),
+    row{ height = 56, pad = { 0, SIDE }, align = "center",
+      text{ "Wi-Fi", font = "ui_bold", size = 36 },
+      space{ grow = 1 },
+      not s.looking and not s.joining and row{ height = 44, pad = { 0, 14 }, radius = 8, border = 2,
+                                               align = "center", gap = 10, tap = "scan",
+        icon{ "refresh", size = 24 },
+        text{ "Look again", size = 20 },
+      },
+    },
+    row{ height = 48, pad = { 0, SIDE }, align = "center",
+      text{ now, size = 20, wrap = true, max_lines = 2, grow = 1 },
+    },
+    list,
+    row{ height = 60, pad = { 0, SIDE }, align = "center",
+      s.count > #s.networks and text{ s.first .. "–" .. (s.first + #s.networks - 1) .. " of " .. s.count,
+                                      size = 18, color = "gray" },
+    },
+  }
+end
+
 -- Search ---------------------------------------------------------------------
 
 local FOUND_H = 72
@@ -390,13 +486,35 @@ local function send_step(n, words)
   }
 end
 
+-- Send books before there's a network to do it on.
+local function no_network(s)
+  local words, choose = "Looking for a network…", false
+  if s.joining then
+    words = "Connecting to " .. s.joining .. "…"
+  elseif s.refused then
+    words, choose = "Couldn't connect to " .. s.refused .. ". " .. s.why, true
+  elseif not s.looking then
+    words, choose = "The reader needs a Wi-Fi network to receive books.", true
+  end
+  return column{ grow = 1, justify = "center", pad = { 0, 40 }, gap = 28,
+    text{ words, size = 24, wrap = true, align = "center" },
+    choose and row{ height = 52, pad = { 0, 24 }, radius = 10, border = 2, self_align = "center",
+                    align = "center", gap = 14, tap = "nav:wifi",
+      icon{ "wifi", size = 28 },
+      text{ "Choose a network", size = 24 },
+    },
+  }
+end
+
 -- Where a browser finds the reader, and the code it asks for. The QR code has
 -- the address, not the name: nobody types it, and some phones and networks
 -- can't find names. The server is
 -- on while this shows.
 function screens.send(s)
   local body
-  if s.address then
+  if s.looking ~= nil and not s.network then
+    body = no_network(s)
+  elseif s.address then
     body = column{ grow = 1, pad = { 8, SIDE, 0, SIDE },
       send_step(1, "Scan this, or browse to the address"),
       space(24),
@@ -419,7 +537,8 @@ function screens.send(s)
               or s.received .. " books received, last “" .. s.last .. "”",
             size = 20, max_lines = 1 },
       space(6),
-      text{ "Your phone or computer must be on the same network. Leaving this screen stops it.",
+      text{ "Your phone or computer must be on " .. (s.network and "“" .. s.network .. "”" or "the same network")
+              .. ". Leaving this screen stops it.",
             size = 18, color = "gray", wrap = true },
       space(18),
     }
@@ -651,6 +770,11 @@ function screens.settings(s)
     back_bar(s, s.back == "book" and "Book" or "Library"),
     row{ height = 56, pad = { 0, SIDE }, align = "center",
       text{ "Settings", font = "ui_bold", size = 36 },
+      space{ grow = 1 },
+      s.wifi and row{ height = 44, pad = { 0, 14 }, radius = 8, border = 2, align = "center", gap = 10, tap = "nav:wifi",
+        icon{ "wifi", size = 24 },
+        text{ s.wifi, size = 20, width = math.min(150, ui.measure(s.wifi, "ui", 20)), max_lines = 1 },
+      },
     },
     space(4),
     row(tabs),

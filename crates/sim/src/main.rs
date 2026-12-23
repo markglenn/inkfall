@@ -10,6 +10,7 @@
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
 //!   cargo run -p inkfall-sim -- --web 8080            # its web server on all along, at http://localhost:8080
+//!   cargo run -p inkfall-sim -- --wifi                # with a made-up Wi-Fi radio (password inkfall123)
 //!   inkfall-sim --qemu -- qemu-system-xtensa ...      # the window for the firmware in QEMU (qemu.sh)
 //!   inkfall-sim --keys tap:80:230 --shot q.png --qemu -- qemu-system-xtensa ...   # QEMU, headless
 //!
@@ -58,6 +59,7 @@ mod counting;
 mod host;
 mod qemu;
 mod web;
+mod wifi;
 
 /// Background work right after a turn stops after this long (about a
 /// fast refresh on the panel), so input never waits much longer.
@@ -233,6 +235,9 @@ fn main() -> ExitCode {
     // it's on while Send books is open.
     let mut web_port: Option<u16> = None;
 
+    // A made-up radio: Send books joins a network first.
+    let mut with_wifi = false;
+
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let r: Result<(), String> = (|| {
@@ -244,6 +249,7 @@ fn main() -> ExitCode {
                 "--background" => background = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--background needs a number")?),
                 "--shot" => shot = Some(args.next().ok_or("--shot needs a path")?.into()),
                 "--ui" => ui_path = Some(args.next().ok_or("--ui needs a path")?.into()),
+                "--wifi" => with_wifi = true,
                 "--web" => web_port = Some(args.next().and_then(|s| s.parse().ok()).ok_or("--web needs a port")?),
                 "--qemu" => qemu = Some(args.by_ref().skip_while(|a| a == "--").collect()),
                 "--keys" => {
@@ -251,7 +257,7 @@ fn main() -> ExitCode {
                     keys = Some(list.split(',').filter(|s| !s.is_empty()).map(parse_key).collect::<Result<_, _>>()?);
                 }
                 "-h" | "--help" => {
-                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw] [--web PORT]\n       inkfall-sim [--sd DIR] [--bw] [--keys ...] [--shot out.png] --qemu -- QEMU_COMMAND...");
+                    println!("usage: inkfall-sim [--sd DIR] [--keys k1,k2,...] [--turn-secs N] [--background N] [--battery PCT] [--ui FILE] [--shot out.png] [--bw] [--web PORT] [--wifi]\n       inkfall-sim [--sd DIR] [--bw] [--keys ...] [--shot out.png] --qemu -- QEMU_COMMAND...");
                     std::process::exit(0);
                 }
                 _ => return Err(format!("unknown argument {a:?}")),
@@ -286,6 +292,7 @@ fn main() -> ExitCode {
     // TTF/OTF converted, on a thread of their own, as the device does on its
     // second core. Headless, here, between steps, so screenshots don't
     // depend on timing.
+    let card = std::path::PathBuf::from(&sd);
     if headless {
         // The FreeType the device runs, so the files come out the same.
         app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
@@ -309,6 +316,11 @@ fn main() -> ExitCode {
     } else {
         app.set_server(web.as_ref().map_or(Server::Off, web::Web::state));
     }
+    let mut radio = with_wifi.then(|| {
+        app.offer_wifi(Box::new(wifi::Flash::beside(&card)));
+        // Headless, done by the next key.
+        wifi::Radio::new(Duration::from_millis(if headless { 0 } else { 1500 }))
+    });
     let mut web = web::Switch { always: web.is_some(), web };
     if let Some(w) = &web.web {
         eprintln!("web server at http://localhost:{}, code {}", w.port(), w.code());
@@ -343,8 +355,11 @@ fn main() -> ExitCode {
 
     // The turn itself is the shared runner's (`Frames`): the page drawn
     // ahead or rendered, presented, then the next one drawn ahead.
-    let step = |app: &mut App<DirStorage>, frames: &mut Frames, panel: &mut SimPanel, web: &mut web::Switch, ev: Event| {
-        let refresh = app.handle(ev);
+    let step = |app: &mut App<DirStorage>, frames: &mut Frames, panel: &mut SimPanel, web: &mut web::Switch, told: Option<RefreshMode>, ev: Event| {
+        let refresh = match (told, app.handle(ev)) {
+            (Some(RefreshMode::Full), _) => told,
+            (_, r) => r.or(told),
+        };
         if !headless {
             web.follow(app);
         }
@@ -378,7 +393,8 @@ fn main() -> ExitCode {
                 Some(s) => i as u64 * s * 1000,
                 None => clock.elapsed().as_millis() as u64,
             });
-            step(&mut app, &mut frames, &mut panel, &mut web, ev);
+            let told = radio.as_mut().and_then(|r| r.follow(&mut app));
+            step(&mut app, &mut frames, &mut panel, &mut web, told, ev);
         }
         if let Some(path) = shot {
             if let Err(e) = panel.display.to_rgb_output_image(&output_settings()).save_png(&path) {
@@ -424,7 +440,7 @@ fn main() -> ExitCode {
                     Some(Key::Button(b)) => Some(Raw::ButtonDown(b)),
                     Some(Key::Event(ev)) => {
                         app.set_time(now());
-                        step(&mut app, &mut frames, &mut panel, &mut web, ev);
+                        step(&mut app, &mut frames, &mut panel, &mut web, None, ev);
                         woken = true;
                         None
                     }
@@ -450,14 +466,14 @@ fn main() -> ExitCode {
             };
             if let Some(ev) = raw.and_then(|r| gestures.feed(r, now())) {
                 app.set_time(now());
-                step(&mut app, &mut frames, &mut panel, &mut web, ev);
+                step(&mut app, &mut frames, &mut panel, &mut web, None, ev);
                 woken = true;
             }
         }
         // A hold whose time is up, still pressed.
         if let Some(ev) = gestures.poll(now()) {
             app.set_time(now());
-            step(&mut app, &mut frames, &mut panel, &mut web, ev);
+            step(&mut app, &mut frames, &mut panel, &mut web, None, ev);
             woken = true;
         }
         // Hot reload: a saved screens file redraws the screen.
@@ -482,6 +498,13 @@ fn main() -> ExitCode {
             if let Some(mode) = frames.idle(&mut app, || t.elapsed() >= Duration::from_millis(30)) {
                 let _ = panel.present(frames.shown(), mode);
             }
+        }
+        // What the radio did, and the web server with it.
+        if let Some(mode) = radio.as_mut().and_then(|r| r.follow(&mut app)) {
+            web.follow(&mut app);
+            frames.render(&app);
+            let _ = panel.present(frames.shown(), mode);
+            woken = true;
         }
         // Until the next look at the window, or sooner for a hold or a timer.
         let wait = frames.wait(&app, gestures.deadline()).left(now()).map_or(30, |ms| ms.min(30));

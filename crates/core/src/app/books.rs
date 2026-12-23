@@ -92,6 +92,7 @@ fn renumber<F>(screen: &mut Screen<F>, same: &dyn Fn(usize) -> Option<usize>, ne
         | Screen::Bookmarks { reading: under, .. }
         | Screen::Note { reading: under, .. }
         | Screen::Plugin { back: under, .. }
+        | Screen::Wifi { back: under, .. }
         | Screen::Quick { back: under, .. } => renumber(under, same, near),
     }
 }

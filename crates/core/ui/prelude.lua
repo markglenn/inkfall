@@ -23,7 +23,7 @@ icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}: back, boo
                              -- compass, folder, settings, contents, text, info, library, image,
                              -- hash, bookmark_add, bookmark_remove, bookmarks, delete,
                              -- sun, sun_dim, flame, refresh, moon, light, light_off, receive,
-                             -- search, shift
+                             -- search, shift, wifi
 battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
                              -- ("full": the sleep cover or the viewed image, at its own size)

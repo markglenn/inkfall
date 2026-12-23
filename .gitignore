@@ -8,6 +8,7 @@ sdcard/fonts/*.ifnt
 sdcard/fonts/*/
 sdcard/fonts/*.alt
 sdcard/.inkfall/
+/sdcard-flash/
 testbooks/
 !docs/screenshots/*.png
 demo-card/

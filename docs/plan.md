@@ -1121,12 +1121,36 @@ implements with the PC's network, so it can be checked there first.
   minute idle (power, step 10).
 - Joining a network: a list of networks found, and a password typed on an
   on-screen keyboard (a new screen, which plugins can use too). Networks
-  saved in `.inkfall/wifi`.
+  saved in the reader's own flash, never on the card.
   - Done (2026-12-23), the keyboard (`keyboard.rs`; drawn by `keyboard` in
     `screens.lua`): letters with shift and caps lock, and two layers of
     symbols, so all of ASCII. Each key is a fast refresh, with the usual
     full one every so many. Used by the library's search (step 19) and by
     plugins (`inkfall.type`).
+  - Done (2026-12-23), the Wi-Fi screen (`app/wifi.rs`, `screens.wifi`),
+    from Settings and from Send books, which joins a network before it
+    turns the server on: the networks in range, a password (asked again if
+    refused), and forgetting one. The strongest saved one in range is
+    joined by itself. The app says what it wants of the radio
+    (`App::wants_wifi`: off, on, a scan, a network to join) and the runner
+    tells what came of it (`App::wifi_news`); one that never calls
+    `App::offer_wifi` has no Wi-Fi, and nothing changes (QEMU, and the
+    simulator without `--wifi`, whose radio is made up). When it's no longer
+    wanted the runner may keep it on a while (the minute above), and says
+    when it goes off.
+  - Passwords never go on the card, which can be lost or copied: the app
+    keeps them through `Secrets`, one small record. In the simulator that's
+    a file beside the card's folder (`sdcard-flash/wifi`).
+  - **Required before joining real networks:** `Secrets` in the internal
+    flash, in the stock `nvs` partition (20 KB) or one of our own, decided
+    with the partition table (step 8), after the stock backup. It has to
+    survive a power cut while saving, and a firmware update. Until then the
+    device passes `()`: networks are forgotten at a restart.
+  - Not covered: someone with the reader itself can read its flash. A key
+    in an eFuse wouldn't stop them without secure boot, which would stop
+    owners from installing their own builds.
+  - Later: hidden networks (typing a name), networks that want more than a
+    password (a sign-in page, a user name).
   - Later: moving the caret (it types and deletes at the end), accented
     letters (a long press), other layouts.
 - HTTPS: most catalogs need TLS (`embedded-tls` or `esp-mbedtls`), with a
