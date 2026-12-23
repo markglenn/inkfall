@@ -70,7 +70,7 @@ fn valid_name(name: &str) -> bool {
 /// The page of a book that's gone becomes the library.
 fn renumber<F>(screen: &mut Screen<F>, same: &dyn Fn(usize) -> Option<usize>, near: &dyn Fn(usize) -> usize) {
     match screen {
-        Screen::Library { anchor } => *anchor = near(*anchor),
+        Screen::Library { anchor } | Screen::Send { library: anchor } => *anchor = near(*anchor),
         Screen::Detail { book, .. } | Screen::Reader { book, .. } | Screen::Epub { book, .. } => match same(*book) {
             Some(i) => *book = i,
             None => *screen = Screen::Library { anchor: near(*book) },
@@ -185,6 +185,7 @@ impl<S: Storage> App<S> {
         self.upload = None;
         let before = self.files();
         let info = library::info(&mut self.storage, file.clone());
+        self.received.push(info.title.clone());
         match self.books.iter().position(|b| b.file == file) {
             Some(i) => self.books[i] = info,
             None => {
@@ -192,7 +193,9 @@ impl<S: Storage> App<S> {
                 self.books.insert(at, info);
             }
         }
-        Ok(self.books_changed(&before, &BTreeSet::from([file])))
+        let refresh = self.books_changed(&before, &BTreeSet::from([file]));
+        // Send books says what came.
+        Ok(refresh.or_else(|| self.sending().then(|| self.policy.decide(RefreshMode::Fast))))
     }
 
     /// Give up on the book being received, if any.
@@ -541,5 +544,58 @@ mod tests {
         assert_eq!(files(&a), ["c.epub", "d.txt"]);
         count_all(&mut a);
         assert!(a.pages.contains_key("c.epub"));
+    }
+
+    /// Send books: offered once the runner has a server, which is wanted
+    /// while the screen is up; it shows how to connect, and what came.
+    #[test]
+    fn send_books_turns_the_server_on_while_it_shows() {
+        use super::super::{Server, tests::{find_tap, screen_text}};
+        let mut a = app();
+        let shown = |a: &App<Mem>| screen_text(&a.current_tree().unwrap());
+        assert!(find_tap(&a.current_tree().unwrap(), "nav:send").is_none(), "no server to turn on");
+        assert!(a.set_server(Server::Off).is_some(), "the library offers it now");
+        let (x, y) = find_tap(&a.current_tree().unwrap(), "nav:send").expect("offered");
+        let open = Event::Tap { x, y };
+        assert!(!a.wants_server());
+        assert_eq!(a.handle(open), Some(RefreshMode::Full));
+        assert!(a.wants_server() && shown(&a).contains("Starting…"));
+        assert!(a.set_server(Server::Failed("no network".into())).is_some());
+        assert!(shown(&a).contains("Can't receive books: no network"));
+        let on = Server::On { address: "192.168.1.42".into(), code: "012345".into() };
+        assert!(a.set_server(on.clone()).is_some() && a.set_server(on).is_none(), "nothing new the second time");
+        let text = shown(&a);
+        assert!(text.contains("192.168.1.42") && text.contains("012 345") && text.contains("Nothing received yet."), "{text}");
+
+        // What comes is told, by its title.
+        assert_eq!(send(&mut a, "0.epub", &epub_with_chapters()), Ok(Some(RefreshMode::Fast)));
+        let title = a.find_book("0.epub").unwrap().title.clone();
+        assert!(shown(&a).contains(&format!("Received “{title}”")), "{}", shown(&a));
+        assert!(send(&mut a, "1.txt", b"one").unwrap().is_some());
+        assert!(shown(&a).contains("2 books received, last “"));
+
+        // On under the quick menu, off asleep, on again after.
+        a.handle(Event::Swipe { x0: 240, y0: 4, x1: 240, y1: 360 });
+        assert!(matches!(a.screen, Screen::Quick { .. }) && a.wants_server());
+        a.handle(Event::Home);
+        a.handle(Event::Sleep);
+        assert!(!a.wants_server());
+        a.handle(Event::Power);
+        assert!(a.wants_server());
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { .. }) && !a.wants_server());
+        // The next time starts from nothing received.
+        a.handle(open);
+        assert!(shown(&a).contains("Nothing received yet."));
+    }
+
+    /// With no books at all, the empty shelf offers it too.
+    #[test]
+    fn an_empty_card_offers_send_books() {
+        use super::super::{Server, tests::screen_text};
+        let mut a = App::new(stamped(vec![]), fonts());
+        assert!(!screen_text(&a.current_tree().unwrap()).contains("Send books"));
+        a.set_server(Server::Off);
+        assert!(screen_text(&a.current_tree().unwrap()).contains("Send books"));
     }
 }

@@ -9,7 +9,7 @@
 //!   cargo run -p inkfall-sim -- --background 500 --keys pull --shot q.png   # stop background work after 500 pieces
 //!   cargo run -p inkfall-sim -- --battery 15          # battery charge to show (default 92)
 //!   cargo run -p inkfall-sim -- --ui my-screens.lua   # use (and watch) another screens file
-//!   cargo run -p inkfall-sim -- --web 8080            # its web server too, at http://localhost:8080
+//!   cargo run -p inkfall-sim -- --web 8080            # its web server on all along, at http://localhost:8080
 //!   inkfall-sim --qemu -- qemu-system-xtensa ...      # the window for the firmware in QEMU (qemu.sh)
 //!   inkfall-sim --keys tap:80:230 --shot q.png --qemu -- qemu-system-xtensa ...   # QEMU, headless
 //!
@@ -47,7 +47,7 @@ use embedded_graphics_simulator::{
     sdl2::Keycode,
 };
 use inkfall_core::{
-    app::App,
+    app::{App, Server},
     display::{Framebuffer, HEIGHT, Panel, RefreshMode, WIDTH},
     input::{Button, Event},
     runner::{Frames, Gestures, Raw},
@@ -229,7 +229,8 @@ fn main() -> ExitCode {
     // The firmware in QEMU instead of the app here: QEMU's command line.
     let mut qemu: Option<Vec<String>> = None;
 
-    // The port to run the reader's web server on (window only).
+    // The port to keep the reader's web server on (window only); without,
+    // it's on while Send books is open.
     let mut web_port: Option<u16> = None;
 
     let mut args = std::env::args().skip(1);
@@ -301,7 +302,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Some(w) = &web {
+    if headless {
+        // Not started: an address and a code that are the same each time,
+        // for screenshots of Send books.
+        app.set_server(Server::On { address: "192.168.1.42".into(), code: "314159".into() });
+    } else {
+        app.set_server(web.as_ref().map_or(Server::Off, web::Web::state));
+    }
+    let mut web = web::Switch { always: web.is_some(), web };
+    if let Some(w) = &web.web {
         eprintln!("web server at http://localhost:{}, code {}", w.port(), w.code());
     }
     eprintln!("library ready in {:?}", t.elapsed());
@@ -334,8 +343,12 @@ fn main() -> ExitCode {
 
     // The turn itself is the shared runner's (`Frames`): the page drawn
     // ahead or rendered, presented, then the next one drawn ahead.
-    let step = |app: &mut App<DirStorage>, frames: &mut Frames, panel: &mut SimPanel, ev: Event| {
-        if let Some(mode) = app.handle(ev) {
+    let step = |app: &mut App<DirStorage>, frames: &mut Frames, panel: &mut SimPanel, web: &mut web::Switch, ev: Event| {
+        let refresh = app.handle(ev);
+        if !headless {
+            web.follow(app);
+        }
+        if let Some(mode) = refresh {
             let t = Instant::now();
             let how = if frames.update(app) { "drawn ahead" } else { "rendered" };
             let shown = t.elapsed();
@@ -365,7 +378,7 @@ fn main() -> ExitCode {
                 Some(s) => i as u64 * s * 1000,
                 None => clock.elapsed().as_millis() as u64,
             });
-            step(&mut app, &mut frames, &mut panel, ev);
+            step(&mut app, &mut frames, &mut panel, &mut web, ev);
         }
         if let Some(path) = shot {
             if let Err(e) = panel.display.to_rgb_output_image(&output_settings()).save_png(&path) {
@@ -411,7 +424,7 @@ fn main() -> ExitCode {
                     Some(Key::Button(b)) => Some(Raw::ButtonDown(b)),
                     Some(Key::Event(ev)) => {
                         app.set_time(now());
-                        step(&mut app, &mut frames, &mut panel, ev);
+                        step(&mut app, &mut frames, &mut panel, &mut web, ev);
                         woken = true;
                         None
                     }
@@ -437,14 +450,14 @@ fn main() -> ExitCode {
             };
             if let Some(ev) = raw.and_then(|r| gestures.feed(r, now())) {
                 app.set_time(now());
-                step(&mut app, &mut frames, &mut panel, ev);
+                step(&mut app, &mut frames, &mut panel, &mut web, ev);
                 woken = true;
             }
         }
         // A hold whose time is up, still pressed.
         if let Some(ev) = gestures.poll(now()) {
             app.set_time(now());
-            step(&mut app, &mut frames, &mut panel, ev);
+            step(&mut app, &mut frames, &mut panel, &mut web, ev);
             woken = true;
         }
         // Hot reload: a saved screens file redraws the screen.
@@ -473,7 +486,7 @@ fn main() -> ExitCode {
         // Until the next look at the window, or sooner for a hold or a timer.
         let wait = frames.wait(&app, gestures.deadline()).left(now()).map_or(30, |ms| ms.min(30));
         let wait = Duration::from_millis(wait);
-        match &web {
+        match &web.web {
             // What the web server asks meanwhile, as much as fits a slice.
             Some(w) => {
                 let (asked, refresh) = w.answer(&mut app, wait, Duration::from_millis(30));

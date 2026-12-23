@@ -59,7 +59,7 @@ falling back on the shared ones:
   it (`data = {}`) is fine.
 - `plugins`: every plugin's table, by id: `plugins.dictionary.define(word)`.
 - The node constructors (`column`, `row`, `text`, `icon`, `space`, `rule`,
-  `progress`, `cover`, `battery`, `logo`), `ui` (`ui.width`, `ui.height`,
+  `progress`, `cover`, `battery`, `logo`, `qr`), `ui` (`ui.width`, `ui.height`,
   `ui.measure`) and `screens` (the built-in screens, as functions of their
   state: the dictionary's sheet is `screens.define`).
 - The safe standard libraries: `string`, `table`, `math`, `utf8`,

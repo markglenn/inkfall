@@ -2,7 +2,7 @@
 -- a tree of nodes (see prelude.lua); Rust lays it out and draws it.
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
---   "tab:<library|reading|favorites>", "book:<index>", "nav:settings",
+--   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send",
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
 --   "section:<text|controls|plugins>", "plugin:<index>", "plugin_settings:<id>",
 --   "item:<menu item>",
@@ -142,8 +142,14 @@ local function empty_shelf(s)
       msg = "Nothing saved as a favorite yet."
     end
   end
-  return column{ grow = 1, pad = { 40, SIDE }, align = "center",
+  return column{ grow = 1, pad = { 40, SIDE },
     text{ msg, font = "reader_italic", size = 24, color = "gray", wrap = true, align = "center" },
+    s.no_books and s.can_send and space(28),
+    s.no_books and s.can_send and row{ height = 52, pad = { 0, 24 }, radius = 10, border = 2,
+                                       self_align = "center", align = "center", gap = 14, tap = "nav:send",
+      icon{ "receive", size = 28 },
+      text{ "Send books", size = 24 },
+    },
   }
 end
 
@@ -198,6 +204,7 @@ function screens.library(s)
       space{ grow = 1 },
       s.battery and text{ s.battery .. "%", size = 20, color = "gray" },
       s.battery and battery{ s.battery, size = 32 },
+      s.can_send and row{ tap = "nav:send", pad = { 0, 0, 0, 6 }, icon{ "receive", size = 28 } },
       row{ tap = "nav:settings", pad = { 0, 0, 0, 6 }, icon{ "settings", size = 28 } },
     },
     current and now_reading(current),
@@ -207,6 +214,66 @@ function screens.library(s)
       #books > 0 and text{ where, size = 18, color = "gray", pad = { 0, 0, 9, 0 } },
     },
     shelf,
+  }
+end
+
+-- Send books ----------------------------------------------------------------
+
+-- "314 159": easier to carry over to a phone than six in a row.
+local function code_text(code)
+  return code:sub(1, 3) .. " " .. code:sub(4)
+end
+
+-- One step of what to do, numbered.
+local function send_step(n, words)
+  return row{ gap = 14, align = "center",
+    row{ width = 32, height = 32, radius = 16, border = 2, justify = "center", align = "center",
+      text{ n, font = "ui_bold", size = 18 },
+    },
+    text{ words, size = 22, grow = 1 },
+  }
+end
+
+-- Where a browser finds the reader, and the code it asks for. The server is
+-- on while this shows.
+function screens.send(s)
+  local body
+  if s.address then
+    body = column{ grow = 1, pad = { 8, SIDE, 0, SIDE },
+      send_step(1, "Scan this, or browse to the address"),
+      space(24),
+      qr{ "http://" .. s.address, size = 232, self_align = "center" },
+      space(22),
+      text{ s.address, font = "ui_bold", size = 28, align = "center" },
+      space(32),
+      send_step(2, "Enter this code"),
+      space(12),
+      text{ code_text(s.code), font = "ui_bold", size = 40, align = "center" },
+      space(28),
+      send_step(3, "Choose the books to send"),
+      space{ grow = 1 },
+      rule{},
+      space(14),
+      text{ s.received == 0 and "Nothing received yet."
+              or s.received == 1 and "Received “" .. s.last .. "”"
+              or s.received .. " books received, last “" .. s.last .. "”",
+            size = 20, max_lines = 1 },
+      space(6),
+      text{ "Your phone or computer must be on the same network. Leaving this screen stops it.",
+            size = 18, color = "gray", wrap = true },
+      space(18),
+    }
+  else
+    body = column{ grow = 1, justify = "center", pad = { 0, 40 },
+      text{ s.error and "Can't receive books: " .. s.error or "Starting…", size = 24, wrap = true, align = "center" },
+    }
+  end
+  return column{
+    back_bar(s, "Library"),
+    row{ height = 56, pad = { 0, SIDE }, align = "center",
+      text{ "Send books", font = "ui_bold", size = 36 },
+    },
+    body,
   }
 end
 

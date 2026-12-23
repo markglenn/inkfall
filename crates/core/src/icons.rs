@@ -64,10 +64,12 @@ pub enum Icon {
     Light,
     /// A light bulb struck through (the frontlight off).
     LightOff,
+    /// A book with an arrow down onto it (send books to the reader).
+    Receive,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 23] = [
+    pub const ALL: [Icon; 24] = [
         Icon::Back,
         Icon::Bookmark,
         Icon::Book,
@@ -91,6 +93,7 @@ impl Icon {
         Icon::Moon,
         Icon::Light,
         Icon::LightOff,
+        Icon::Receive,
     ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
@@ -121,6 +124,7 @@ impl Icon {
             Icon::Moon => '\u{e11e}',           // moon
             Icon::Light => '\u{e1c2}',          // lightbulb
             Icon::LightOff => '\u{e208}',       // lightbulb-off
+            Icon::Receive => '\u{e3ee}',        // book-down
         }
     }
 

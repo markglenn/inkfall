@@ -9,6 +9,8 @@ embedded-graphics.workspace = true
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 inkfall-epub = { path = "../epub" }
 lua-nostd = { path = "../lua" }
+# QR codes (the UI's `qr` node).
+qrcodegen-no-heap = "1.8"
 # Messages to a worker on another thread or core; no executor comes with them.
 embassy-futures = "0.1.2"
 embassy-sync = "0.8"

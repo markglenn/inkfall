@@ -114,7 +114,7 @@ cargo run -p inkfall-sim -- --sd demo-card
 cargo test --workspace                       # unit tests (layout, paging, refresh policy)
 cargo run -p inkfall-sim                     # window; books from ./sdcard
 cargo run -p inkfall-sim -- --sd ~/books
-cargo run -p inkfall-sim -- --web 8080       # and its web server, at http://localhost:8080
+cargo run -p inkfall-sim -- --web 8080       # its web server on all along (else while Send books is open)
 cargo run -p inkfall-sim -- --keys power,next,next --shot page.png   # headless, for CI/regression
 ```
 

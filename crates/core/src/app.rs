@@ -403,6 +403,9 @@ enum Screen<F> {
     /// in the library, to return to; `reading`: the book open, if opened
     /// from its menu (then it's where the screen returns).
     Settings { selected: usize, library: usize, before: Settings, reading: Option<alloc::boxed::Box<Screen<F>>> },
+    /// Send books: the web server's address and code. It's on while this
+    /// screen is up ([`App::wants_server`]). `library`: as in Settings.
+    Send { library: usize },
     /// Asleep, showing `book`'s cover; any event wakes to `back`.
     Sleep { book: Option<usize>, back: alloc::boxed::Box<Screen<F>> },
     /// The menu of the book open: `reading` is its reader, kept as it was;
@@ -590,6 +593,18 @@ enum Converting<F> {
     /// By the worker that counts pages: the folder asked for, and the
     /// percent it last told.
     Away(Option<(String, u8)>),
+}
+
+/// The web server that receives books, as the runner tells it (see
+/// [`App::set_server`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Server {
+    Off,
+    /// `address`: what to type in a browser, without `http://`; `code`: the
+    /// digits it asks for.
+    On { address: String, code: String },
+    /// Why it couldn't be started.
+    Failed(String),
 }
 
 /// Where a reader left a book.
@@ -843,6 +858,10 @@ pub struct App<S: Storage> {
     pending: VecDeque<(&'static str, Value)>,
     /// A book being received (see [`start_upload`](Self::start_upload)).
     upload: Option<books::Upload>,
+    /// The web server, if the runner can run one.
+    server: Option<Server>,
+    /// Titles of the books received since Send books was opened.
+    received: Vec<String>,
 }
 
 impl<S: Storage> App<S> {
@@ -927,6 +946,8 @@ impl<S: Storage> App<S> {
             plugins_unsaved: BTreeSet::new(),
             pending: VecDeque::new(),
             upload: None,
+            server: None,
+            received: Vec::new(),
         }
         .loaded()
     }
@@ -1383,6 +1404,7 @@ impl<S: Storage> App<S> {
             Screen::Library { .. }
                 | Screen::Detail { .. }
                 | Screen::Settings { .. }
+                | Screen::Send { .. }
                 | Screen::Menu { .. }
                 | Screen::Contents { .. }
                 | Screen::Image { .. }
@@ -1422,6 +1444,9 @@ impl<S: Storage> App<S> {
                 }
                 if action == "nav:settings" {
                     return Some(self.go_settings(anchor));
+                }
+                if action == "nav:send" {
+                    return self.go_send(anchor);
                 }
                 let i: usize = action.strip_prefix("book:")?.parse().ok()?;
                 if i >= self.books.len() {
@@ -1632,6 +1657,14 @@ impl<S: Storage> App<S> {
                         "favorite" => self.toggle_favorite(b),
                         _ => return None,
                     },
+                    _ => return None,
+                }
+            }
+            Screen::Send { library } => {
+                let library = *library;
+                match action {
+                    Action::Back => self.go_library(library),
+                    Action::Tap { x, y } if self.tap_action(x, y)? == "back" => self.go_library(library),
                     _ => return None,
                 }
             }
@@ -1992,6 +2025,48 @@ impl<S: Storage> App<S> {
         RefreshMode::Full
     }
 
+    /// Open Send books, if there's a server to turn on.
+    fn go_send(&mut self, library: usize) -> Option<RefreshMode> {
+        self.server.as_ref()?;
+        self.received.clear();
+        self.screen = Screen::Send { library };
+        Some(RefreshMode::Full)
+    }
+
+    /// Is Send books showing (or under the quick menu)?
+    fn sending(&self) -> bool {
+        match &self.screen {
+            Screen::Quick { back, .. } => matches!(**back, Screen::Send { .. }),
+            s => matches!(s, Screen::Send { .. }),
+        }
+    }
+
+    /// Should the web server be on? While Send books is up; not asleep.
+    /// Look after each event, turn it on or off, and say so with
+    /// [`set_server`](Self::set_server). A book half received when it's
+    /// turned off is given up with [`cancel_upload`](Self::cancel_upload).
+    pub fn wants_server(&self) -> bool {
+        self.sending()
+    }
+
+    /// How the web server is. The first call, with [`Server::Off`], says
+    /// that this runner has one: Send books is offered from then on.
+    /// Returns a refresh if what's on screen changed.
+    pub fn set_server(&mut self, s: Server) -> Option<RefreshMode> {
+        let s = Some(s);
+        if self.server == s {
+            return None;
+        }
+        let shown = self.sending() || (self.server.is_none() && matches!(self.screen, Screen::Library { .. }));
+        self.server = s;
+        shown.then(|| self.policy.decide(RefreshMode::Fast))
+    }
+
+    /// The web server, as last told; `None` if the runner has none.
+    pub fn server(&self) -> Option<&Server> {
+        self.server.as_ref()
+    }
+
     /// What the frontlight should show now: off while asleep.
     pub fn frontlight(&self) -> Frontlight {
         if matches!(self.screen, Screen::Sleep { .. }) {
@@ -2089,7 +2164,7 @@ impl<S: Storage> App<S> {
                     }
                     None => {
                         let library = match self.screen {
-                            Screen::Library { anchor: selected } | Screen::Detail { book: selected, .. } => selected,
+                            Screen::Library { anchor: selected } | Screen::Detail { book: selected, .. } | Screen::Send { library: selected } => selected,
                             _ => 0,
                         };
                         self.go_settings(library)
@@ -2706,6 +2781,7 @@ impl<S: Storage> App<S> {
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
             Screen::Settings { selected, reading, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected, reading.is_some())),
+            Screen::Send { .. } => self.draw_screen(fb, "send", self.send_state()),
             Screen::Sleep { book, .. } => {
                 let state = self.sleep_state(*book);
                 self.draw_screen(fb, "sleep", state.clone());
@@ -2810,6 +2886,7 @@ impl<S: Storage> App<S> {
             Screen::Library { anchor } => self.screen_tree("library", self.library_state(*anchor)),
             Screen::Detail { book, favorite } => self.screen_tree("detail", self.detail_state(*book, *favorite)),
             Screen::Settings { selected, reading, .. } => self.screen_tree("settings", self.settings_state(*selected, reading.is_some())),
+            Screen::Send { .. } => self.screen_tree("send", self.send_state()),
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
             Screen::Image { images, index, sideways, .. } => self.screen_tree("image", self.image_state(images.len(), *index, *sideways)),
@@ -2867,10 +2944,31 @@ impl<S: Storage> App<S> {
         t.set("tab", self.tab.name())
             .set("battery", self.battery.map(|b| b as Integer))
             .set("no_books", self.books.is_empty())
+            .set("can_send", self.server.is_some())
             .set("books", books)
             .set("count", self.books.len() as Integer)
             .set("current", self.current_state())
             .set("anchor", shelf.iter().position(|&i| i == selected).map(|p| p as Integer + 1));
+        t
+    }
+
+    /// Send books: `address` and `code` while the server is on, `error` if it
+    /// couldn't start, neither while it's starting; how many books came, and
+    /// the `last` one's title.
+    fn send_state(&self) -> Table {
+        let mut t = Table::new();
+        t.set("battery", self.battery.map(|b| b as Integer))
+            .set("received", self.received.len() as Integer)
+            .set("last", self.received.last().map(String::as_str));
+        match &self.server {
+            Some(Server::On { address, code }) => {
+                t.set("address", address.as_str()).set("code", code.as_str());
+            }
+            Some(Server::Failed(e)) => {
+                t.set("error", e.as_str());
+            }
+            _ => {}
+        }
         t
     }
 
@@ -4116,7 +4214,7 @@ pub(crate) mod tests {
     }
 
     /// The centre of the node whose tap is `tap`.
-    fn find_tap(n: &Node, tap: &str) -> Option<(u16, u16)> {
+    pub(crate) fn find_tap(n: &Node, tap: &str) -> Option<(u16, u16)> {
         if n.tap.as_deref() == Some(tap) {
             let c = n.rect.center();
             return Some((c.x as u16, c.y as u16));
@@ -4281,7 +4379,7 @@ pub(crate) mod tests {
     }
 
     /// Every text on screen, joined.
-    fn screen_text(n: &Node) -> String {
+    pub(crate) fn screen_text(n: &Node) -> String {
         let mut out = String::new();
         if let crate::ui::Kind::Text(t) = &n.kind {
             out.push_str(&t.text);

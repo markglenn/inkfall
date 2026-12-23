@@ -1,19 +1,20 @@
-//! The reader's web server on the PC's network: `--web PORT`, on this
-//! machine only (127.0.0.1). The server is `inkfall-web`, run by tokio on a
+//! The reader's web server on the PC's network, on this machine only
+//! (127.0.0.1): on while Send books is open, or all along with `--web PORT`. The server is `inkfall-web`, run by tokio on a
 //! thread of its own, as embassy will on the device; what it asks of the app
 //! comes to the main loop as messages.
 
 use std::{
     future::Future,
     io::Read,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     pin::Pin,
     rc::Rc,
     sync::{Arc, mpsc},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use inkfall_core::{app::App, display::RefreshMode, storage::Storage};
+use inkfall_core::{app::{App, Server}, display::RefreshMode, storage::Storage};
 use inkfall_web::{Access, Answer, Ask, CONNECTIONS, HTTP_BUFFER, Link};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -47,6 +48,57 @@ pub struct Web {
     asked: mpsc::Receiver<Message>,
     port: u16,
     code: String,
+    /// Dropped (or sent), it stops the server's thread.
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// The port tried first; if it's taken, any other.
+const PORT: u16 = 8080;
+
+/// The server, turned on and off as the app wants.
+pub struct Switch {
+    pub web: Option<Web>,
+    /// On from start to end: `--web`.
+    pub always: bool,
+}
+
+impl Switch {
+    /// Turn it on or off if the app wants that now. Call after each event,
+    /// before drawing: what the screen shows is then up to date.
+    pub fn follow<S: Storage>(&mut self, app: &mut App<S>) {
+        match (app.wants_server() || self.always, &self.web) {
+            (true, None) if app.server() == Some(&Server::Off) => {
+                // macOS lets two programs have a port, one on every address and
+                // one on this: ask whether anything answers there.
+                let taken = TcpStream::connect((Ipv4Addr::LOCALHOST, PORT)).is_ok();
+                let web = Web::listen(if taken { 0 } else { PORT }, app).or_else(|_| Web::listen(0, app));
+                let now = match &web {
+                    Ok(w) => w.state(),
+                    Err(e) => Server::Failed(e.to_string()),
+                };
+                app.set_server(now);
+                self.web = web.ok();
+            }
+            (false, on) => {
+                if on.is_some() {
+                    self.web = None; // stopped, its connections closed
+                    app.cancel_upload();
+                }
+                app.set_server(Server::Off);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        self.stop = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl Web {
@@ -64,14 +116,24 @@ impl Web {
         let (to, asked) = mpsc::channel();
         let link = ToApp { app: to, started: Instant::now() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        std::thread::Builder::new().name("web".into()).spawn(move || {
+        let (stop, stopped) = oneshot::channel();
+        let thread = std::thread::Builder::new().name("web".into()).spawn(move || {
             tokio::task::LocalSet::new().block_on(&rt, async {
-                if let Err(e) = serve(listener, link, access).await {
-                    eprintln!("web server: {e}");
+                tokio::select! {
+                    r = serve(listener, link, access) => if let Err(e) = r {
+                        eprintln!("web server: {e}");
+                    },
+                    _ = stopped => {}
                 }
             });
         })?;
-        Ok(Self { asked, port, code })
+        Ok(Self { asked, port, code, stop: Some(stop), thread: Some(thread) })
+    }
+
+    /// What the reader shows. Not "localhost", which may be another
+    /// program's port on IPv6.
+    pub fn state(&self) -> Server {
+        Server::On { address: format!("{}:{}", Ipv4Addr::LOCALHOST, self.port), code: self.code.clone() }
     }
 
     pub fn port(&self) -> u16 {
@@ -125,5 +187,67 @@ async fn serve(listener: TcpListener, link: ToApp, access: Access) -> std::io::R
             let _ = picoserve::Server::new_tokio(&router, &config, &mut buffer).serve(socket).await;
             drop(place);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkfall_core::{app::{BookFaces, Fonts}, font::Font, input::Event};
+    use std::io::Write;
+
+    struct Empty;
+    impl Storage for Empty {
+        type File = Vec<u8>;
+        fn list_books(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read(&mut self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn open(&mut self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    /// The server is up while Send books shows, and gone after, its port
+    /// free and connections closed.
+    #[test]
+    fn follows_the_screen() {
+        const FONT: &[u8] = include_bytes!("../../core/tests/fixtures/LiberationSans-Regular.ttf");
+        let f = || Font::from_bytes(FONT).unwrap();
+        let mut app = App::new(Empty, Fonts::new(f(), f(), BookFaces::regular(f())));
+        let mut web = Switch { web: None, always: false };
+        web.follow(&mut app);
+        assert!(web.web.is_none() && app.server() == Some(&Server::Off));
+        let mut codes = Vec::new();
+        for _ in 0..2 {
+            // The icon beside Settings, in the top right corner.
+            let opened = (360..470).step_by(6).any(|x| {
+                app.handle(Event::Tap { x, y: 38 });
+                if !app.wants_server() {
+                    app.handle(Event::Hold(inkfall_core::input::Button::Home));
+                }
+                app.wants_server()
+            });
+            assert!(opened, "Send books is offered");
+            web.follow(&mut app);
+            let port = web.web.as_ref().expect("on").port();
+            let Some(Server::On { address, code }) = app.server().cloned() else { panic!("the app wasn't told") };
+            assert_eq!(address, format!("127.0.0.1:{port}"));
+            codes.push(code);
+            let at = (Ipv4Addr::LOCALHOST, port);
+            let mut c = TcpStream::connect(at).unwrap();
+            c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut head = [0; 12];
+            c.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+            app.handle(Event::Home);
+            web.follow(&mut app);
+            assert!(web.web.is_none() && app.server() == Some(&Server::Off));
+            assert!(TcpStream::connect(at).is_err(), "nobody listens any more");
+            let _ = c.read_to_end(&mut Vec::new()); // ends: it was closed
+        }
+        assert_ne!(codes[0], codes[1], "a new code each time");
     }
 }

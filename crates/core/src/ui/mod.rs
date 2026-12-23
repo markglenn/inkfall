@@ -171,6 +171,34 @@ pub enum Kind {
     Progress { done: usize, total: usize },
     /// The Inkfall logo, `height` pixels tall.
     Logo { height: u32 },
+    /// A QR code, its squares all the same whole number of pixels.
+    Qr { code: Qr, scale: u32 },
+}
+
+/// A QR code's squares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qr {
+    side: u32,
+    /// Row by row; true is ink.
+    ink: Vec<bool>,
+}
+
+impl Qr {
+    /// The largest made: 57 squares a side, up to 213 bytes at the error
+    /// correction used (medium).
+    const MAX: qrcodegen_no_heap::Version = qrcodegen_no_heap::Version::new(10);
+
+    /// `text` as a code, or `None` if it's too long for one that phones
+    /// still read off the screen.
+    fn new(text: &str) -> Option<Self> {
+        use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+        let mut work = alloc::vec![0; Self::MAX.buffer_len()];
+        let mut out = work.clone();
+        let q = QrCode::encode_text(text, &mut work, &mut out, QrCodeEcc::Medium, Version::MIN, Self::MAX, None, true).ok()?;
+        let n = q.size();
+        let ink = (0..n * n).map(|i| q.get_module(i % n, i / n)).collect();
+        Some(Self { side: n as u32, ink })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +295,7 @@ fn kind_name(k: &Kind) -> &'static str {
         Kind::Cover { .. } => "cover",
         Kind::Progress { .. } => "progress",
         Kind::Logo { .. } => "logo",
+        Kind::Qr { .. } => "qr",
     }
 }
 
@@ -329,6 +358,12 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
             total: opt_int(t, "total")?.unwrap_or(100).max(0) as usize,
         },
         "logo" => Kind::Logo { height: opt_int(t, "size")?.unwrap_or(200).clamp(16, 800) as u32 },
+        "qr" => {
+            let words = t.index(1).and_then(Value::as_str).ok_or("qr needs words")?;
+            let code = Qr::new(words).ok_or("too long for a qr code")?;
+            let size = opt_int(t, "size")?.unwrap_or(200).clamp(16, WIDTH as i32) as u32;
+            Kind::Qr { scale: (size / code.side).max(1), code }
+        }
         other => return Err(format!("unknown node type \"{other}\"")),
     };
     path.push(kind_name(&kind));
@@ -339,7 +374,7 @@ fn node_from(v: &Value, path: &mut Vec<&'static str>) -> Result<Node, String> {
         Kind::Battery { .. } => &["size", "invert"],
         Kind::Cover { .. } => &["book", "size", "label"],
         Kind::Progress { .. } => &["done", "total"],
-        Kind::Logo { .. } => &["size"],
+        Kind::Logo { .. } | Kind::Qr { .. } => &["size"],
         _ => &[],
     };
     let container = matches!(kind, Kind::Column | Kind::Row);
@@ -445,6 +480,7 @@ pub fn icon_named(name: &str) -> Option<Icon> {
         "moon" => Icon::Moon,
         "light" => Icon::Light,
         "light_off" => Icon::LightOff,
+        "receive" => Icon::Receive,
         _ => return None,
     })
 }
@@ -647,6 +683,7 @@ fn measure(n: &Node, ctx: &Ctx<'_>, avail: i32) -> (i32, i32) {
         }
         Kind::Progress { .. } => (0, 8),
         Kind::Logo { height } => (logo_width(*height) as i32, *height as i32),
+        Kind::Qr { code, scale } => ((code.side * scale) as i32, (code.side * scale) as i32),
     };
     (
         n.width.unwrap_or(w + n.pad.left + n.pad.right),
@@ -798,6 +835,7 @@ fn draw(n: &Node, fb: &mut Framebuffer, ctx: &Ctx<'_>) {
         }
         Kind::Progress { done, total } => progress_bar(fb, inner, (*done, *total)),
         Kind::Logo { height } => draw_logo(fb, at, *height),
+        Kind::Qr { code, scale } => draw_qr(fb, at, code, *scale),
     }
     for c in &n.children {
         draw(c, fb, ctx);
@@ -855,6 +893,14 @@ fn draw_logo(fb: &mut Framebuffer, at: Point, height: u32) {
         Some(Pixel(at + Point::new(x, y), level))
     });
     let _ = fb.draw_iter(pixels);
+}
+
+fn draw_qr(fb: &mut Framebuffer, at: Point, code: &Qr, scale: u32) {
+    for (i, _) in code.ink.iter().enumerate().filter(|(_, ink)| **ink) {
+        let (x, y) = (i as u32 % code.side, i as u32 / code.side);
+        let r = Rectangle::new(at + Point::new((x * scale) as i32, (y * scale) as i32), Size::new(scale, scale));
+        let _ = fb.fill_solid(&r, INK);
+    }
 }
 
 /// A dithered cover centred in `bx` at `at`, or a framed placeholder with `label`.
@@ -1028,5 +1074,20 @@ mod tests {
     fn measure_is_available_to_scripts() {
         let n = tree("function screens.t() return space(ui.measure('Hello', 'ui', 22)) end").unwrap();
         assert_eq!(n.kind, Kind::Space(fonts().ui.measure("Hello", 22)));
+    }
+
+    #[test]
+    fn qr_codes_keep_whole_squares() {
+        let q = Qr::new("http://192.168.1.42").unwrap();
+        assert_eq!(q.side, 25, "version 2");
+        // A finder pattern in three corners: a 7x7 frame around a 3x3 block.
+        let n = q.side as usize;
+        for (x0, y0) in [(0, 0), (n - 7, 0), (0, n - 7)] {
+            for (x, y) in (0..49).map(|i| (i % 7, i / 7)) {
+                let ink = x == 0 || x == 6 || y == 0 || y == 6 || ((2..5).contains(&x) && (2..5).contains(&y));
+                assert_eq!(q.ink[(y0 + y) * n + x0 + x], ink);
+            }
+        }
+        assert!(Qr::new(&"x".repeat(213)).is_some() && Qr::new(&"x".repeat(214)).is_none());
     }
 }

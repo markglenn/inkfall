@@ -22,12 +22,14 @@ text     = kind("text")      -- text{"words", font=, size=, color=, wrap=, max_l
 icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}: back, bookmark, book,
                              -- compass, folder, settings, contents, text, info, library, image,
                              -- hash, bookmark_add, bookmark_remove, bookmarks, delete,
-                             -- sun, sun_dim, flame, refresh, moon, light, light_off
+                             -- sun, sun_dim, flame, refresh, moon, light, light_off, receive
 battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
                              -- ("full": the sleep cover or the viewed image, at its own size)
 progress = kind("progress")  -- progress{done=, total=, height=}
 logo     = kind("logo")      -- logo{size=height}: the Inkfall falling quill and wordmark
+qr       = kind("qr")        -- qr{"words", size=}: a QR code, at most `size` a side. Leave
+                             -- paper around it, four of its squares wide, for phones to find it.
 
 -- Empty room along the parent's axis: space(16), or space{grow = 1} to take what's left.
 function space(n)

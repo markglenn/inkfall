@@ -1144,7 +1144,8 @@ implements with the PC's network, so it can be checked there first.
       `Host` names that aren't the reader's). What it asks of the app are
       messages (`Link`, `Ask`), answered between frames. The simulator
       serves it with `--web PORT`, on this PC only, with tokio on a thread
-      of its own; the device needs a `Link` over an embassy channel, and
+      of its own; the device needs a `Link` over an embassy channel, to follow
+      `App::wants_server` (the radio with it), and
       `picoserve`'s `embassy` feature (it compiles for the S3).
     - Done (2026-12-21), the page and the code. `crates/web/ui` (Svelte 5):
       the books with their covers, sending by drop or picker with progress,
@@ -1157,9 +1158,20 @@ implements with the PC's network, so it can be checked there first.
       half a minute); a browser that gave it keeps a key
       (`.inkfall/web-key`), so it's asked once. The key travels over plain
       HTTP: fine at home, not on a network one doesn't trust.
-    - Next: the "Send books" screen, which turns the server on and shows the
-      address, the code and a QR code; the simulator prints the code in the
-      terminal until then. Later: forgetting the browsers that signed in (a
+    - Done (2026-12-23), the "Send books" screen (`screens.send`), from an
+      icon in the library's header, and a button when the card has no books.
+      It shows the address, as a QR code too, the code, and what has been
+      received. The server is on only while it's up (under the quick menu
+      too, not asleep), with a new code each time. The app says when it
+      wants it (`App::wants_server`); the runner turns it on or off and says
+      how it is (`App::set_server`: off, on with its address and code, or
+      why it failed). A runner that never calls that has no server, and
+      nothing is offered (QEMU). QR codes are a UI node, `qr`, for plugins
+      too (`qrcodegen-no-heap`). A new icon: rerun `make-fonts.sh`.
+      The simulator's server is still for this PC only, so a phone can't
+      reach it.
+    - Later: signing in by the QR code itself (the code in the address's
+      fragment, read by the page); forgetting the browsers that signed in (a
       new key).
     - On the device (step 8): FAT's rename doesn't replace, so the driver
       deletes first; and it must not delete or replace a file the counting
