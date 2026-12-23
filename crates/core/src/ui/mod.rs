@@ -481,6 +481,8 @@ pub fn icon_named(name: &str) -> Option<Icon> {
         "light" => Icon::Light,
         "light_off" => Icon::LightOff,
         "receive" => Icon::Receive,
+        "search" => Icon::Search,
+        "shift" => Icon::Shift,
         _ => return None,
     })
 }

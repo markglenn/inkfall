@@ -23,6 +23,7 @@ use crate::{
     font::Font,
     hyphen::Hyphenator,
     input::Event,
+    keyboard::{Keyboard, Pressed, fold},
     library::{self, BookInfo, Kind},
     image::{Bitmap, Depth, Gray},
     reader::{self, EpubReader, PageBox, PageCounts, PageHint, Position},
@@ -406,6 +407,10 @@ enum Screen<F> {
     /// Send books: the web server's address and code. It's on while this
     /// screen is up ([`App::wants_server`]). `library`: as in Settings.
     Send { library: usize },
+    /// Search the library by title and author: what's typed on `board`, the
+    /// books found, `page` by page. `typing`: the keyboard is up. `library`:
+    /// as in Settings.
+    Search { board: Keyboard, typing: bool, page: usize, library: usize },
     /// Asleep, showing `book`'s cover; any event wakes to `back`.
     Sleep { book: Option<usize>, back: alloc::boxed::Box<Screen<F>> },
     /// The menu of the book open: `reading` is its reader, kept as it was;
@@ -429,7 +434,8 @@ enum Screen<F> {
     Note { text: String, at: Position, reading: alloc::boxed::Box<Screen<F>> },
     /// A plugin's view (`inkfall.show`), over `back`: drawn on it if
     /// `over_page`, else on a screen of its own. It's told the actions.
-    Plugin { id: String, over_page: bool, back: alloc::boxed::Box<Screen<F>> },
+    /// `typing`: the keyboard over it (`inkfall.type`).
+    Plugin { id: String, over_page: bool, typing: Option<alloc::boxed::Box<Typing>>, back: alloc::boxed::Box<Screen<F>> },
     /// The quick menu, pulled down from the top over `back`: the light,
     /// the font size and a few buttons. `focus`: the item the buttons are
     /// on (see [`QUICK_ITEMS`]). `opened`: the settings when it opened (it
@@ -593,6 +599,16 @@ enum Converting<F> {
     /// By the worker that counts pages: the folder asked for, and the
     /// percent it last told.
     Away(Option<(String, u8)>),
+}
+
+/// The keyboard, asking something for a plugin.
+struct Typing {
+    board: Keyboard,
+    title: String,
+    /// The words on its last key, if not "Done".
+    done: Option<String>,
+    /// The plugin had no view showing: there's only the keyboard.
+    alone: bool,
 }
 
 /// The web server that receives books, as the runner tells it (see
@@ -1405,6 +1421,7 @@ impl<S: Storage> App<S> {
                 | Screen::Detail { .. }
                 | Screen::Settings { .. }
                 | Screen::Send { .. }
+                | Screen::Search { .. }
                 | Screen::Menu { .. }
                 | Screen::Contents { .. }
                 | Screen::Image { .. }
@@ -1444,6 +1461,10 @@ impl<S: Storage> App<S> {
                 }
                 if action == "nav:settings" {
                     return Some(self.go_settings(anchor));
+                }
+                if action == "nav:search" {
+                    self.screen = Screen::Search { board: Keyboard::default(), typing: true, page: 0, library: anchor };
+                    return Some(RefreshMode::Full);
                 }
                 if action == "nav:send" {
                     return self.go_send(anchor);
@@ -1660,6 +1681,7 @@ impl<S: Storage> App<S> {
                     _ => return None,
                 }
             }
+            Screen::Search { .. } => self.search_event(action)?,
             Screen::Send { library } => {
                 let library = *library;
                 match action {
@@ -1715,6 +1737,10 @@ impl<S: Storage> App<S> {
                 // Anything else puts the note away.
                 _ => self.resume_fast(),
             },
+            Screen::Plugin { typing: Some(_), .. } => {
+                let mode = self.typing_event(action)?;
+                return Some(self.policy.decide(mode));
+            }
             Screen::Plugin { id, .. } => {
                 let id = id.clone();
                 return self.view_action(&id, action);
@@ -2025,6 +2051,153 @@ impl<S: Storage> App<S> {
         RefreshMode::Full
     }
 
+    /// The books whose title and author have every word of `typed`, each at
+    /// the start of a word; none for no words.
+    fn search(&self, typed: &str) -> Vec<usize> {
+        let typed = fold(typed);
+        let words: Vec<&str> = typed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let has = |b: &BookInfo| {
+            let text = fold(&alloc::format!("{} {}", b.title, b.author.as_deref().unwrap_or("")));
+            words.iter().all(|w| text.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w)))
+        };
+        (0..self.books.len()).filter(|&i| has(&self.books[i])).collect()
+    }
+
+    /// How many books found fit on the search screen, as its script says.
+    fn search_page_size(&self, typing: bool) -> usize {
+        let mut t = Table::new();
+        t.set("typing", typing);
+        let n = match self.ui.borrow_mut().as_mut() {
+            Ok(ui) => ui.call_screen("search_page_size", t).ok().and_then(|v| v.as_integer()),
+            Err(_) => None,
+        };
+        n.filter(|&n| n > 0).map_or(4, |n| n as usize)
+    }
+
+    fn search_event(&mut self, action: Action) -> Option<RefreshMode> {
+        let tap = match action {
+            Action::Tap { x, y } => self.tap_action(x, y)?,
+            _ => String::new(),
+        };
+        let Screen::Search { board, typing, page, library } = &mut self.screen else { return None };
+        match action {
+            Action::Back => {
+                let library = *library;
+                return Some(self.go_library(library));
+            }
+            Action::Prev => *page = page.checked_sub(1)?,
+            Action::Next => {
+                let (typing, next, text) = (*typing, *page + 1, String::from(board.text()));
+                if next * self.search_page_size(typing) >= self.search(&text).len() {
+                    return None;
+                }
+                let Screen::Search { page, .. } = &mut self.screen else { return None };
+                *page = next;
+            }
+            // The keyboard away, for more of what's found; and back.
+            Action::Select => (*typing, *page) = (!*typing, 0),
+            Action::Tap { .. } => {
+                if tap == "back" {
+                    let library = *library;
+                    return Some(self.go_library(library));
+                }
+                if let Some(i) = tap.strip_prefix("book:") {
+                    let i = i.parse().ok().filter(|&i: &usize| i < self.books.len())?;
+                    return self.activate(i);
+                }
+                if tap == "type" {
+                    if *typing {
+                        return None;
+                    }
+                    (*typing, *page) = (true, 0);
+                } else {
+                    match board.press(&tap)? {
+                        Pressed::Text => *page = 0,
+                        Pressed::Keys => {}
+                        Pressed::Done => (*typing, *page) = (false, 0),
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(RefreshMode::Fast)
+    }
+
+    /// The search screen: the keyboard's state (as [`Keyboard::state`]),
+    /// `typing`, how many were found (`count`), the page of them showing
+    /// (`books`) and the number of its first.
+    fn search_state(&self, board: &Keyboard, typing: bool, page: usize) -> Table {
+        let found = self.search(board.text());
+        let per = self.search_page_size(typing);
+        let first = (page * per).min(found.len().saturating_sub(1) / per * per);
+        let mut books = Table::new();
+        for &i in found.iter().skip(first).take(per) {
+            books.push(self.book_state(i));
+        }
+        let mut t = board.state();
+        t.set("battery", self.battery.map(|b| b as Integer))
+            .set("typing", typing)
+            .set("count", found.len() as Integer)
+            .set("first", first as Integer + 1)
+            .set("books", books);
+        t
+    }
+
+    /// The keyboard for plugin `id`, over its view if that's showing.
+    fn start_typing(&mut self, id: String, title: String, text: &str, done: Option<String>) -> RefreshMode {
+        let new = |alone| Some(alloc::boxed::Box::new(Typing { board: Keyboard::new(text), title: title.clone(), done: done.clone(), alone }));
+        if let Screen::Plugin { id: showing, typing, .. } = &mut self.screen
+            && *showing == id
+        {
+            let alone = typing.as_ref().is_some_and(|t| t.alone);
+            *typing = new(alone);
+            return RefreshMode::Full;
+        }
+        let back = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
+        self.screen = Screen::Plugin { id, over_page: false, typing: new(true), back: alloc::boxed::Box::new(back) };
+        RefreshMode::Full
+    }
+
+    /// An action on the keyboard over a plugin's view.
+    fn typing_event(&mut self, action: Action) -> Option<RefreshMode> {
+        let tap = match action {
+            Action::Tap { x, y } => self.tap_action(x, y)?,
+            Action::Back => String::from("back"),
+            Action::Select => String::from("board:done"),
+            _ => return None,
+        };
+        let Screen::Plugin { id, typing, .. } = &mut self.screen else { return None };
+        let board = &mut typing.as_mut()?.board;
+        if tap != "back" && board.press(&tap)? != Pressed::Done {
+            return Some(RefreshMode::Fast);
+        }
+        // Away with it first: what the plugin does next is on its view, or
+        // on the screen it asked from.
+        let id = id.clone();
+        let t = typing.take()?;
+        if t.alone {
+            self.close_view(&id);
+        }
+        let text = (tap != "back").then(|| t.board.text());
+        self.plugins(|ui| ui.typed(&id, text));
+        self.obey(0);
+        // Asked from the book's menu, and nothing shown: back to the book,
+        // as for its other items.
+        if t.alone && matches!(self.screen, Screen::Menu { .. }) {
+            self.resume(None);
+        }
+        Some(RefreshMode::Full)
+    }
+
+    fn typing_state(&self, t: &Typing) -> Table {
+        let mut s = t.board.state();
+        s.set("battery", self.battery.map(|b| b as Integer)).set("title", t.title.as_str()).set("done", t.done.as_deref());
+        s
+    }
+
     /// Open Send books, if there's a server to turn on.
     fn go_send(&mut self, library: usize) -> Option<RefreshMode> {
         self.server.as_ref()?;
@@ -2164,7 +2337,7 @@ impl<S: Storage> App<S> {
                     }
                     None => {
                         let library = match self.screen {
-                            Screen::Library { anchor: selected } | Screen::Detail { book: selected, .. } | Screen::Send { library: selected } => selected,
+                            Screen::Library { anchor: selected } | Screen::Detail { book: selected, .. } | Screen::Send { library: selected } | Screen::Search { library: selected, .. } => selected,
                             _ => 0,
                         };
                         self.go_settings(library)
@@ -2781,6 +2954,8 @@ impl<S: Storage> App<S> {
             Screen::Reader { book, body, lines, page } => self.render_reader(fb, &self.books[*book], body, lines, *page),
             Screen::Epub { book, reader } => self.render_epub(fb, &self.books[*book], reader),
             Screen::Settings { selected, reading, .. } => self.draw_screen(fb, "settings", self.settings_state(*selected, reading.is_some())),
+            Screen::Search { board, typing, page, .. } => self.draw_screen(fb, "search", self.search_state(board, *typing, *page)),
+            Screen::Plugin { typing: Some(t), .. } => self.draw_screen(fb, "typing", self.typing_state(t)),
             Screen::Send { .. } => self.draw_screen(fb, "send", self.send_state()),
             Screen::Sleep { book, .. } => {
                 let state = self.sleep_state(*book);
@@ -2798,7 +2973,7 @@ impl<S: Storage> App<S> {
                 }
                 self.draw_screen(fb, "note", self.note_state(text));
             }
-            Screen::Plugin { id, over_page, back } => {
+            Screen::Plugin { id, over_page, back, .. } => {
                 if *over_page {
                     self.draw(fb, back);
                 }
@@ -2886,6 +3061,8 @@ impl<S: Storage> App<S> {
             Screen::Library { anchor } => self.screen_tree("library", self.library_state(*anchor)),
             Screen::Detail { book, favorite } => self.screen_tree("detail", self.detail_state(*book, *favorite)),
             Screen::Settings { selected, reading, .. } => self.screen_tree("settings", self.settings_state(*selected, reading.is_some())),
+            Screen::Search { board, typing, page, .. } => self.screen_tree("search", self.search_state(board, *typing, *page)),
+            Screen::Plugin { typing: Some(t), .. } => self.screen_tree("typing", self.typing_state(t)),
             Screen::Send { .. } => self.screen_tree("send", self.send_state()),
             Screen::Menu { selected, reading } => self.screen_tree("menu", self.menu_state(*selected, reading)),
             Screen::Contents { selected, reading } => self.screen_tree("contents", self.contents_state(*selected, reading)),
@@ -3442,6 +3619,7 @@ impl<S: Storage> App<S> {
         for c in commands {
             let r = match c {
                 Command::Show { plugin, over_page } => self.show_view(plugin, over_page),
+                Command::Type { plugin, title, text, done } => Some(self.start_typing(plugin, title, &text, done)),
                 Command::Close { plugin } => self.close_view(&plugin),
                 Command::Refresh { full, .. } => Some(if full { RefreshMode::Full } else { RefreshMode::Fast }),
                 Command::Save { plugin } => {
@@ -3470,14 +3648,17 @@ impl<S: Storage> App<S> {
     /// Plugin `id`'s view, over the screen showing (in place of its own
     /// view, if that's showing).
     fn show_view(&mut self, id: String, over_page: bool) -> Option<RefreshMode> {
-        if let Screen::Plugin { id: showing, over_page: over, .. } = &mut self.screen
+        if let Screen::Plugin { id: showing, over_page: over, typing, .. } = &mut self.screen
             && *showing == id
         {
             *over = over_page;
+            if let Some(t) = typing {
+                t.alone = false; // there's a view under it now
+            }
             return Some(RefreshMode::Fast);
         }
         let back = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
-        self.screen = Screen::Plugin { id, over_page, back: alloc::boxed::Box::new(back) };
+        self.screen = Screen::Plugin { id, over_page, typing: None, back: alloc::boxed::Box::new(back) };
         Some(if over_page { RefreshMode::Fast } else { RefreshMode::Full })
     }
 
@@ -6259,5 +6440,178 @@ pub(crate) mod tests {
         a.handle(Event::Next);
         a.collect();
         assert_eq!(*sent.borrow(), [ToWorker::Convert("X".into()), ToWorker::Pause(Pause::All), ToWorker::Pause(Pause::Nothing)]);
+    }
+
+    fn type_keys(a: &mut App<Mem>, keys: &str) {
+        for c in keys.chars() {
+            tap(a, &format!("key:{c}"));
+        }
+    }
+
+    #[test]
+    fn searches_the_library_by_title_and_author() {
+        let mut a = app();
+        let n = a.books.len();
+        for (i, (title, author)) in [("Émile's Garden", "Zoë Łem"), ("The Garden Party", "K. Mansfield")].into_iter().enumerate() {
+            a.books[i].title = title.into();
+            a.books[i].author = Some(author.into());
+        }
+        assert_eq!(a.search("garden"), [0, 1]);
+        assert_eq!(a.search("GARD emiles"), [0], "every word, from its start, in any order");
+        assert_eq!(a.search("zoe lem"), [0], "authors too, accents or not");
+        assert!(a.search("arden").is_empty() && a.search(" .").is_empty() && a.search("").is_empty());
+
+        tap(&mut a, "nav:search");
+        assert!(matches!(a.screen, Screen::Search { typing: true, .. }));
+        type_keys(&mut a, "gard");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("2 books") && text.contains("The Garden Party"), "{text}");
+        type_keys(&mut a, "x");
+        assert!(screen_text(&a.current_tree().unwrap()).contains("Nothing found"));
+        tap(&mut a, "board:delete");
+        // Done puts the keyboard away; a tap on the field brings it back.
+        tap(&mut a, "board:done");
+        assert!(find_tap(&a.current_tree().unwrap(), "key:q").is_none());
+        tap(&mut a, "type");
+        assert!(find_tap(&a.current_tree().unwrap(), "key:q").is_some());
+        // Pulled over by the quick menu and back, it's as it was.
+        a.handle(Event::Swipe { x0: 240, y0: 4, x1: 240, y1: 360 });
+        a.handle(Event::Home);
+        assert!(matches!(&a.screen, Screen::Search { board, .. } if board.text() == "gard"));
+        tap(&mut a, "book:1");
+        assert!(!matches!(a.screen, Screen::Search { .. }), "opened");
+        a.screen = Screen::Search { board: Keyboard::new("gard"), typing: true, page: 0, library: 1 };
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Library { anchor: 1 }));
+
+        // More than fit: the buttons turn the pages, and stop at the ends.
+        while a.books.len() < 12 {
+            let b = library::info(&mut a.storage, a.books[a.books.len() % n].file.clone());
+            a.books.push(b);
+        }
+        for b in &mut a.books {
+            b.title = "Same".into();
+        }
+        a.screen = Screen::Search { board: Keyboard::new("same"), typing: true, page: 0, library: 0 };
+        let per = a.search_page_size(true);
+        assert!((2..12).contains(&per) && a.search_page_size(false) > per);
+        assert_eq!(a.handle(Event::Prev), None);
+        assert!(a.handle(Event::Next).is_some());
+        assert!(screen_text(&a.current_tree().unwrap()).contains(&format!("{}–", per + 1)));
+        while a.handle(Event::Next).is_some() {}
+        assert!(screen_text(&a.current_tree().unwrap()).contains(" of 12"));
+        let Screen::Search { page, .. } = a.screen else { unreachable!() };
+        assert_eq!(page, 11 / per);
+    }
+
+    /// Text longer than the field shows its end, where the caret is.
+    #[test]
+    fn a_long_search_shows_its_end() {
+        let mut a = app();
+        let typed = format!("{} the énd", "é".repeat(60));
+        a.screen = Screen::Search { board: Keyboard::new(&typed), typing: true, page: 0, library: 0 };
+        let text = screen_text(&a.current_tree().unwrap());
+        let shown = text.lines().find(|l| l.ends_with(" the énd")).expect("its end");
+        assert!((15..60).contains(&shown.chars().count()), "{shown}");
+    }
+
+    /// Every key of every layer can be hit where it's drawn, and types what
+    /// it shows.
+    #[test]
+    fn keys_are_where_they_are_drawn() {
+        fn taps(n: &Node, out: &mut Vec<String>) {
+            out.extend(n.tap.clone().filter(|t| t.starts_with("key:")));
+            n.children.iter().for_each(|c| taps(c, out));
+        }
+        let mut a = app();
+        for layer in ["letters", "symbols", "more"] {
+            let mut board = Keyboard::default();
+            board.press(&format!("board:{layer}"));
+            let mut keys = Vec::new();
+            a.screen = Screen::Search { board: board.clone(), typing: true, page: 0, library: 0 };
+            taps(&a.current_tree().unwrap(), &mut keys);
+            assert!(keys.len() >= 27, "{keys:?}");
+            for k in keys {
+                a.screen = Screen::Search { board: board.clone(), typing: true, page: 0, library: 0 };
+                tap(&mut a, &k);
+                assert!(matches!(&a.screen, Screen::Search { board, .. } if board.text() == &k[4..]), "{k}");
+            }
+        }
+    }
+
+    /// No tap on the keyboard is lost: between keys, the nearest one has it.
+    #[test]
+    fn there_are_no_gaps_between_keys() {
+        for layer in ["letters", "symbols", "more"] {
+            let mut board = Keyboard::default();
+            board.press(&format!("board:{layer}"));
+            let mut a = app();
+            a.screen = Screen::Search { board, typing: true, page: 0, library: 0 };
+            let tree = a.current_tree().unwrap();
+            let (_, first) = find_tap(&tree, if layer == "letters" { "key:q" } else if layer == "symbols" { "key:1" } else { "key:~" }).unwrap();
+            for y in (first as i32 - 35)..HEIGHT as i32 {
+                for x in 0..WIDTH as i32 {
+                    let hit = tree.hit(x, y).unwrap_or("nothing");
+                    assert!(hit.starts_with("key:") || hit.starts_with("board:"), "{layer}: {hit} at {x}, {y}");
+                }
+            }
+        }
+    }
+
+    const ASKER: &str = r#"
+        return { api = 1, menu = {
+          { label = "Name it", run = function()
+            inkfall.type{ title = "A name", text = "ab", label = "Save", done = function(t)
+              data.got = t or "left"
+              inkfall.save()
+            end }
+          end },
+          { label = "View", run = function()
+            local got = "nothing"
+            inkfall.show{
+              draw = function() return row{ tap = "ask", height = 80, text{ "got " .. got } } end,
+              handle = function(a)
+                if a.tap == "ask" then inkfall.type{ done = function(t) got = t or "left" end } return true end
+              end,
+            }
+          end },
+        } }
+    "#;
+
+    #[test]
+    fn plugins_ask_for_text_on_the_keyboard() {
+        let mut a = reading_with(&[("asker", ASKER)]);
+        let data = |a: &App<Mem>| String::from_utf8(a.storage.1.borrow().get("plugin.asker").cloned().unwrap_or_default()).unwrap();
+        // From the menu, with no view: back to the book after.
+        a.handle(Event::Power);
+        tap(&mut a, "item:plugin:asker:1");
+        let text = screen_text(&a.current_tree().unwrap());
+        assert!(text.contains("A name") && text.contains("Save"), "{text}");
+        type_keys(&mut a, "c");
+        tap(&mut a, "board:done");
+        assert!(matches!(a.screen, Screen::Epub { .. }));
+        settle(&mut a);
+        assert!(data(&a).contains(r#"["got"]="abc""#), "{}", data(&a));
+        // Left: told so.
+        a.handle(Event::Power);
+        tap(&mut a, "item:plugin:asker:1");
+        a.handle(Event::Home);
+        assert!(matches!(a.screen, Screen::Epub { .. }));
+        settle(&mut a);
+        assert!(data(&a).contains(r#"["got"]="left""#), "{}", data(&a));
+        // Over its view: back to that.
+        a.handle(Event::Power);
+        tap(&mut a, "item:plugin:asker:2");
+        tap(&mut a, "ask");
+        type_keys(&mut a, "hi");
+        a.handle(Event::Sleep);
+        a.handle(Event::Power);
+        tap(&mut a, "board:done");
+        assert!(matches!(a.screen, Screen::Plugin { typing: None, .. }));
+        assert!(screen_text(&a.current_tree().unwrap()).contains("got hi"));
+        // All the way to the library from the keyboard.
+        tap(&mut a, "ask");
+        a.handle(Event::Hold(Button::Home));
+        assert!(matches!(a.screen, Screen::Library { .. }));
     }
 }

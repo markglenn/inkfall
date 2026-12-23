@@ -126,6 +126,7 @@ Requests (done once the plugin's function returns):
 |---|---|
 | `inkfall.show(view)` | Show `view`: `{ draw = function() return tree end, handle = function(action) … end, over_page = bool }`. It replaces the plugin's view if one is showing, else goes over the screen showing (on it with `over_page`, else on a screen of its own). |
 | `inkfall.close()` | Back from its view. |
+| `inkfall.type{ title =, text =, label =, done = function(text) … end }` | Ask for a line of text on the on-screen keyboard, starting from `text` (up to 200 characters). `label` is what its last key says ("Done"). Then `done` is called, back where it was asked: with the text, or nil if the keyboard was left. |
 | `inkfall.refresh("fast"/"full")` | Redraw the screen. |
 | `inkfall.save()` | Write `data` to the card (at the next idle moment; at once before sleeping). |
 | `inkfall.emit(event, payload)` | `on_<event>(payload)` for the other plugins, after this call. |

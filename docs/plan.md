@@ -1122,6 +1122,13 @@ implements with the PC's network, so it can be checked there first.
 - Joining a network: a list of networks found, and a password typed on an
   on-screen keyboard (a new screen, which plugins can use too). Networks
   saved in `.inkfall/wifi`.
+  - Done (2026-12-23), the keyboard (`keyboard.rs`; drawn by `keyboard` in
+    `screens.lua`): letters with shift and caps lock, and two layers of
+    symbols, so all of ASCII. Each key is a fast refresh, with the usual
+    full one every so many. Used by the library's search (step 19) and by
+    plugins (`inkfall.type`).
+  - Later: moving the caret (it types and deletes at the end), accented
+    letters (a long press), other layouts.
 - HTTPS: most catalogs need TLS (`embedded-tls` or `esp-mbedtls`), with a
   CA bundle on the card. Tens of KB of RAM while a connection is open.
 - Uses, in order:
@@ -1228,7 +1235,9 @@ The first of our own features built as plugins (step 14).
   reading session in the simulator.
 
 ### 19. Library: search, sorting, folders
-- Search by title and author (an on-screen keyboard, step 15).
+- Search by title and author (an on-screen keyboard, step 15). Done
+  (2026-12-23): from the library's header, found as you type; every word
+  has to start a word of the title or author, accents and case aside.
 - Sort by title, author, recently opened, recently added; a cover grid as
   well as the list.
 - Folders on the card as a browser, or as collections (the Collections

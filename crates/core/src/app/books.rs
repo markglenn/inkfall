@@ -70,7 +70,7 @@ fn valid_name(name: &str) -> bool {
 /// The page of a book that's gone becomes the library.
 fn renumber<F>(screen: &mut Screen<F>, same: &dyn Fn(usize) -> Option<usize>, near: &dyn Fn(usize) -> usize) {
     match screen {
-        Screen::Library { anchor } | Screen::Send { library: anchor } => *anchor = near(*anchor),
+        Screen::Library { anchor } | Screen::Send { library: anchor } | Screen::Search { library: anchor, .. } => *anchor = near(*anchor),
         Screen::Detail { book, .. } | Screen::Reader { book, .. } | Screen::Epub { book, .. } => match same(*book) {
             Some(i) => *book = i,
             None => *screen = Screen::Library { anchor: near(*book) },
@@ -362,7 +362,7 @@ impl<S: Storage> App<S> {
         };
         let refresh = match showing {
             // Full, as covers' grays need (and as turning the shelf's pages).
-            Screen::Library { .. } => true,
+            Screen::Library { .. } | Screen::Search { .. } => true,
             Screen::Detail { book, .. } => changed.contains(&self.books[*book].file),
             _ => false,
         };

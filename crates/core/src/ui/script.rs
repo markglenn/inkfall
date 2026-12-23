@@ -116,6 +116,9 @@ pub enum Command {
     Close { plugin: String },
     /// Redraw the screen.
     Refresh { plugin: String, full: bool },
+    /// The keyboard (`inkfall.type`): what to ask, what's typed already,
+    /// and the words on its last key.
+    Type { plugin: String, title: String, text: String, done: Option<String> },
     /// Write its data to the card.
     Save { plugin: String },
     /// `on_<event>(payload)` to the other plugins.
@@ -218,6 +221,12 @@ impl Ui {
                 "show" => Command::Show { plugin, over_page: c.boolean(2) },
                 "close" => Command::Close { plugin },
                 "refresh" => Command::Refresh { plugin, full: c.str(2) == Some("full") },
+                "type" => Command::Type {
+                    plugin,
+                    title: String::from(c.str(2).unwrap_or("")),
+                    text: String::from(c.str(3).unwrap_or("")),
+                    done: c.str(4).map(String::from),
+                },
                 "save" => Command::Save { plugin },
                 "emit" => Command::Emit { plugin, event: String::from(c.str(2).unwrap_or("")), payload: c.value(3) },
                 other => return Err(Error::runtime(format!("unknown request \"{other}\""))),
@@ -341,7 +350,7 @@ impl Ui {
         }
         self.unload(id);
         // What it asked for in the call that failed isn't done.
-        self.bridge.borrow_mut().commands.retain(|c| !matches!(c, Command::Show { plugin, .. } | Command::Save { plugin } | Command::Emit { plugin, .. } if plugin == id));
+        self.bridge.borrow_mut().commands.retain(|c| !matches!(c, Command::Show { plugin, .. } | Command::Type { plugin, .. } | Command::Save { plugin } | Command::Emit { plugin, .. } if plugin == id));
     }
 
     /// Call `func` (one of plugins.lua's `__plugin_*`) for plugin `id` with
@@ -441,6 +450,12 @@ impl Ui {
 
     /// The tree of plugin `id`'s view, not laid out; `None` if it has none
     /// open or failed drawing it (then it's stopped).
+    /// What was typed for plugin `id`'s `inkfall.type`; `None` if it was
+    /// left.
+    pub fn typed(&mut self, id: &str, text: Option<&str>) {
+        let text = text.map_or(Value::Nil, Value::from);
+        self.call(id, "__plugin_typed", &[text], BUDGET);
+    }
     pub fn view(&mut self, id: &str) -> Option<Node> {
         let v = self.call(id, "__plugin_view_draw", &[], BUDGET)?.into_iter().next().unwrap_or(Value::Nil);
         self.node(id, &v)

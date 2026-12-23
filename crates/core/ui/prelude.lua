@@ -22,7 +22,8 @@ text     = kind("text")      -- text{"words", font=, size=, color=, wrap=, max_l
 icon     = kind("icon")      -- icon{"book", size=, filled=, invert=}: back, bookmark, book,
                              -- compass, folder, settings, contents, text, info, library, image,
                              -- hash, bookmark_add, bookmark_remove, bookmarks, delete,
-                             -- sun, sun_dim, flame, refresh, moon, light, light_off, receive
+                             -- sun, sun_dim, flame, refresh, moon, light, light_off, receive,
+                             -- search, shift
 battery  = kind("battery")   -- battery{percent, size=}
 cover    = kind("cover")     -- cover{book=index, size="thumb"|"large"|"full", label=}
                              -- ("full": the sleep cover or the viewed image, at its own size)

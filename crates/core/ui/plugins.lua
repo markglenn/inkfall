@@ -12,7 +12,7 @@ local ask, tell, measure = __ask, __tell, __measure
 __ask, __tell = nil, nil
 
 plugins = {}
-local envs, views = {}, {}
+local envs, views, typing = {}, {}, {}
 
 -- Saved data: a Lua literal of strings, numbers, booleans and tables of
 -- them (functions and the like are left out).
@@ -77,6 +77,13 @@ local function api(id)
   function inkfall.close()
     views[id] = nil
     tell("close", id)
+  end
+  function inkfall.type(ask)
+    if type(ask) ~= "table" or type(ask.done) ~= "function" then
+      error("inkfall.type: give a table with a done function", 2)
+    end
+    typing[id] = ask.done
+    tell("type", id, tostring(ask.title or ""), tostring(ask.text or ""), ask.label and tostring(ask.label))
   end
   function inkfall.refresh(mode)
     tell("refresh", id, mode == "full" and "full" or "fast")
@@ -155,7 +162,7 @@ function __plugin_load(id, source, saved)
 end
 
 function __plugin_unload(id)
-  plugins[id], envs[id], views[id] = nil, nil, nil
+  plugins[id], envs[id], views[id], typing[id] = nil, nil, nil, nil
 end
 
 -- p[field](...), if it's a function.
@@ -216,6 +223,15 @@ function __plugin_view_handle(id, action)
     return v.handle(action) and true or false
   end
   return false
+end
+
+-- What was typed for inkfall.type; nil if it was left.
+function __plugin_typed(id, text)
+  local done = typing[id]
+  typing[id] = nil
+  if done then
+    done(text)
+  end
 end
 
 -- A plugin's data, ready to write.

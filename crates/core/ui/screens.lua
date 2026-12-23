@@ -2,7 +2,8 @@
 -- a tree of nodes (see prelude.lua); Rust lays it out and draws it.
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
---   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send",
+--   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send", "nav:search",
+-- "type" (the search field), the keyboard's (crates/core/src/keyboard.rs),
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
 --   "section:<text|controls|plugins>", "plugin:<index>", "plugin_settings:<id>",
 --   "item:<menu item>",
@@ -204,6 +205,7 @@ function screens.library(s)
       space{ grow = 1 },
       s.battery and text{ s.battery .. "%", size = 20, color = "gray" },
       s.battery and battery{ s.battery, size = 32 },
+      not s.no_books and row{ tap = "nav:search", pad = { 0, 0, 0, 6 }, icon{ "search", size = 28 } },
       s.can_send and row{ tap = "nav:send", pad = { 0, 0, 0, 6 }, icon{ "receive", size = 28 } },
       row{ tap = "nav:settings", pad = { 0, 0, 0, 6 }, icon{ "settings", size = 28 } },
     },
@@ -214,6 +216,160 @@ function screens.library(s)
       #books > 0 and text{ where, size = 18, color = "gray", pad = { 0, 0, 9, 0 } },
     },
     shelf,
+  }
+end
+
+-- The keyboard ---------------------------------------------------------------
+
+local KEY_H, KEY_GAP, BOARD_SIDE = 70, 6, 8
+local BOARD_PAD = 12   -- above and below the keys
+local BOARD_H = 4 * KEY_H + 3 * KEY_GAP + 2 * BOARD_PAD
+
+-- One key, `width` wide.
+local function key(content, tap, width, filled)
+  return { content = content, tap = tap, width = width, filled = filled }
+end
+
+local function word_key(label, tap, width, filled)
+  return key(text{ label, font = filled and "ui_bold" or "ui", size = 20, color = filled and "paper" or nil },
+             tap, width, filled)
+end
+
+-- A line of keys, centred. There's nothing between them to miss: each takes
+-- the taps up to halfway to the next, or to the edge of the screen. `above`,
+-- `below`: the room it has there.
+local function key_line(keys, above, below)
+  local total = (#keys - 1) * KEY_GAP
+  for _, k in ipairs(keys) do
+    total = total + k.width
+  end
+  local side, half = (ui.width - total) // 2, KEY_GAP // 2
+  local line = { height = above + KEY_H + below }
+  for i, k in ipairs(keys) do
+    local left, right = i == 1 and side or half, i == #keys and ui.width - total - side or half
+    line[i] = row{ width = left + k.width + right, height = line.height, pad = { above, right, below, left }, tap = k.tap,
+      row{ width = k.width, height = KEY_H, radius = 8, border = not k.filled and 1 or nil,
+           fill = k.filled and "ink" or nil, justify = "center", align = "center",
+        k.content,
+      },
+    }
+  end
+  return row(line)
+end
+
+-- The keys of `k` (Keyboard::state), along the bottom of the screen. `done`:
+-- the words on the last one.
+local function keyboard(k, done)
+  local w = (ui.width - 2 * BOARD_SIDE - 9 * KEY_GAP) // 10
+  local wide = w + (w + KEY_GAP) // 2
+  local half = KEY_GAP // 2
+  local lines = { height = BOARD_H }
+  for i, chars in ipairs(k.rows) do
+    local line = {}
+    if i == 3 then
+      if k.layer == "letters" then
+        line[1] = key(icon{ "shift", size = 28, filled = k.shift == "lock", invert = k.shift ~= nil },
+                      "board:shift", wide, k.shift ~= nil)
+      elseif k.layer == "symbols" then
+        line[1] = word_key("=\\<", "board:more", wide)
+      else
+        line[1] = word_key("123", "board:symbols", wide)
+      end
+    end
+    for _, c in ipairs(chars) do
+      line[#line + 1] = key(text{ c, size = 26 }, "key:" .. c, w)
+    end
+    if i == 3 then
+      line[#line + 1] = key(icon{ "delete", size = 28 }, "board:delete", wide)
+    end
+    lines[i] = key_line(line, i == 1 and BOARD_PAD or half, half)
+  end
+  local last = 2 * w + KEY_GAP
+  lines[4] = key_line({
+    k.layer == "letters" and word_key("123", "board:symbols", wide) or word_key("abc", "board:letters", wide),
+    key(text{ ",", size = 26 }, "key:,", w),
+    key(text{ "space", size = 18, color = "gray" }, "key: ",
+        ui.width - 2 * BOARD_SIDE - wide - 2 * w - last - 4 * KEY_GAP),
+    key(text{ ".", size = 26 }, "key:.", w),
+    word_key(done or "Done", "board:done", last, true),
+  }, half, BOARD_PAD)
+  return column(lines)
+end
+
+-- What's typed, with a caret after it while `typing`: its end, if it's
+-- longer than the field. `hint` shows while there's nothing.
+local function field(typed, typing, hint)
+  local room = ui.width - 2 * SIDE - 28 - 60   -- less the padding and "Clear"
+  local shown = typed
+  while ui.measure(shown, "ui", 26) > room do
+    local second = utf8.offset(shown, 2)   -- (it returns the end too)
+    shown = shown:sub(second)
+  end
+  -- Spaces at the end are measured, so the caret moves for them too.
+  return row{ height = 56, pad = { 0, 14 }, radius = 10, border = 2, align = "center", tap = "type",
+    typed ~= "" and text{ shown, size = 26, width = ui.measure(shown, "ui", 26) },
+    typing and column{ width = 2, height = 32, fill = "ink" },
+    typed == "" and hint and text{ hint, size = 22, color = "gray", pad = { 0, 0, 0, 8 } },
+    space{ grow = 1 },
+    typed ~= "" and row{ height = 52, align = "center", tap = "board:clear",
+      text{ "Clear", size = 18, color = "gray" },
+    },
+  }
+end
+
+-- A line of text for a plugin (inkfall.type).
+function screens.typing(s)
+  return column{
+    back_bar(s, "Cancel"),
+    column{ grow = 1, pad = { 12, SIDE }, gap = 14,
+      s.title ~= "" and text{ s.title, font = "ui_bold", size = 28, wrap = true, max_lines = 4 },
+      field(s.text, true),
+    },
+    keyboard(s, s.done),
+  }
+end
+
+-- Search ---------------------------------------------------------------------
+
+local FOUND_H = 72
+local SEARCH_TOP = 64 + 56 + 44   -- the back bar, the field, the count
+
+-- How many books found fit; the app turns the pages.
+function screens.search_page_size(s)
+  return math.max(1, (ui.height - SEARCH_TOP - (s.typing and BOARD_H or 12)) // FOUND_H)
+end
+
+local function found_row(b)
+  return column{ height = FOUND_H, tap = "book:" .. b.index,
+    column{ grow = 1, justify = "center", gap = 2,
+      text{ b.title, font = "ui_bold", size = 22, max_lines = 1 },
+      b.author and text{ b.author, size = 18, color = "gray", max_lines = 1 },
+    },
+    rule{ fill = "gray" },
+  }
+end
+
+function screens.search(s)
+  local list = column{ grow = 1, pad = { 0, SIDE } }
+  for _, b in ipairs(s.books) do
+    list[#list + 1] = found_row(b)
+  end
+  local where = " "
+  if s.count > #s.books then
+    where = s.first .. "–" .. (s.first + #s.books - 1) .. " of " .. s.count
+  elseif s.count > 0 then
+    where = s.count == 1 and "1 book" or s.count .. " books"
+  elseif s.text:find("%S") then
+    where = "Nothing found"
+  end
+  return column{
+    back_bar(s, "Library"),
+    column{ pad = { 0, SIDE }, field(s.text, s.typing, "Title or author") },
+    row{ height = 44, pad = { 0, SIDE }, align = "center",
+      text{ where, size = 18, color = "gray" },
+    },
+    list,
+    s.typing and keyboard(s),
   }
 end
 

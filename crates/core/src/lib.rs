@@ -18,6 +18,7 @@ pub mod hyphen;
 pub mod icons;
 pub mod image;
 pub mod input;
+pub mod keyboard;
 pub mod library;
 pub mod link;
 pub mod reader;
