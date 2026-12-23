@@ -133,7 +133,7 @@ impl Web {
     /// What the reader shows. Not "localhost", which may be another
     /// program's port on IPv6.
     pub fn state(&self) -> Server {
-        Server::On { address: format!("{}:{}", Ipv4Addr::LOCALHOST, self.port), code: self.code.clone() }
+        Server::On { address: format!("{}:{}", Ipv4Addr::LOCALHOST, self.port), name: None, code: self.code.clone() }
     }
 
     pub fn port(&self) -> u16 {
@@ -233,7 +233,7 @@ mod tests {
             assert!(opened, "Send books is offered");
             web.follow(&mut app);
             let port = web.web.as_ref().expect("on").port();
-            let Some(Server::On { address, code }) = app.server().cloned() else { panic!("the app wasn't told") };
+            let Some(Server::On { address, code, .. }) = app.server().cloned() else { panic!("the app wasn't told") };
             assert_eq!(address, format!("127.0.0.1:{port}"));
             codes.push(code);
             let at = (Ipv4Addr::LOCALHOST, port);

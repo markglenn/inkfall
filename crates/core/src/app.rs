@@ -616,9 +616,10 @@ struct Typing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Server {
     Off,
-    /// `address`: what to type in a browser, without `http://`; `code`: the
-    /// digits it asks for.
-    On { address: String, code: String },
+    /// `address`: where it is, without `http://`; `name`: the same by name
+    /// (`inkfall.local`), if the network was told one; `code`: the digits
+    /// it asks for.
+    On { address: String, name: Option<String>, code: String },
     /// Why it couldn't be started.
     Failed(String),
 }
@@ -3129,7 +3130,7 @@ impl<S: Storage> App<S> {
         t
     }
 
-    /// Send books: `address` and `code` while the server is on, `error` if it
+    /// Send books: `address`, `name` (if it has one) and `code` while the server is on, `error` if it
     /// couldn't start, neither while it's starting; how many books came, and
     /// the `last` one's title.
     fn send_state(&self) -> Table {
@@ -3138,8 +3139,8 @@ impl<S: Storage> App<S> {
             .set("received", self.received.len() as Integer)
             .set("last", self.received.last().map(String::as_str));
         match &self.server {
-            Some(Server::On { address, code }) => {
-                t.set("address", address.as_str()).set("code", code.as_str());
+            Some(Server::On { address, name, code }) => {
+                t.set("address", address.as_str()).set("name", name.as_deref()).set("code", code.as_str());
             }
             Some(Server::Failed(e)) => {
                 t.set("error", e.as_str());

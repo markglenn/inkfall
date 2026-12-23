@@ -305,7 +305,7 @@ fn main() -> ExitCode {
     if headless {
         // Not started: an address and a code that are the same each time,
         // for screenshots of Send books.
-        app.set_server(Server::On { address: "192.168.1.42".into(), code: "314159".into() });
+        app.set_server(Server::On { address: "192.168.1.42".into(), name: Some("inkfall.local".into()), code: "314159".into() });
     } else {
         app.set_server(web.as_ref().map_or(Server::Off, web::Web::state));
     }

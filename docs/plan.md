@@ -1177,6 +1177,14 @@ implements with the PC's network, so it can be checked there first.
       too (`qrcodegen-no-heap`). A new icon: rerun `make-fonts.sh`.
       The simulator's server is still for this PC only, so a phone can't
       reach it.
+    - With the driver: a name, `inkfall.local`, by an mDNS responder that
+      runs while the server is on. If another reader has the name, the next
+      free one (`inkfall-2.local`). The screen is ready for it
+      (`Server::On`'s `name`, large, with the address under it; the QR code
+      keeps the address, as older Android phones and some networks can't
+      find names), and the web server already accepts `.local` hosts. The
+      name and the address are two sites to a browser: each signs in once.
+      The simulator has no name; its screenshots show one.
     - Later: signing in by the QR code itself (the code in the address's
       fragment, read by the page); forgetting the browsers that signed in (a
       new key).

@@ -390,7 +390,9 @@ local function send_step(n, words)
   }
 end
 
--- Where a browser finds the reader, and the code it asks for. The server is
+-- Where a browser finds the reader, and the code it asks for. The QR code has
+-- the address, not the name: nobody types it, and some phones and networks
+-- can't find names. The server is
 -- on while this shows.
 function screens.send(s)
   local body
@@ -400,8 +402,10 @@ function screens.send(s)
       space(24),
       qr{ "http://" .. s.address, size = 232, self_align = "center" },
       space(22),
-      text{ s.address, font = "ui_bold", size = 28, align = "center" },
-      space(32),
+      text{ s.name or s.address, font = "ui_bold", size = 28, align = "center" },
+      s.name and space(4),
+      s.name and text{ "or " .. s.address, size = 20, color = "gray", align = "center" },
+      space(s.name and 22 or 32),
       send_step(2, "Enter this code"),
       space(12),
       text{ code_text(s.code), font = "ui_bold", size = 40, align = "center" },

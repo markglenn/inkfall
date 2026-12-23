@@ -562,8 +562,13 @@ mod tests {
         assert!(a.wants_server() && shown(&a).contains("Starting…"));
         assert!(a.set_server(Server::Failed("no network".into())).is_some());
         assert!(shown(&a).contains("Can't receive books: no network"));
-        let on = Server::On { address: "192.168.1.42".into(), code: "012345".into() };
-        assert!(a.set_server(on.clone()).is_some() && a.set_server(on).is_none(), "nothing new the second time");
+        let on = |name: Option<&str>| Server::On { address: "192.168.1.42".into(), name: name.map(Into::into), code: "012345".into() };
+        assert!(a.set_server(on(None)).is_some() && a.set_server(on(None)).is_none(), "nothing new the second time");
+        assert!(!shown(&a).contains(".local"));
+        // Its name, once the network has it; the address stays, for what
+        // can't find names.
+        assert!(a.set_server(on(Some("inkfall-2.local"))).is_some());
+        assert!(shown(&a).contains("inkfall-2.local"));
         let text = shown(&a);
         assert!(text.contains("192.168.1.42") && text.contains("012 345") && text.contains("Nothing received yet."), "{text}");
 
