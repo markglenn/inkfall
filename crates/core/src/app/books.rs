@@ -8,7 +8,7 @@
 
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 
-use super::{App, Counting, Progress, Screen, FAVORITES, RECENT, cached_counts, reading_book};
+use super::{App, Counting, Progress, Screen, FAVORITES, cached_counts, reading_book};
 use crate::{
     cache,
     display::RefreshMode,
@@ -220,10 +220,6 @@ impl<S: Storage> App<S> {
         if self.favorites.remove(file) {
             self.save_favorites();
         }
-        if self.recent.as_deref() == Some(file) {
-            self.recent = None;
-            self.storage.write_cache(RECENT, &[]);
-        }
         let before = self.files();
         self.books.remove(i);
         Ok(self.books_changed(&before, &BTreeSet::new()))
@@ -338,7 +334,7 @@ impl<S: Storage> App<S> {
         self.pages.retain(|f, _| !changed.contains(f) && !gone(f));
         self.hints.retain(|f, _| !changed.contains(f) && !gone(f));
         self.favorites.retain(|f| !gone(f));
-        self.recent = self.recent.take().filter(|f| !gone(f));
+        self.arrange_shelf();
 
         for (i, b) in self.books.iter().enumerate().filter(|(_, b)| changed.contains(&b.file)) {
             if !self.progress.contains_key(&b.file)
@@ -451,7 +447,7 @@ mod tests {
         assert_eq!(a.delete_book("b.txt"), Ok(Some(RefreshMode::Full)));
         assert!(matches!(a.screen, Screen::Library { anchor: 1 }), "at the next book");
         assert_eq!(a.delete_book("b.txt"), Err(BooksError::Missing));
-        assert!(a.favorites.is_empty() && a.recent.is_none());
+        assert!(a.favorites.is_empty() && a.shelf.opened.is_empty());
         // Back again: where it was left.
         send(&mut a, "b.txt", &b"word ".repeat(5000)).unwrap();
         open_book(&mut a, 1);

@@ -484,6 +484,7 @@ pub fn icon_named(name: &str) -> Option<Icon> {
         "search" => Icon::Search,
         "shift" => Icon::Shift,
         "wifi" => Icon::Wifi,
+        "sort" => Icon::Sort,
         _ => return None,
     })
 }

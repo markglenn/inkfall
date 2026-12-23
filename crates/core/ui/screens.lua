@@ -3,6 +3,7 @@
 --
 -- Taps: a node's `tap` is what the app is told when it's tapped:
 --   "tab:<library|reading|favorites>", "book:<index>", "nav:settings", "nav:send", "nav:search", "nav:wifi",
+-- "sort" and "sort:<order>" (the library),
 -- "net:<index>", "forget:<index>" and "scan" (Wi-Fi),
 -- "type" (the search field), the keyboard's (crates/core/src/keyboard.rs),
 --   "back", "read", "favorite", "set:<setting>:<+1|-1>",
@@ -57,6 +58,14 @@ local FILTERS = {
   { id = "library", label = "All" },
   { id = "reading", label = "Reading" },
   { id = "favorites", label = "Favorites" },
+}
+
+-- The shelf's orders (app/sort.rs).
+local ORDERS = {
+  { id = "title", label = "Title" },
+  { id = "author", label = "Author" },
+  { id = "opened", label = "Opened" },
+  { id = "added", label = "Added" },
 }
 
 local COVER_W, COVER_H = 120, 180   -- library.rs THUMB_BOX
@@ -169,9 +178,10 @@ end
 -- `anchor`; Prev/Next and sideways swipes turn it.
 function screens.library(s)
   local books, current = s.books, s.current
+  -- The tabs; or, while choosing the order, those.
   local filters = { gap = 24, align = "end" }
-  for _, f in ipairs(FILTERS) do
-    filters[#filters + 1] = filter(f, s.tab)
+  for _, f in ipairs(s.sorting and ORDERS or FILTERS) do
+    filters[#filters + 1] = s.sorting and filter(f, s.sort, "sort:") or filter(f, s.tab)
   end
 
   local per_page = screens.library_page_size(s)
@@ -214,7 +224,8 @@ function screens.library(s)
     row{ pad = { 22, SIDE, 12, SIDE }, align = "end",
       row(filters),
       space{ grow = 1 },
-      #books > 0 and text{ where, size = 18, color = "gray", pad = { 0, 0, 9, 0 } },
+      #books > 0 and not s.sorting and text{ where, size = 18, color = "gray", pad = { 0, 0, 9, 0 } },
+      #books > 1 and row{ tap = "sort", pad = { 6, 0, 5, 12 }, icon{ "sort", size = 24, filled = s.sorting } },
     },
     shelf,
   }

@@ -39,6 +39,7 @@ use crate::{
 use inkfall_epub::{content::Style, css::Family};
 
 mod books;
+mod sort;
 mod wifi;
 pub use books::BooksError;
 pub use wifi::{Login, Network, Refused, Secrets, WifiNews, WifiWanted};
@@ -390,8 +391,6 @@ fn text_rows(b: &PageBox) -> usize {
 
 /// Where the favourite books are listed (file names, one a line).
 const FAVORITES: &str = "favorites";
-/// The book last opened (its file name): the sleep screen's cover.
-const RECENT: &str = "recent";
 
 enum Screen<F> {
     /// The shelf, a page of covers at a time: the page holding `anchor`
@@ -842,8 +841,11 @@ pub struct App<S: Storage> {
     settings: Settings,
     /// Favourite books, by file.
     favorites: BTreeSet<String>,
-    /// The book last opened, by file.
-    recent: Option<String>,
+    /// The shelf's order, and the books opened, the last one first: the sleep
+    /// screen's cover, and what's being read.
+    shelf: sort::Shelf,
+    /// The library offers the orders to choose from, in place of its tabs.
+    sorting: bool,
     /// The sleep screen's cover, full screen.
     sleep_cover: Option<Gray>,
     /// The image viewer's picture, while it's open.
@@ -926,7 +928,7 @@ impl<S: Storage> App<S> {
         let (pages, queue) = load_page_counts(&mut storage, &books, layout);
         let mut lines = |key| storage.read_cache(key).map(|d| String::from_utf8_lossy(&d).lines().map(String::from).collect::<Vec<_>>());
         let favorites = lines(FAVORITES).unwrap_or_default().into_iter().filter(|f| books.iter().any(|b| &b.file == f)).collect();
-        let recent = lines(RECENT).and_then(|l| l.into_iter().next()).filter(|f| books.iter().any(|b| &b.file == f));
+        let shelf = sort::Shelf::load(&mut storage, &books);
         let speed = storage.read_cache(Speed::FILE).and_then(|d| Speed::decode(&d)).unwrap_or_default();
         Self {
             storage,
@@ -953,7 +955,8 @@ impl<S: Storage> App<S> {
             battery: None,
             settings,
             favorites,
-            recent,
+            shelf,
+            sorting: false,
             sleep_cover: None,
             picture: None,
             detail_cover: None,
@@ -981,6 +984,7 @@ impl<S: Storage> App<S> {
     fn loaded(mut self) -> Self {
         let ui = core::mem::replace(self.ui.get_mut(), Err(String::new()));
         *self.ui.get_mut() = self.with_plugins(ui);
+        self.arrange_shelf();
         self
     }
 
@@ -1446,7 +1450,10 @@ impl<S: Storage> App<S> {
 
     /// The books the library's current tab lists, as indices into `books`.
     fn shelf(&self) -> Vec<usize> {
-        (0..self.books.len())
+        self.shelf
+            .order
+            .iter()
+            .copied()
             .filter(|&i| match self.tab {
                 Tab::Library => true,
                 Tab::Reading => self.progress.get(&self.books[i].file).is_some_and(|p| p.percent < 100),
@@ -1458,14 +1465,32 @@ impl<S: Storage> App<S> {
     /// An action on the library screen, showing the page that holds `anchor`.
     /// Nothing is selected: Next and Prev turn the shelf's pages.
     fn library_event(&mut self, action: Action, anchor: usize) -> Option<RefreshMode> {
+        let tapped = match action {
+            Action::Tap { x, y } => self.tap_action(x, y),
+            _ => None,
+        };
+        // Whatever comes next puts the orders away.
+        let sorting = core::mem::take(&mut self.sorting);
+        if sorting && (action == Action::Back || matches!(action, Action::Tap { .. }) && tapped.is_none()) {
+            return Some(RefreshMode::Full);
+        }
         match action {
             Action::Next => self.shelf_page(anchor, true),
             Action::Prev => self.shelf_page(anchor, false),
             // There's no level above the library: Back steps through the tabs.
             Action::Back => self.switch_tab(self.tab.next(), anchor),
             // What was tapped is whatever the screen's script put there.
-            Action::Tap { x, y } => {
-                let action = self.tap_action(x, y)?;
+            Action::Tap { .. } => {
+                let action = tapped?;
+                if action == "sort" {
+                    self.sorting = !sorting;
+                    return Some(RefreshMode::Full);
+                }
+                if let Some(sort) = action.strip_prefix("sort:") {
+                    // From the first page, unless it's as it was.
+                    let first = if self.sort_by(sort::Sort::from_name(sort)?) { self.shelf().first().copied().unwrap_or(anchor) } else { anchor };
+                    return Some(self.go_library(first));
+                }
                 if let Some(tab) = action.strip_prefix("tab:") {
                     return self.switch_tab(Tab::from_name(tab)?, anchor);
                 }
@@ -2062,11 +2087,8 @@ impl<S: Storage> App<S> {
 
     /// Remember the book being opened, for the sleep screen.
     fn set_recent(&mut self, book: usize) {
-        let file = &self.books[book].file;
-        if self.recent.as_ref() != Some(file) {
-            self.recent = Some(file.clone());
-            self.storage.write_cache(RECENT, file.as_bytes());
-        }
+        let file = self.books[book].file.clone();
+        self.note_opened(&file);
     }
 
     fn go_settings(&mut self, library: usize) -> RefreshMode {
@@ -2086,7 +2108,7 @@ impl<S: Storage> App<S> {
             let text = fold(&alloc::format!("{} {}", b.title, b.author.as_deref().unwrap_or("")));
             words.iter().all(|w| text.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w)))
         };
-        (0..self.books.len()).filter(|&i| has(&self.books[i])).collect()
+        self.shelf.order.iter().copied().filter(|&i| has(&self.books[i])).collect()
     }
 
     /// How many books found fit on the search screen, as its script says.
@@ -2847,7 +2869,7 @@ impl<S: Storage> App<S> {
         self.save_progress();
         let book = match &self.screen {
             Screen::Detail { book, .. } => Some(*book),
-            s => reading_book(s).or_else(|| self.recent.as_ref().and_then(|f| self.books.iter().position(|b| &b.file == f))),
+            s => reading_book(s).or_else(|| self.shelf.opened.first().and_then(|f| self.books.iter().position(|b| &b.file == f))),
         };
         self.sleep_cover = book.and_then(|b| self.full_cover(b)).map(|g| g.enhanced());
         let back = core::mem::replace(&mut self.screen, Screen::Library { anchor: 0 });
@@ -3127,7 +3149,7 @@ impl<S: Storage> App<S> {
     /// The book last read, if it's started and not finished: the book, how
     /// far in, and the time left at the reader's pace once that's known.
     fn current_state(&self) -> Option<Table> {
-        let file = self.recent.as_ref()?;
+        let file = self.shelf.opened.first()?;
         let i = self.books.iter().position(|b| &b.file == file)?;
         let p = self.progress.get(file).filter(|p| p.percent < 100)?;
         let mut t = Table::new();
@@ -3151,6 +3173,8 @@ impl<S: Storage> App<S> {
             .set("battery", self.battery.map(|b| b as Integer))
             .set("no_books", self.books.is_empty())
             .set("can_send", self.server.is_some())
+            .set("sort", self.shelf.sort.name())
+            .set("sorting", self.sorting)
             .set("books", books)
             .set("count", self.books.len() as Integer)
             .set("current", self.current_state())
@@ -6523,6 +6547,7 @@ pub(crate) mod tests {
         for b in &mut a.books {
             b.title = "Same".into();
         }
+        a.arrange_shelf();
         a.screen = Screen::Search { board: Keyboard::new("same"), typing: true, page: 0, library: 0 };
         let per = a.search_page_size(true);
         assert!((2..12).contains(&per) && a.search_page_size(false) > per);

@@ -1271,7 +1271,12 @@ The first of our own features built as plugins (step 14).
   (2026-12-23): from the library's header, found as you type; every word
   has to start a word of the title or author, accents and case aside.
 - Sort by title, author, recently opened, recently added; a cover grid as
-  well as the list.
+  well as the list. Done (2026-12-23), the four orders (`app/sort.rs`), from
+  an icon by the library's tabs: titles without their articles, authors by
+  last name. With no clock, "opened" and "added" are orders of events, kept
+  in `.inkfall/recent` and `.inkfall/added`; books that came together sort
+  by title. Later: authors by the EPUB's own `file-as`, for names whose
+  last word isn't the last name.
 - Folders on the card as a browser, or as collections (the Collections
   screen, step 14).
 - Should stay fast with 1000+ books: the metadata cache already avoids

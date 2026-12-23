@@ -45,8 +45,8 @@ rm -f "$out"/reader.ifnt "$out"/reader-bold.ifnt "$out"/reader-italic.ifnt "$out
 # compass, folder, settings, table-of-contents, a-large-small, info, library,
 # image, hash, bookmark-plus, bookmark-minus, book-marked, delete, sun,
 # sun-dim, flame, refresh-cw, moon, lightbulb, lightbulb-off, book-down,
-# search, arrow-big-up, wifi.
+# search, arrow-big-up, wifi, arrow-down-wide-narrow.
 # Unhinted: the auto-hinter bends their curves.
 "$gen" "$src/lucide.ttf" "$out/icons.ifnt" --sizes 20,24,28,32,40 --hint native \
-  --chars e06e,e060,e05f,e09b,e0d7,e154,e61e,e587,e0f9,e100,e0f6,e0ef,e23d,e23c,e3f1,e0ae,e178,e299,e0d2,e145,e11e,e1c2,e208,e3ee,e151,e1e4,e1ae
+  --chars e06e,e060,e05f,e09b,e0d7,e154,e61e,e587,e0f9,e100,e0f6,e0ef,e23d,e23c,e3f1,e0ae,e178,e299,e0d2,e145,e11e,e1c2,e208,e3ee,e151,e1e4,e1ae,e047
 cp "$src"/LICENSE-*.txt "$out"/

@@ -72,10 +72,12 @@ pub enum Icon {
     Shift,
     /// Wi-Fi's arcs.
     Wifi,
+    /// Lines getting shorter, and an arrow down (the shelf's order).
+    Sort,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 28] = [
         Icon::Back,
         Icon::Bookmark,
         Icon::Book,
@@ -103,6 +105,7 @@ impl Icon {
         Icon::Search,
         Icon::Shift,
         Icon::Wifi,
+        Icon::Sort,
     ];
 
     /// Lucide's codepoint for the icon (its `font/codepoints.json`). The
@@ -137,6 +140,7 @@ impl Icon {
             Icon::Search => '\u{e151}',         // search
             Icon::Shift => '\u{e1e4}',          // arrow-big-up
             Icon::Wifi => '\u{e1ae}',           // wifi
+            Icon::Sort => '\u{e047}',           // arrow-down-wide-narrow
         }
     }
 
