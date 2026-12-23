@@ -482,7 +482,7 @@ still shows under it; a tap there, a swipe up, or Home puts it away.
     of the stack's DRAM). Pixels unchanged.
 - Lua on the device: done in QEMU. The firmware links the toolchain's newlib
   (`-lc -lm -lgcc`) with stubs in `firmware/src/libc.rs` (allocator hooks to
-  esp-alloc, one shared `struct _reent`, files that fail, abort as a panic)
+  esp-alloc, a `struct _reent` for each core, files that fail, abort as a panic)
   and its own `setjmp`/`longjmp` (`firmware/csrc/setjmp.S`): newlib's spill
   the register windows with a `syscall` trap that esp-hal does not handle.
   The screens' Lua state is 32 KB with `lua32`. The device build will need
@@ -775,8 +775,25 @@ would compete with page turns on core 0. 11a and 11b shrink what it must do.
   for byte. Tests: `a_worker_counts_what_counting_here_does`,
   `a_workers_stale_counts_are_dropped`, `a_worker_runs_on_another_thread`,
   `a_worker_pauses_while_an_event_is_handled`.
-- Next: typefaces converted there too. First give each core its own newlib
-  state (`REENT` in `firmware/src/libc.rs`).
+- Typefaces are converted there too (2026-12-23), by the same worker, ahead
+  of counting (`ToWorker::Convert` in, `FontNews` out every 5%;
+  `App::convert_away`). Each core has its own newlib state (`REENT` in
+  `firmware/src/libc.rs`), as FreeType and Lua now run at once. A folder's
+  conversion is `convert::FolderJob`, here or there: it reads the font file
+  and writes the `.ifnt` 16 KB at a time (through `.inkfall/font.part`), so
+  the other core never waits for a whole file. The worker writes the
+  `.ifnt` files itself; the app still writes the caches. Everything pauses
+  for an event (`Pause::All`), only counting while the heap is short
+  (`Pause::Counting`).
+  - Checked in QEMU: Georgia's four styles, converted while a book was
+    opened, read and left, match the simulator's byte for byte, and so do
+    the page counts. 28 s, pauses included; core 1's stack peak 29 of 64 KB.
+    Opening Moby Dick took as long with a conversion running as without
+    (3.6-4.2 s on a Mac, where QEMU's card is slower than the 1.7 s above).
+  - Tests: `a_worker_converts_typefaces_on_another_thread`,
+    `what_a_worker_holds_off`,
+    `a_folder_is_converted_in_small_pieces_of_the_card`,
+    `a_full_card_leaves_nothing_half_written`.
 
 #### 11e. Background work in small pieces (done)
 Every piece of background work was a whole document: parsed, its images
@@ -800,7 +817,7 @@ about 0.5-1.2 s on the device, with input waiting behind them.
   pieces with laying them out at once. Longest piece: 3.3 ms here (one
   72 KB block in Leaves of Grass), from 25 ms; most books under 1 ms.
   Opening a book for counting is under 1 ms.
-- Still a single piece: reading a TTF whole to convert it.
+- Reading a TTF to convert it is in pieces too (11c).
 - Images of the next page are no longer decoded in the turn (2026-12-20):
   a turn decodes only the page it shows (`prepare_images`; normally done
   already), and the next page's, or the next document's first, are decoded
@@ -1343,8 +1360,7 @@ Memory for the BLE stack in internal SRAM is the open question.
   core; tokio stays only as its web server's sockets, or goes if picoserve
   sits easily on something else. Order: the event-driven loop (done), page
   counting on core 1 with the card shared between cores (done), typeface
-  conversion there (first check newlib's single `REENT` in
-  `firmware/src/libc.rs`: FreeType and Lua would run at once), then sleep
+  conversion there (done), then sleep
   and measured current on the device (step 10).
 - **The web interface is Svelte 5** (2026-12-21; step 15), in TypeScript,
   built by Vite: it will grow past uploads into settings and third-party

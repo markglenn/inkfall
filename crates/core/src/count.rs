@@ -7,6 +7,12 @@
 //! [`Counted`] out, over a [`CountLine`]. Nothing else is shared, so the
 //! firmware runs it on the second core while the first turns pages, and the
 //! simulator on a thread of its own.
+//!
+//! The same [`Worker`] converts typefaces ([`crate::convert`]), given a
+//! converter: the other long job, and ahead of counting, as someone is
+//! waiting for the typeface. It writes the `.ifnt` files itself (the app
+//! doesn't touch a folder still waiting) and tells how far it is
+//! ([`FontNews`]).
 
 use alloc::{boxed::Box, string::String};
 use core::cell::RefCell;
@@ -20,6 +26,7 @@ use inkfall_epub::{Book, Source};
 
 use crate::{
     app::{Fonts, layout_fingerprint},
+    convert::{Converter, FolderJob, PROGRESS_STEP},
     hyphen::Hyphenator,
     reader::{DocJob, PageBox, PageCounts},
     storage::Storage,
@@ -47,9 +54,48 @@ pub enum ToWorker {
     Count(CountRequest),
     /// Drop the book in progress.
     Cancel,
-    /// Hold off (true) or go on (false): the app's heap is short (it holds
-    /// two big chapters), and counting's chapter would be a third.
-    Pause(bool),
+    /// Convert this folder of `fonts/`. One at a time: the next is asked
+    /// for once this one is done or has failed.
+    Convert(String),
+    /// What to hold off from now on.
+    Pause(Pause),
+}
+
+/// What a [`Worker`] holds off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pause {
+    /// Nothing: go on.
+    #[default]
+    Nothing,
+    /// Counting: the app's heap is short (it holds two big chapters), and
+    /// counting's chapter would be a third.
+    Counting,
+    /// Everything: the reader is waiting for the app.
+    All,
+}
+
+/// What a [`Worker`] tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FromWorker {
+    Counted(Counted),
+    Font(FontNews),
+}
+
+/// How the conversion of typeface folder `name` goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontNews {
+    pub name: String,
+    pub state: FontState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontState {
+    /// This many percent done, told every [`PROGRESS_STEP`].
+    Percent(u8),
+    /// Its `.ifnt` files are on the card.
+    Done,
+    /// Why it couldn't be.
+    Failed(String),
 }
 
 /// A book counted.
@@ -69,7 +115,7 @@ pub struct Counted {
 /// sent, results collected (each without waiting).
 pub trait CountService {
     fn send(&mut self, msg: ToWorker);
-    fn poll(&mut self) -> Option<Counted>;
+    fn poll(&mut self) -> Option<FromWorker>;
 }
 
 /// A [`CountService`] between two threads or cores: a `static` that the app
@@ -78,13 +124,16 @@ pub trait CountService {
 ///
 /// Nothing queues, so nothing overflows: a request or cancel replaces one
 /// not yet taken, as it would when taken, and so does a result (one left
-/// there is for a request since withdrawn).
+/// there is for a request since withdrawn). News of a typeface replaces
+/// older news of it; the next typeface is asked for only once the app has
+/// taken the last news of this one.
 pub struct CountLine {
     mail: Mutex<CriticalSectionRawMutex, RefCell<Mail>>,
     /// There's mail.
     told: Signal<CriticalSectionRawMutex, ()>,
     result: Signal<CriticalSectionRawMutex, Counted>,
-    /// There's a result: wakes the app's loop, which takes it when idle.
+    font: Signal<CriticalSectionRawMutex, FontNews>,
+    /// There's a result or news: wakes the app's loop, which takes it when idle.
     ready: Signal<CriticalSectionRawMutex, ()>,
 }
 
@@ -92,20 +141,21 @@ pub struct CountLine {
 struct Mail {
     /// The book to count, or none (`Some(None)`: a cancel).
     count: Option<Option<CountRequest>>,
-    pause: Option<bool>,
+    convert: Option<String>,
+    pause: Option<Pause>,
 }
 
 impl Mail {
-    const NONE: Self = Self { count: None, pause: None };
+    const NONE: Self = Self { count: None, convert: None, pause: None };
 }
 
 impl CountLine {
     #[allow(clippy::new_without_default, reason = "made in a static")]
     pub const fn new() -> Self {
-        Self { mail: Mutex::new(RefCell::new(Mail::NONE)), told: Signal::new(), result: Signal::new(), ready: Signal::new() }
+        Self { mail: Mutex::new(RefCell::new(Mail::NONE)), told: Signal::new(), result: Signal::new(), font: Signal::new(), ready: Signal::new() }
     }
 
-    /// Sleep until a result is ready. Then [`App::collect`] (the runner's
+    /// Sleep until there's a result or news. Then [`App::collect`] (the runner's
     /// idle) takes it.
     ///
     /// [`App::collect`]: crate::app::App::collect
@@ -119,8 +169,8 @@ impl CountLine {
         self.ready.try_take().is_some()
     }
 
-    /// Be the worker: count what's asked for, sleep in between, forever.
-    /// Counting stops for new mail within a small piece, so there are no
+    /// Be the worker: do what's asked for, sleep in between, forever.
+    /// Work stops for new mail within a small piece, so there are no
     /// time slices.
     pub async fn work<S: Storage>(&self, worker: &mut Worker<S>) {
         loop {
@@ -138,8 +188,14 @@ impl CountLine {
                 Some(None) => worker.handle(ToWorker::Cancel),
                 None => {}
             }
-            if let Some(done) = worker.step(&mut || self.told.signaled()) {
-                self.result.signal(done);
+            if let Some(name) = mail.convert {
+                worker.handle(ToWorker::Convert(name));
+            }
+            if let Some(news) = worker.step(&mut || self.told.signaled()) {
+                match news {
+                    FromWorker::Counted(c) => self.result.signal(c),
+                    FromWorker::Font(f) => self.font.signal(f),
+                }
                 self.ready.signal(());
             }
             // Whatever else runs on this core.
@@ -155,14 +211,15 @@ impl CountService for &CountLine {
             match msg {
                 ToWorker::Count(req) => m.count = Some(Some(req)),
                 ToWorker::Cancel => m.count = Some(None),
+                ToWorker::Convert(name) => m.convert = Some(name),
                 ToWorker::Pause(p) => m.pause = Some(p),
             }
         });
         self.told.signal(());
     }
 
-    fn poll(&mut self) -> Option<Counted> {
-        self.result.try_take()
+    fn poll(&mut self) -> Option<FromWorker> {
+        self.result.try_take().map(FromWorker::Counted).or_else(|| self.font.try_take().map(FromWorker::Font))
     }
 }
 
@@ -221,8 +278,8 @@ impl<F: Source> Counter<F> {
     }
 }
 
-/// Page counting with everything it needs of its own, to run on another
-/// thread or core: feed it [`ToWorker`] messages and call
+/// Page counting (and converting typefaces) with everything it needs of its
+/// own, to run on another thread or core: feed it [`ToWorker`] messages and call
 /// [`step`](Self::step) while it's [`busy`](Self::busy).
 pub struct Worker<S: Storage> {
     storage: S,
@@ -233,19 +290,36 @@ pub struct Worker<S: Storage> {
     job: Option<Counter<S::File>>,
     /// The result of a request that couldn't start, to hand out.
     failed: Option<Counted>,
-    paused: bool,
+    /// Converts typefaces; without one, asking fails.
+    converter: Option<Box<dyn Converter>>,
+    font: Option<FontWork<S::File>>,
+    paused: Pause,
+}
+
+/// The typeface folder a [`Worker`] is converting.
+struct FontWork<F> {
+    name: String,
+    /// `None` if there's nothing to convert in it (any more).
+    job: Option<FolderJob<F>>,
+    /// The percent last told.
+    told: u8,
 }
 
 impl<S: Storage> Worker<S> {
     /// Counting the books on `storage`, with fonts loaded from it.
     pub fn new(storage: S) -> Self {
-        Self { storage, fonts: None, hyph: Hyphenator::english(), job: None, failed: None, paused: false }
+        Self { storage, fonts: None, hyph: Hyphenator::english(), job: None, failed: None, converter: None, font: None, paused: Pause::Nothing }
     }
 
     /// Counting with `fonts` (made where the worker runs) until a request
     /// needs others: then they're loaded from `storage`.
     pub fn with_fonts(storage: S, fonts: Fonts) -> Self {
         Self { fonts: Some(fonts), ..Self::new(storage) }
+    }
+
+    /// Converting typefaces with `c` too.
+    pub fn converting(self, c: Box<dyn Converter>) -> Self {
+        Self { converter: Some(c), ..self }
     }
 
     pub fn handle(&mut self, msg: ToWorker) {
@@ -265,21 +339,31 @@ impl<S: Storage> Worker<S> {
                 self.job = None;
                 self.failed = None;
             }
+            ToWorker::Convert(name) => {
+                let job = FolderJob::start(&mut self.storage, &name);
+                self.font = Some(FontWork { name, job, told: 0 });
+            }
             ToWorker::Pause(p) => self.paused = p,
         }
     }
 
-    /// Is there counting to do (or a result to hand out)?
+    /// Is there work to do (or a result to hand out)?
     pub fn busy(&self) -> bool {
-        self.failed.is_some() || (self.job.is_some() && !self.paused)
+        self.failed.is_some()
+            || (self.font.is_some() && self.paused != Pause::All)
+            || (self.job.is_some() && self.paused == Pause::Nothing)
     }
 
-    /// Count until done or `out_of_time`; the result when a book is done.
-    pub fn step(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<Counted> {
+    /// Work until there's something to tell or `out_of_time`: a book
+    /// counted, or how far a typeface is.
+    pub fn step(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<FromWorker> {
         if let Some(done) = self.failed.take() {
-            return Some(done);
+            return Some(FromWorker::Counted(done));
         }
-        if self.paused {
+        if self.font.is_some() && self.paused != Pause::All {
+            return self.convert(out_of_time).map(FromWorker::Font);
+        }
+        if self.paused != Pause::Nothing {
             return None;
         }
         let fonts = self.fonts.as_ref()?;
@@ -287,7 +371,30 @@ impl<S: Storage> Worker<S> {
         if !job.step(&Typeset { fonts, hyph: &self.hyph }, out_of_time) {
             return None;
         }
-        self.job.take().map(Counter::finish)
+        self.job.take().map(|j| FromWorker::Counted(j.finish()))
+    }
+
+    /// Convert the typeface asked for until there's news or `out_of_time`.
+    fn convert(&mut self, out_of_time: &mut dyn FnMut() -> bool) -> Option<FontNews> {
+        let work = self.font.as_mut()?;
+        let end = loop {
+            let Some(job) = &mut work.job else { break FontState::Done };
+            let Some(converter) = self.converter.as_deref_mut() else { break FontState::Failed("no converter".into()) };
+            match job.step(&mut self.storage, converter) {
+                Ok(true) => break FontState::Done,
+                Ok(false) => {}
+                Err(e) => break FontState::Failed(e),
+            }
+            let percent = job.percent(converter) / PROGRESS_STEP * PROGRESS_STEP;
+            if percent != work.told {
+                work.told = percent;
+                return Some(FontNews { name: work.name.clone(), state: FontState::Percent(percent) });
+            }
+            if out_of_time() {
+                return None;
+            }
+        };
+        self.font.take().map(|w| FontNews { name: w.name, state: end })
     }
 
     /// Set the fonts up as the request's layout needs: its typeface, and

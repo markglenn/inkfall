@@ -281,16 +281,18 @@ fn main() -> ExitCode {
     let clock = Instant::now();
     let t = Instant::now();
     let mut app = App::new(DirStorage(sd.clone()), fonts);
-    // In a window, pages are counted on a thread of their own, as the
-    // device counts on its second core. Headless, here, between steps, so
-    // screenshots don't depend on timing.
-    if !headless {
+    // In a window, pages are counted, and typefaces dropped on the card as
+    // TTF/OTF converted, on a thread of their own, as the device does on its
+    // second core. Headless, here, between steps, so screenshots don't
+    // depend on timing.
+    if headless {
+        // The FreeType the device runs, so the files come out the same.
+        app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
+    } else {
         counting::start(sd);
         app.set_count_service(Box::new(&counting::LINE));
+        app.convert_away();
     }
-    // Typefaces dropped on the card as TTF/OTF: made in the background with
-    // the FreeType the device runs, so the files come out the same.
-    app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
     app.set_battery(battery);
     let web = match web_port.filter(|_| !headless).map(|p| web::Web::listen(p, &mut app)).transpose() {
         Ok(w) => w,

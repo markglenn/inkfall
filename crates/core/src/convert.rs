@@ -10,7 +10,20 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::app::TYPEFACE_FILES;
+use crate::{
+    app::TYPEFACE_FILES,
+    storage::Storage,
+};
+
+/// Percent steps of conversion progress worth telling, and a refresh.
+pub const PROGRESS_STEP: u8 = 5;
+
+/// How much of a font file is read or written at once: whoever else wants
+/// the card (the other core, turning a page) waits for no more than this.
+const CARD_PIECE: usize = 16 * 1024;
+
+/// An `.ifnt` being written, until it's whole (one is made at a time).
+const PART: &str = ".inkfall/font.part";
 
 /// Converts one font file into an `.ifnt` a little at a time.
 pub trait Converter {
@@ -98,6 +111,95 @@ pub fn to_convert(files: &[String]) -> Vec<(usize, Source)> {
     sources.into_iter().enumerate().filter_map(|(i, s)| Some((i, s?))).filter(|(i, _)| !has(TYPEFACE_FILES[*i])).collect()
 }
 
+/// A typeface folder being converted, a small piece at a time: each style's
+/// font file read, converted, and its `.ifnt` written beside it.
+pub struct FolderJob<F> {
+    name: String,
+    styles: Vec<(usize, Source)>,
+    /// The style being made: an index into `styles`.
+    at: usize,
+    stage: Stage<F>,
+}
+
+/// How far the style being made is.
+enum Stage<F> {
+    Open,
+    /// Its font file, and the bytes read so far (of a buffer its size).
+    Read(F, Vec<u8>, usize),
+    /// The converter has it.
+    Convert,
+    /// The `.ifnt`, and the bytes written so far.
+    Write(Vec<u8>, usize),
+}
+
+impl<F: crate::storage::Source> FolderJob<F> {
+    /// Convert what's missing in `fonts/NAME`; `None` if nothing is.
+    pub fn start(storage: &mut impl Storage<File = F>, name: &str) -> Option<Self> {
+        let styles = to_convert(&storage.list_dir(&alloc::format!("fonts/{name}")));
+        (!styles.is_empty()).then(|| Self { name: name.into(), styles, at: 0, stage: Stage::Open })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// How far it is, in percent: 100 only when it's done.
+    pub fn percent(&self, converter: &dyn Converter) -> u8 {
+        let part = match self.stage {
+            Stage::Open | Stage::Read(..) => 0.0,
+            Stage::Convert => {
+                let (done, total) = converter.progress();
+                done.min(total) as f32 / total.max(1) as f32
+            }
+            Stage::Write(..) => 1.0,
+        };
+        let percent = (self.at as f32 + part) / self.styles.len() as f32 * 100.0;
+        (percent as u8).min(99)
+    }
+
+    /// Do one small piece. True when the whole folder is done.
+    pub fn step(&mut self, storage: &mut impl Storage<File = F>, converter: &mut dyn Converter) -> Result<bool, String> {
+        let Some((style, src)) = self.styles.get(self.at) else { return Ok(true) };
+        let unreadable = || alloc::format!("can't read {}", src.file);
+        match &mut self.stage {
+            Stage::Open => {
+                let mut file = storage.open(&alloc::format!("fonts/{}/{}", self.name, src.file)).ok_or_else(unreadable)?;
+                let size = file.size().map_err(|_| unreadable())?;
+                self.stage = Stage::Read(file, alloc::vec![0; size as usize], 0);
+            }
+            Stage::Read(file, data, got) => {
+                let end = (*got + CARD_PIECE).min(data.len());
+                file.read_at(*got as u64, &mut data[*got..end]).map_err(|_| unreadable())?;
+                *got = end;
+                if end == data.len() {
+                    converter.start(core::mem::take(data), &src.axes)?;
+                    self.stage = Stage::Convert;
+                }
+            }
+            Stage::Convert => {
+                if let Some(ifnt) = converter.step()? {
+                    self.stage = Stage::Write(ifnt, 0);
+                }
+            }
+            Stage::Write(ifnt, put) => {
+                let end = (*put + CARD_PIECE).min(ifnt.len());
+                let mut ok = storage.write_at(PART, *put as u64, &ifnt[*put..end]);
+                *put = end;
+                if ok && end == ifnt.len() {
+                    ok = storage.rename(PART, &alloc::format!("fonts/{}/{}.ifnt", self.name, TYPEFACE_FILES[*style]));
+                    self.at += 1;
+                    self.stage = Stage::Open;
+                }
+                if !ok {
+                    storage.delete(PART);
+                    return Err("can't write to the card".into());
+                }
+            }
+        }
+        Ok(self.at == self.styles.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +244,115 @@ mod tests {
         assert_eq!(left(&["regular.ifnt"]), [1], "carried on after a stop");
         assert_eq!(left(&["regular.ifnt", "bold.ifnt"]), [] as [usize; 0]);
         assert!(to_convert(&files(&["X-Bold.ttf"])).is_empty(), "no regular face: nothing to make a typeface of");
+    }
+
+    /// A card that notes the biggest piece read or written, and can be full.
+    #[derive(Default)]
+    struct Card {
+        files: alloc::collections::BTreeMap<String, Vec<u8>>,
+        biggest: alloc::rc::Rc<core::cell::Cell<usize>>,
+        full: bool,
+    }
+    struct File(Vec<u8>, alloc::rc::Rc<core::cell::Cell<usize>>);
+    impl crate::storage::Source for File {
+        fn size(&mut self) -> Result<u64, inkfall_epub::Error> {
+            self.0.size()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), inkfall_epub::Error> {
+            self.1.set(self.1.get().max(buf.len()));
+            self.0.read_at(offset, buf)
+        }
+    }
+    impl Storage for Card {
+        type File = File;
+        fn list_books(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.files.get(name).cloned()
+        }
+        fn open(&mut self, name: &str) -> Option<File> {
+            Some(File(self.read(name)?, self.biggest.clone()))
+        }
+        fn list_dir(&mut self, dir: &str) -> Vec<String> {
+            crate::dict::tests::list_in(self.files.keys(), dir)
+        }
+        fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+            if self.full && offset > 0 {
+                return false;
+            }
+            self.biggest.set(self.biggest.get().max(data.len()));
+            let f = self.files.entry(name.into()).or_default();
+            f.truncate(offset as usize);
+            assert_eq!(f.len() as u64, offset, "each piece where the last ended");
+            f.extend_from_slice(data);
+            true
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            self.files.remove(from).map(|f| self.files.insert(to.into(), f)).is_some()
+        }
+        fn delete(&mut self, name: &str) -> bool {
+            self.files.remove(name).is_some()
+        }
+    }
+
+    /// "Converts" a file into itself, reversed.
+    struct Reverse(Vec<u8>);
+    impl Converter for Reverse {
+        fn start(&mut self, data: Vec<u8>, _: &[([u8; 4], f32)]) -> Result<(), String> {
+            self.0 = data;
+            Ok(())
+        }
+        fn step(&mut self) -> Result<Option<Vec<u8>>, String> {
+            self.0.reverse();
+            Ok(Some(core::mem::take(&mut self.0)))
+        }
+        fn progress(&self) -> (u64, u64) {
+            (0, 1)
+        }
+    }
+
+    #[test]
+    fn a_folder_is_converted_in_small_pieces_of_the_card() {
+        // Not a whole number of pieces, exactly two, and empty.
+        let sizes = [("X-Regular.ttf", 3 * CARD_PIECE + 5), ("X-Bold.ttf", 2 * CARD_PIECE), ("X-Italic.ttf", 0)];
+        let bytes = |n: usize| (0..n).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+        let mut card = Card::default();
+        for (name, n) in sizes {
+            card.files.insert(alloc::format!("fonts/X/{name}"), bytes(n));
+        }
+        card.files.insert(PART.into(), bytes(9)); // the power went off
+        let mut conv = Reverse(Vec::new());
+        let mut job = FolderJob::start(&mut card, "X").expect("three to make");
+        let mut last = 0;
+        while !job.step(&mut card, &mut conv).unwrap() {
+            let p = job.percent(&conv);
+            assert!(p >= last && p < 100, "{last} then {p}");
+            last = p;
+        }
+        for (style, (_, n)) in ["regular", "bold", "italic"].iter().zip(sizes) {
+            let mut want = bytes(n);
+            want.reverse();
+            assert!(card.files.get(&alloc::format!("fonts/X/{style}.ifnt")) == Some(&want), "{style}");
+        }
+        assert!(!card.files.keys().any(|f| f.ends_with(".part")));
+        assert_eq!(card.biggest.get(), CARD_PIECE);
+        assert!(FolderJob::start(&mut card, "X").is_none(), "nothing left to do");
+    }
+
+    #[test]
+    fn a_full_card_leaves_nothing_half_written() {
+        let mut card = Card { full: true, ..Card::default() };
+        card.files.insert("fonts/X/X-Regular.ttf".into(), alloc::vec![1; 2 * CARD_PIECE]);
+        let mut job = FolderJob::start(&mut card, "X").unwrap();
+        let mut conv = Reverse(Vec::new());
+        let e = loop {
+            match job.step(&mut card, &mut conv) {
+                Ok(done) => assert!(!done, "it can't be done"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(e, "can't write to the card");
+        assert_eq!(card.files.keys().collect::<Vec<_>>(), ["fonts/X/X-Regular.ttf"]);
     }
 }

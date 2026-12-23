@@ -3,15 +3,17 @@
 //!
 //! - memory: newlib's allocator hooks go to esp-alloc's `malloc` family (its
 //!   `compat` feature), so newlib's own allocator and `_sbrk` stay out;
-//! - per-thread state (`errno`, number conversion scratch): one shared
-//!   `struct _reent`. Only the UI task runs Lua, so it is never shared in
-//!   practice;
+//! - per-thread state (`errno`, number conversion scratch): a
+//!   `struct _reent` for each core. The first runs Lua while the second runs
+//!   FreeType, and neither is interrupted by code that uses newlib;
 //! - files: every call fails. Lua only reaches them through `luaL_loadfile`,
 //!   which Inkfall does not use;
 //! - `abort` and `exit`: a panic, which logs a backtrace.
 #![allow(non_upper_case_globals)]
 
 use core::ffi::{c_char, c_int, c_long, c_void};
+
+use esp_hal::system::Cpu;
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut u8;
@@ -26,11 +28,14 @@ unsafe extern "C" {
 #[repr(C, align(8))]
 pub struct Reent([u8; 240]);
 
-static mut REENT: Reent = Reent([0; 240]);
+/// One for each core.
+static mut REENT: [Reent; Cpu::COUNT] = [const { Reent([0; 240]) }; Cpu::COUNT];
 
 #[unsafe(no_mangle)]
 extern "C" fn __getreent() -> *mut Reent {
-    &raw mut REENT
+    let core = Cpu::current() as usize;
+    // SAFETY: only an address, in bounds: there's one for every core.
+    unsafe { (&raw mut REENT).cast::<Reent>().add(core) }
 }
 
 #[unsafe(no_mangle)]

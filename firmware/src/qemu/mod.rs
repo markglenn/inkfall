@@ -55,11 +55,11 @@ pub async fn run(uart0: UART0<'static>, uart1: UART1<'static>, interrupt: FROM_C
     info!("qemu: the card is the window's folder: {} books", card.list_books().len());
     let mut app = App::new(card, fonts);
     app.set_battery(80);
-    // Typefaces on the card as TTF/OTF, converted in the background.
-    app.set_converter(Box::new(inkfall_fontconv::vendored::VendoredConverter::default()));
-    // Pages are counted on the other core.
+    // Pages are counted, and typefaces on the card as TTF/OTF converted, on
+    // the other core.
     core1::start(cpu);
     app.set_count_service(Box::new(core1::Counting::default()));
+    app.convert_away();
     info!("qemu: app ready in {} ms (screens' Lua state {} KB)", t.elapsed().as_millis(), app.ui_memory() / 1024);
     heap_stats();
 
@@ -71,22 +71,9 @@ pub async fn run(uart0: UART0<'static>, uart1: UART1<'static>, interrupt: FROM_C
     info!("qemu: keys a/Left prev, d/Right/Space next, Enter/p power, h home, s sleep");
 
     let mut keys = keys::Keys::new(uart0);
-    let mut converting: Option<(String, Instant)> = None;
     // Since the last event: how often the loop slept, to notice polling.
     let (mut sleeps, mut since) = (0u32, Instant::now());
     loop {
-        // Log each typeface's conversion: start, and time taken.
-        let now = app.font_progress().map(|(name, _)| String::from(name));
-        if now.as_deref() != converting.as_ref().map(|(n, _)| n.as_str()) {
-            if let Some((name, t)) = converting.take() {
-                info!("qemu: typeface {name} converted in {} ms", t.elapsed().as_millis());
-                heap_stats();
-            }
-            if let Some(name) = now {
-                info!("qemu: converting typeface {name}");
-                converting = Some((name, Instant::now()));
-            }
-        }
         let ev = link::EVENTS.try_receive().ok();
         if let Some(ev) = ev.or_else(|| keys.poll()) {
             info!("qemu: slept {sleeps} times in {} ms since the last event", since.elapsed().as_millis());
@@ -130,7 +117,7 @@ pub async fn run(uart0: UART0<'static>, uart1: UART1<'static>, interrupt: FROM_C
                 heap_stats();
             }
             // Nothing left: sleep until the window or the console sends
-            // something, the other core has counted a book, or the app's
+            // something, the other core has something to tell, or the app's
             // next timer. The UARTs' interrupts
             // stand in for the device's buttons and touch. (Holds are timed
             // in the window.)

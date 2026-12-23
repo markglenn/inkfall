@@ -16,8 +16,8 @@ use crate::reader::LinkTarget;
 use crate::{
     cache,
     controls::{self, Action, Context, centre_column},
-    count::{CountRequest, CountService, Counted, Counter, ToWorker, Typeset},
-    convert::{self, Converter},
+    count::{CountRequest, CountService, Counted, Counter, FontNews, FontState, FromWorker, Pause, ToWorker, Typeset},
+    convert::{Converter, FolderJob, PROGRESS_STEP},
     dict,
     display::{Framebuffer, HEIGHT, PAPER, RefreshMode, RefreshPolicy, WIDTH},
     font::Font,
@@ -577,8 +577,19 @@ enum Counting<F> {
     /// Here, in idle time: the book (by index) and how far it got.
     Here(Option<(usize, alloc::boxed::Box<Counter<F>>)>),
     /// On another thread or core: the book asked for (request id, index),
-    /// and whether it was told to pause.
-    Away { service: alloc::boxed::Box<dyn CountService>, asked: Option<(u32, usize)>, paused: bool },
+    /// and what it was told to hold off.
+    Away { service: alloc::boxed::Box<dyn CountService>, asked: Option<(u32, usize)>, paused: Pause },
+}
+
+/// Where typefaces are converted, and the folder it's on.
+enum Converting<F> {
+    /// Nowhere: they wait.
+    Off,
+    /// Here, in idle time.
+    Here(alloc::boxed::Box<dyn Converter>, Option<FolderJob<F>>),
+    /// By the worker that counts pages: the folder asked for, and the
+    /// percent it last told.
+    Away(Option<(String, u8)>),
 }
 
 /// Where a reader left a book.
@@ -809,12 +820,11 @@ pub struct App<S: Storage> {
     link_back: Option<(usize, Position)>,
     /// The dictionaries on the card, found at the first lookup.
     dicts: Option<Vec<dict::Dictionary>>,
-    /// Converts typefaces dropped on the card as TTF/OTF, from the runner;
-    /// without one they wait.
-    converter: Option<alloc::boxed::Box<dyn Converter>>,
-    /// Typeface folders still to convert, and the one being converted.
+    /// Converts typefaces dropped on the card as TTF/OTF, if the runner
+    /// has given a way to.
+    converting: Converting<S::File>,
+    /// Typeface folders still to convert.
     font_queue: VecDeque<String>,
-    font_job: Option<FontJob>,
     /// Why the last conversion failed, for Settings.
     font_error: Option<String>,
     /// The percent of it last drawn: Settings and quick settings redraw
@@ -834,19 +844,6 @@ pub struct App<S: Storage> {
     /// A book being received (see [`start_upload`](Self::start_upload)).
     upload: Option<books::Upload>,
 }
-
-/// A typeface folder being converted: the styles to make, and how far.
-struct FontJob {
-    name: String,
-    styles: Vec<(usize, convert::Source)>,
-    /// The style being made: an index into `styles`.
-    at: usize,
-    /// Whether the converter has been given its file.
-    started: bool,
-}
-
-/// Percent steps of conversion progress worth a refresh.
-const FONT_PROGRESS_STEP: u8 = 5;
 
 impl<S: Storage> App<S> {
     pub fn new(mut storage: S, fonts: Fonts) -> Self {
@@ -920,9 +917,8 @@ impl<S: Storage> App<S> {
             marks: Vec::new(),
             link_back: None,
             dicts: None,
-            converter: None,
+            converting: Converting::Off,
             font_queue: VecDeque::new(),
-            font_job: None,
             font_error: None,
             font_shown: None,
             plugin_sources,
@@ -947,72 +943,97 @@ impl<S: Storage> App<S> {
     /// listed when it's done. Settings and quick settings show how far.
     pub fn set_converter(&mut self, c: alloc::boxed::Box<dyn Converter>) {
         self.font_queue = self.fonts.waiting.iter().cloned().collect();
-        self.converter = Some(c);
+        self.converting = Converting::Here(c, None);
+    }
+
+    /// Have the worker that counts pages convert them instead: call after
+    /// [`set_count_service`](Self::set_count_service), with a worker that
+    /// can ([`crate::count::Worker::converting`]).
+    pub fn convert_away(&mut self) {
+        debug_assert!(matches!(self.counting, Counting::Away { .. }), "no worker to convert");
+        self.font_queue = self.fonts.waiting.iter().cloned().collect();
+        self.converting = Converting::Away(None);
     }
 
     /// The typeface being converted and how far it is (percent), if any.
     pub fn font_progress(&self) -> Option<(&str, u8)> {
-        let job = self.font_job.as_ref()?;
-        let (done, total) = if job.started { self.converter.as_ref()?.progress() } else { (0, 1) };
-        let part = done.min(total) as f32 / total.max(1) as f32;
-        let percent = (job.at as f32 + part) / job.styles.len() as f32 * 100.0;
-        Some((&job.name, (percent as u8).min(99)))
+        match &self.converting {
+            Converting::Off => None,
+            Converting::Here(converter, job) => job.as_ref().map(|j| (j.name(), j.percent(&**converter))),
+            Converting::Away(asked) => asked.as_ref().map(|(name, percent)| (name.as_str(), *percent)),
+        }
     }
 
-    /// One small piece of converting typefaces, if there's any to do:
-    /// `Some` with the refresh it needs (Settings or quick settings showing
-    /// progress that moved on).
+    /// Is converting waiting on work here: a folder to convert, or to hand on?
+    fn converting_pending(&self) -> bool {
+        match &self.converting {
+            Converting::Off => false,
+            Converting::Here(_, job) => job.is_some() || !self.font_queue.is_empty(),
+            Converting::Away(asked) => asked.is_none() && !self.font_queue.is_empty(),
+        }
+    }
+
+    /// One small piece of converting typefaces, if there's any to do here
+    /// (or a folder to hand on): `Some` with the refresh it needs (Settings
+    /// or quick settings showing progress that moved on).
     fn convert_step(&mut self) -> Option<Option<RefreshMode>> {
-        if self.converter.is_none() {
+        if !self.converting_pending() {
             return None;
         }
-        if self.font_job.is_none() {
-            let name = self.font_queue.pop_front()?;
-            let styles = convert::to_convert(&self.storage.list_dir(&alloc::format!("fonts/{name}")));
-            if !styles.is_empty() {
-                self.font_error = None;
-                self.font_job = Some(FontJob { name, styles, at: 0, started: false });
-            }
-            return Some(self.font_redraw());
-        }
-        let converter = self.converter.as_mut()?;
-        let job = self.font_job.as_mut()?;
-        let failed = if !job.started {
-            let src = &job.styles[job.at].1;
-            match self.storage.read(&alloc::format!("fonts/{}/{}", job.name, src.file)) {
-                None => Some(alloc::format!("can't read {}", src.file)),
-                Some(data) => match converter.start(data, &src.axes) {
-                    Ok(()) => {
-                        job.started = true;
-                        None
-                    }
-                    Err(e) => Some(e),
-                },
-            }
-        } else {
-            match converter.step() {
-                Ok(None) => None,
-                Ok(Some(ifnt)) => {
-                    let out = alloc::format!("fonts/{}/{}.ifnt", job.name, TYPEFACE_FILES[job.styles[job.at].0]);
-                    if self.storage.write(&out, &ifnt) {
-                        job.at += 1;
-                        job.started = false;
-                        None
-                    } else {
-                        Some("can't write to the card".into())
-                    }
+        let done = match &mut self.converting {
+            Converting::Off => return None,
+            Converting::Here(converter, Some(job)) => match job.step(&mut self.storage, &mut **converter) {
+                Ok(false) => None,
+                Ok(true) => Some((String::from(job.name()), Ok(()))),
+                Err(e) => Some((String::from(job.name()), Err(e))),
+            },
+            Converting::Here(_, job) => {
+                *job = FolderJob::start(&mut self.storage, &self.font_queue.pop_front()?);
+                if job.is_some() {
+                    self.font_error = None;
                 }
-                Err(e) => Some(e),
+                None
+            }
+            Converting::Away(asked) => {
+                let Counting::Away { service, .. } = &mut self.counting else { return None };
+                let name = self.font_queue.pop_front()?;
+                service.send(ToWorker::Convert(name.clone()));
+                *asked = Some((name, 0));
+                self.font_error = None;
+                None
             }
         };
-        if let Some(e) = failed {
-            let job = self.font_job.take()?;
-            self.font_error = Some(alloc::format!("{}: {e}", job.name));
-        } else if job.at == job.styles.len() {
-            let job = self.font_job.take()?;
-            self.add_typeface(&job.name);
+        if let Some((name, result)) = done {
+            self.converted(&name, result);
         }
         Some(self.font_redraw())
+    }
+
+    /// Typeface folder `name` is converted, or couldn't be.
+    fn converted(&mut self, name: &str, result: Result<(), String>) {
+        match &mut self.converting {
+            Converting::Off => {}
+            Converting::Here(_, job) => *job = None,
+            Converting::Away(asked) => *asked = None,
+        }
+        match result {
+            Ok(()) => self.add_typeface(name),
+            Err(e) => self.font_error = Some(alloc::format!("{name}: {e}")),
+        }
+    }
+
+    /// News from the worker of the typeface it's converting.
+    fn font_news(&mut self, news: FontNews) -> Option<RefreshMode> {
+        let Converting::Away(Some((name, percent))) = &mut self.converting else { return None };
+        if *name != news.name {
+            return None;
+        }
+        match news.state {
+            FontState::Percent(p) => *percent = p,
+            FontState::Done => self.converted(&news.name, Ok(())),
+            FontState::Failed(e) => self.converted(&news.name, Err(e)),
+        }
+        self.font_redraw()
     }
 
     /// List typeface folder `name`, just converted.
@@ -1028,7 +1049,7 @@ impl<S: Storage> App<S> {
     /// The refresh conversion progress needs: when Settings or quick
     /// settings shows it and it has moved a step, or ended.
     fn font_redraw(&mut self) -> Option<RefreshMode> {
-        let now = self.font_progress().map(|(_, p)| p / FONT_PROGRESS_STEP * FONT_PROGRESS_STEP);
+        let now = self.font_progress().map(|(_, p)| p / PROGRESS_STEP * PROGRESS_STEP);
         if now == self.font_shown {
             return None;
         }
@@ -1053,7 +1074,7 @@ impl<S: Storage> App<S> {
     /// Is background work (page counting, converting typefaces) still pending?
     pub fn busy(&self) -> bool {
         self.plugins_busy()
-            || (self.converter.is_some() && (self.font_job.is_some() || !self.font_queue.is_empty()))
+            || self.converting_pending()
             || (self.counting_pending() && !holding_ahead(&self.screen))
             || !self.unsaved.is_empty()
             || matches!(&self.screen, Screen::Epub { reader, .. } if reader.partial())
@@ -1161,7 +1182,7 @@ impl<S: Storage> App<S> {
     /// runner's idle does) to take its results.
     pub fn set_count_service(&mut self, service: alloc::boxed::Box<dyn CountService>) {
         self.requeue_count();
-        self.counting = Counting::Away { service, asked: None, paused: false };
+        self.counting = Counting::Away { service, asked: None, paused: Pause::Nothing };
     }
 
     /// Is counting waiting on work here: a book to count, or to hand on?
@@ -1237,38 +1258,51 @@ impl<S: Storage> App<S> {
         self.counted(i, (*counter).finish())
     }
 
-    /// Have counting elsewhere pause while an event is handled and its screen
+    /// Have the worker elsewhere pause while an event is handled and its screen
     /// drawn: the cores share the heap's lock, the card and PSRAM, and the
     /// reader is waiting. [`collect`](Self::collect), when idle, lets it go on.
     fn hush_count(&mut self) {
-        if let Counting::Away { service, asked: Some(_), paused } = &mut self.counting
-            && !*paused
+        let converting = matches!(self.converting, Converting::Away(Some(_)));
+        if let Counting::Away { service, asked, paused } = &mut self.counting
+            && (asked.is_some() || converting)
+            && *paused != Pause::All
         {
-            *paused = true;
-            service.send(ToWorker::Pause(true));
+            *paused = Pause::All;
+            service.send(ToWorker::Pause(Pause::All));
         }
     }
 
-    /// Take what counting elsewhere has finished, and tell it to pause while
-    /// the heap is short. Returns a refresh if what's on screen changed.
-    /// Nothing to do when counting runs here.
+    /// Take what the worker elsewhere has to tell (books counted, how a
+    /// typeface goes), and have it hold off counting while the heap is
+    /// short. Returns a refresh if what's on screen changed. Nothing to do
+    /// when counting runs here.
     pub fn collect(&mut self) -> Option<RefreshMode> {
-        let hold = holding_ahead(&self.screen);
-        let Counting::Away { service, asked, paused } = &mut self.counting else { return None };
-        if hold != *paused {
+        let hold = if holding_ahead(&self.screen) { Pause::Counting } else { Pause::Nothing };
+        if let Counting::Away { service, paused, .. } = &mut self.counting
+            && hold != *paused
+        {
             *paused = hold;
             service.send(ToWorker::Pause(hold));
         }
-        while let Some(c) = service.poll() {
-            // Results of requests since withdrawn are dropped.
-            if let Some((id, i)) = *asked
-                && c.id == id
-            {
-                *asked = None;
-                return self.counted(i, c);
-            }
+        // All of it: the worker wakes the runner once for several.
+        let mut refresh = None;
+        while let Counting::Away { service, asked, .. } = &mut self.counting
+            && let Some(news) = service.poll()
+        {
+            let more = match news {
+                FromWorker::Font(f) => self.font_news(f),
+                // Results of requests since withdrawn are dropped.
+                FromWorker::Counted(c) => match *asked {
+                    Some((id, i)) if c.id == id => {
+                        *asked = None;
+                        self.counted(i, c)
+                    }
+                    _ => None,
+                },
+            };
+            refresh = stronger(refresh, more);
         }
-        None
+        refresh
     }
 
     /// Book `i` counted: its counts cached, kept, and given to the reader
@@ -5814,7 +5848,7 @@ pub(crate) mod tests {
             self.sent.borrow_mut().push(msg.clone());
             self.worker.handle(msg);
         }
-        fn poll(&mut self) -> Option<Counted> {
+        fn poll(&mut self) -> Option<FromWorker> {
             while self.worker.busy() {
                 if let Some(c) = self.worker.step(&mut || false) {
                     return Some(c);
@@ -5867,7 +5901,7 @@ pub(crate) mod tests {
         /// Holds results until told to let them go.
         struct Late {
             inner: Inline,
-            held: Vec<Counted>,
+            held: Vec<FromWorker>,
             release: alloc::rc::Rc<Cell<bool>>,
         }
         impl CountService for Late {
@@ -5879,7 +5913,7 @@ pub(crate) mod tests {
                 }
                 self.inner.send(msg);
             }
-            fn poll(&mut self) -> Option<Counted> {
+            fn poll(&mut self) -> Option<FromWorker> {
                 if let Some(c) = self.inner.poll() {
                     self.held.push(c);
                 }
@@ -5936,11 +5970,11 @@ pub(crate) mod tests {
         // Withdrawn and asked again, with another page shape, whatever the
         // worker has got to; and paused a while.
         let mut service = line;
-        service.send(ToWorker::Pause(true));
+        service.send(ToWorker::Pause(Pause::All));
         a.settings.step(Setting::FontSize, 1);
         assert!(a.use_layout());
         a.tick();
-        service.send(ToWorker::Pause(false));
+        service.send(ToWorker::Pause(Pause::Nothing));
         let start = std::time::Instant::now();
         while a.busy() || a.counting_book().is_some() {
             a.tick();
@@ -5973,9 +6007,9 @@ pub(crate) mod tests {
         a.tick(); // asked for m.epub
         a.handle(Event::Next);
         a.handle(Event::Prev);
-        assert_eq!(sent.borrow()[1..], [ToWorker::Pause(true)], "once");
+        assert_eq!(sent.borrow()[1..], [ToWorker::Pause(Pause::All)], "once");
         a.collect();
-        assert_eq!(sent.borrow()[2..], [ToWorker::Pause(false)]);
+        assert_eq!(sent.borrow()[2..], [ToWorker::Pause(Pause::Nothing)]);
     }
 
     /// Background work in the smallest slices (always out of time) ends
@@ -5997,5 +6031,135 @@ pub(crate) mod tests {
         }
         assert_eq!(sliced.pages, whole.pages);
         assert!(slices > ticks * 4, "{slices} slices, {ticks} ticks");
+    }
+
+    /// A card two threads share, as the cores do.
+    #[derive(Clone, Default)]
+    struct Shared(alloc::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>);
+    impl Storage for Shared {
+        type File = Vec<u8>;
+        fn list_books(&mut self) -> Vec<String> {
+            self.0.lock().unwrap().keys().filter(|n| n.ends_with(".epub")).cloned().collect()
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().get(name).cloned()
+        }
+        fn open(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.read(name)
+        }
+        fn list_dir(&mut self, dir: &str) -> Vec<String> {
+            crate::dict::tests::list_in(self.0.lock().unwrap().keys(), dir)
+        }
+        fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> bool {
+            let mut files = self.0.lock().unwrap();
+            let f = files.entry(name.into()).or_default();
+            f.truncate(offset as usize);
+            f.extend_from_slice(data);
+            true
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            let mut files = self.0.lock().unwrap();
+            files.remove(from).map(|f| files.insert(to.into(), f)).is_some()
+        }
+    }
+
+    /// Typefaces converted by the worker on another thread, along with
+    /// counting: the app sleeps until told, shows how far it is, lists the
+    /// one that's done and says why the other couldn't be.
+    #[test]
+    fn a_worker_converts_typefaces_on_another_thread() {
+        use crate::count::{CountLine, Worker};
+        for fail in [false, true] {
+            let card = Shared::default();
+            for (name, data) in [("m.epub", long_book()), ("fonts/EB Garamond/X-Regular.ttf", b"regular".to_vec()), ("fonts/EB Garamond/X-Bold.ttf", b"bold".to_vec())] {
+                card.0.lock().unwrap().insert(name.into(), data);
+            }
+            let line: &'static CountLine = Box::leak(Box::new(CountLine::new()));
+            let theirs = card.clone();
+            std::thread::spawn(move || {
+                let conv = FakeConverter { steps: 40, at: 0, started: Default::default(), fail };
+                embassy_futures::block_on(line.work(&mut Worker::with_fonts(theirs, fonts()).converting(Box::new(conv))))
+            });
+            let mut f = fonts();
+            f.waiting = vec!["EB Garamond".into()];
+            let mut a = App::new(card.clone(), f);
+            a.set_count_service(Box::new(line));
+            a.convert_away();
+            a.handle(PULL);
+            let start = std::time::Instant::now();
+            let mut last = 0;
+            loop {
+                while a.busy() {
+                    a.tick();
+                }
+                if a.font_progress().is_none() && a.counting_book().is_none() {
+                    break;
+                }
+                embassy_futures::block_on(line.ready()); // sleeps, not polls
+                a.collect();
+                if let Some((name, p)) = a.font_progress() {
+                    assert_eq!((name, p % PROGRESS_STEP), ("EB Garamond", 0));
+                    assert!(p >= last, "{last} then {p}");
+                    last = p;
+                }
+                assert!(start.elapsed().as_secs() < 60, "never ends");
+            }
+            assert!(a.pages.contains_key("m.epub"), "counted too");
+            assert_eq!(a.fonts.find_typeface("EB Garamond").is_some(), !fail);
+            assert_eq!(a.font_error.as_deref(), fail.then_some("EB Garamond: not a font"));
+            let made = card.0.lock().unwrap().keys().filter(|n| n.ends_with(".ifnt")).count();
+            assert_eq!(made, if fail { 0 } else { 2 });
+        }
+    }
+
+    /// Converting goes before counting, and on while only counting is held
+    /// off; everything stops for an event.
+    #[test]
+    fn what_a_worker_holds_off() {
+        use crate::count::Worker;
+        let card = Shared::default();
+        card.0.lock().unwrap().insert("fonts/X/X-Regular.ttf".into(), b"x".to_vec());
+        card.0.lock().unwrap().insert("m.epub".into(), long_book());
+        let conv = || Box::new(FakeConverter { steps: 40, at: 0, started: Default::default(), fail: false });
+        let mut w = Worker::with_fonts(card.clone(), fonts()).converting(conv());
+        assert!(!w.busy());
+        let mut a = App::new(card.clone(), fonts());
+        w.handle(ToWorker::Count(a.count_request(0)));
+        w.handle(ToWorker::Convert("X".into()));
+        w.handle(ToWorker::Pause(Pause::All));
+        assert!(!w.busy() && w.step(&mut || false).is_none());
+        w.handle(ToWorker::Pause(Pause::Counting));
+        let mut told = Vec::new();
+        while w.busy() {
+            told.extend(w.step(&mut || false));
+        }
+        assert!(told.iter().all(|n| matches!(n, FromWorker::Font(f) if f.name == "X")), "{told:?}");
+        assert!(matches!(told.last(), Some(FromWorker::Font(FontNews { state: FontState::Done, .. }))));
+        assert!((15..=21).contains(&told.len()), "every 5%: {}", told.len());
+        w.handle(ToWorker::Pause(Pause::Nothing));
+        assert!(w.busy(), "now the book");
+        let counted = core::iter::from_fn(|| w.busy().then(|| w.step(&mut || false))).flatten().next();
+        assert!(matches!(counted, Some(FromWorker::Counted(_))));
+
+        // The app has it stop for an event though no book is being counted.
+        let sent = alloc::rc::Rc::new(RefCell::new(Vec::new()));
+        struct Deaf(alloc::rc::Rc<RefCell<Vec<ToWorker>>>);
+        impl CountService for Deaf {
+            fn send(&mut self, msg: ToWorker) {
+                self.0.borrow_mut().push(msg);
+            }
+            fn poll(&mut self) -> Option<FromWorker> {
+                None
+            }
+        }
+        a.queue.clear();
+        a.fonts = Rc::new(Fonts { waiting: vec!["X".into()], ..fonts() });
+        a.set_count_service(Box::new(Deaf(sent.clone())));
+        a.convert_away();
+        a.tick();
+        assert!(!a.busy(), "the worker's now");
+        a.handle(Event::Next);
+        a.collect();
+        assert_eq!(*sent.borrow(), [ToWorker::Convert("X".into()), ToWorker::Pause(Pause::All), ToWorker::Pause(Pause::Nothing)]);
     }
 }

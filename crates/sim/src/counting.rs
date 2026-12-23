@@ -1,5 +1,5 @@
-//! Page counting on a thread of its own (window mode), as the firmware
-//! counts on its second core: the same worker, over the same line, run by
+//! Page counting and converting typefaces on a thread of its own (window mode), as the firmware
+//! does on its second core: the same worker, over the same line, run by
 //! embassy on both.
 
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use crate::host::DirStorage;
 /// Between the app and the worker.
 pub static LINE: CountLine = CountLine::new();
 
-/// Start the thread, counting books in card folder `sd`. Call once.
+/// Start the thread, working on card folder `sd`. Call once.
 pub fn start(sd: PathBuf) {
     std::thread::Builder::new()
         .name("counting".into())
@@ -25,5 +25,7 @@ pub fn start(sd: PathBuf) {
 
 #[embassy_executor::task]
 async fn count(sd: PathBuf) {
-    LINE.work(&mut Worker::new(DirStorage(sd))).await
+    // The FreeType the device runs, so the files come out the same.
+    let converter = inkfall_fontconv::vendored::VendoredConverter::default();
+    LINE.work(&mut Worker::new(DirStorage(sd)).converting(Box::new(converter))).await
 }
